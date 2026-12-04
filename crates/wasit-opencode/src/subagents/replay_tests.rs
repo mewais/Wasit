@@ -891,3 +891,35 @@ fn stopping_a_background_subagent_sends_its_tree_abort_on_the_control_line() {
         [json!({"command": "abort", "session": child, "scope": "tree"})]
     );
 }
+
+/// The recorded child of `bg` (its answer and its glob call) carries the ids Kilo stores for them:
+/// the answer's `messageId` and the call's `toolCallId`. (The child's own user chunk is not in the
+/// events: the tracker holds a child's events until it is paired with its `task` call, and the
+/// recording's user chunk arrives before that.)
+#[test]
+fn a_subagents_items_carry_the_native_ids_kilo_stores() {
+    let r = run("bg", prompt_only());
+    let inner: Vec<&AgentEvent> = r
+        .events
+        .iter()
+        .map(|e| match e {
+            AgentEvent::Scoped { event, .. } => &**event,
+            other => other,
+        })
+        .collect();
+    assert!(
+        inner.iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantDelta { message_id: Some(id), .. }
+                if id == "msg_2110bee93001bWfeK4gpH4Q1Y0"
+        )),
+        "the child's answer"
+    );
+    assert!(
+        inner.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolCallStarted { call_id, .. } if call_id == "call_bc9d4c995b294f52"
+        )),
+        "the child's glob call"
+    );
+}

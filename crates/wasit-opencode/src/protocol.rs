@@ -24,6 +24,18 @@
 //!   acknowledged is [`AgentEvent::InputDropped`] `Refused`.
 //! - Interrupt: `session/cancel` (a notification); pending permission
 //!   requests are answered `{"outcome":{"outcome":"cancelled"}}` first.
+//! - Native ids (the ids Kilo/OpenCode store, so reads deduplicate against live events; the
+//!   same on live and replayed items, checked against `reference/*/load.jsonl` and
+//!   `kilo/subagent_bg.acp.jsonl`):
+//!   - `agent_message_chunk` / `agent_thought_chunk` carry `messageId` (`msg_…`) →
+//!     `message_id` of the assistant content, deltas and thinking.
+//!   - `tool_call` / `tool_call_update` carry `toolCallId` → `call_id`.
+//!   - `user_message_chunk` (replayed by `session/load`, and a subagent's, which Kilo's load
+//!     replays the same way) carries the user message's `messageId` → `native_id` of
+//!     `UserMessage` / `UserContent`.
+//!   - Not on the wire, so `None` (never invented): a live prompt's user message id (no
+//!     notification or result echoes it, so the prompt is an `input` event with no native id),
+//!     and a turn id (ACP has none; `TurnStarted.native_turn_id` is `None`).
 //! - Gates: `session/request_permission {toolCall, options}` answered with
 //!   `{"outcome":{"outcome":"selected","optionId":…}}`.
 //!   Each option becomes a [`GateChoice`] with the option's id, its `name` as the label
@@ -883,7 +895,7 @@ impl AcpProtocol {
                 } else {
                     vec![AgentEvent::UserContent {
                         parts,
-                        native_id: None,
+                        native_id: opt_s(update, "messageId"),
                     }]
                 }
             }
@@ -1091,6 +1103,7 @@ impl AcpProtocol {
             {
                 out.extend(self.flush_replayed_user());
             }
+            let native_id = message_id.clone();
             if let Some(t) = text {
                 match &mut self.replay_user {
                     Some((_, buf)) => buf.push_str(&t),
@@ -1102,7 +1115,7 @@ impl AcpProtocol {
                 out.push(
                     AgentEvent::UserContent {
                         parts: vec![part],
-                        native_id: None,
+                        native_id,
                     }
                     .earlier(None),
                 );
@@ -1136,11 +1149,9 @@ impl AcpProtocol {
     /// The replayed user message, once complete.
     fn flush_replayed_user(&mut self) -> Vec<AgentEvent> {
         match self.replay_user.take() {
-            Some((_, text)) if !text.is_empty() => vec![AgentEvent::UserMessage {
-                text,
-                native_id: None,
+            Some((native_id, text)) if !text.is_empty() => {
+                vec![AgentEvent::UserMessage { text, native_id }.earlier(None)]
             }
-            .earlier(None)],
             _ => Vec::new(),
         }
     }

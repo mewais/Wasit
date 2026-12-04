@@ -246,7 +246,7 @@ fn opencode_resume_and_continue() {
         vec![
             &AgentEvent::UserMessage {
                 text: "Reply with just the word hi".into(),
-                native_id: None
+                native_id: Some("msg_1ebe1a5ea001La3iZZqSTIHysx".into())
             },
             &AgentEvent::AssistantDelta {
                 text: "hi".into(),
@@ -506,4 +506,71 @@ fn kilo_refused_prompt_is_reported_dropped() {
     let drop = at(&|e| matches!(e, AgentEvent::InputDropped { .. }));
     let end = at(&|e| matches!(e, AgentEvent::TurnCompleted { .. }));
     assert!(usage < drop && drop < end);
+}
+
+// ── native ids (opencode 1.19.6, `tests/fixtures/resume.ndjson`) ─────────────────
+
+/// One conversation, two phases: the recording's `session/load` replays the stored user message
+/// and answer, and the same two lines are then fed again after the session opened, so the driver
+/// sees them live. Both phases carry the ids Kilo/OpenCode stored, and the recording's own live
+/// prompt answer carries its id too.
+#[test]
+fn a_replayed_message_carries_the_id_its_live_line_carries() {
+    let records = load("resume");
+    let cut = records
+        .iter()
+        .position(|r| matches!(r, Record::Out(l) if l.contains("\"configOptions\"")))
+        .expect("the load's answer");
+    let replayed: Vec<Record> = records[..cut]
+        .iter()
+        .filter(|r| matches!(r, Record::Out(l) if json(l)["method"] == "session/update"))
+        .cloned()
+        .collect();
+    assert_eq!(replayed.len(), 2, "the stored user message and answer");
+    let mut recs = records[..=cut].to_vec();
+    recs.extend(replayed);
+    recs.extend(records[cut + 1..].iter().cloned());
+    let r = replay(&mut AcpProtocol::new(Flavor::OpenCode.client_name()), &recs);
+    assert!(r.encode_errors.is_empty(), "{:?}", r.encode_errors);
+
+    let (history, live): (Vec<&AgentEvent>, Vec<&AgentEvent>) = r
+        .events
+        .iter()
+        .partition::<Vec<_>, _>(|e| e.as_history().is_some());
+    let history: Vec<&AgentEvent> = history
+        .into_iter()
+        .map(|e| e.as_history().expect("history").1)
+        .collect();
+    let user = "msg_1ebe1a5ea001La3iZZqSTIHysx";
+    let answer = "msg_1ebe1a601001nw72p36ewjiJdu";
+    assert_eq!(
+        history,
+        vec![
+            &AgentEvent::UserMessage {
+                text: "Reply with just the word hi".into(),
+                native_id: Some(user.into())
+            },
+            &AgentEvent::AssistantDelta {
+                text: "hi".into(),
+                message_id: Some(answer.into())
+            },
+        ]
+    );
+    // The same answer line, live: the same id.
+    assert!(
+        live.contains(&&AgentEvent::AssistantDelta {
+            text: "hi".into(),
+            message_id: Some(answer.into())
+        }),
+        "live: {live:?}"
+    );
+    // The recording's live prompt answer: a new message, its own id.
+    assert!(
+        live.iter().any(|e| matches!(
+            e,
+            AgentEvent::AssistantDelta { message_id: Some(id), .. }
+                if id == "msg_1ebe78280001CKp9JAA9hYwYMo"
+        )),
+        "live: {live:?}"
+    );
 }

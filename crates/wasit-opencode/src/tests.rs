@@ -984,7 +984,7 @@ fn history_replayed_by_session_load_is_never_an_acknowledgement() {
         inner[0],
         &AgentEvent::UserMessage {
             text: "old question".into(),
-            native_id: None
+            native_id: Some("m1".into())
         }
     );
     assert!(matches!(inner[1], AgentEvent::AssistantDelta { text, .. } if text == "old answer"));
@@ -1177,7 +1177,7 @@ fn a_replayed_user_message_is_one_event_flushed_by_the_next_message_or_the_load_
         ev,
         vec![AgentEvent::UserMessage {
             text: "ab".into(),
-            native_id: None,
+            native_id: Some("m1".into()),
         }
         .earlier(None)]
     );
@@ -1189,7 +1189,7 @@ fn a_replayed_user_message_is_one_event_flushed_by_the_next_message_or_the_load_
         ev[0],
         AgentEvent::UserMessage {
             text: "c".into(),
-            native_id: None,
+            native_id: Some("m2".into()),
         }
         .earlier(None)
     );
@@ -1572,4 +1572,61 @@ fn a_falling_session_cost_gives_no_negative_turn_usage() {
     );
     let (_, t) = finished(&mut p, 2, "b", &prompt_tokens_result(10, 2, 0));
     assert_eq!(t, None);
+}
+
+/// A tool call's `toolCallId` is its `call_id`, live and replayed alike (the line is the one
+/// `reference/kilo/subagent_bg.acp.jsonl` records for a child's glob call).
+#[test]
+fn a_tool_call_carries_its_tool_call_id_live_and_replayed() {
+    let call = r#"{"sessionUpdate":"tool_call","toolCallId":"call_bc9d4c995b294f52","title":"glob","kind":"search","status":"pending","locations":[],"rawInput":{}}"#;
+    let mut live = ready();
+    let ev = live
+        .on_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ses_1","update":{call}}}}}"#
+        ))
+        .events;
+    let started = AgentEvent::ToolCallStarted {
+        name: "glob".into(),
+        call_id: "call_bc9d4c995b294f52".into(),
+        input: json!({}),
+        is_subagent: false,
+        subagent_model: None,
+    };
+    assert_eq!(ev, vec![started.clone()]);
+    let mut p = loading(SpawnSpec::default());
+    let ev = p.on_line(&replayed(call)).events;
+    assert_eq!(ev, vec![started.earlier(None)]);
+}
+
+/// A subagent's user message carries the message id Kilo stores for it. The child is paired with
+/// its `task` call first (the tracker holds a child's events until then), as the bridge reports it.
+#[test]
+fn a_subagents_user_message_carries_its_message_id() {
+    let mut p = AcpProtocol::with_bridge("wasit-kilo");
+    p.start(&SpawnSpec::default());
+    p.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}}}"#);
+    p.on_line(SESSION_NEW);
+    p.on_line(
+        r#"{"jsonrpc":"2.0","method":"_wasit/kilo","params":{"kind":"session.created","session":"ses_c","parent":"ses_1"}}"#,
+    );
+    p.on_line(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_t","title":"task","status":"pending"}}}"#,
+    );
+    p.on_line(
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_t","status":"in_progress","rawInput":{"description":"probe","subagent_type":"explore"}}}}"#,
+    );
+    let ev = p
+        .on_line(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_c","update":{"sessionUpdate":"user_message_chunk","messageId":"msg_2110be8fc001ReEXCx05L9Aw4z","content":{"type":"text","text":"probe the files"}}}}"#,
+        )
+        .events;
+    assert!(
+        ev.iter().any(|e| matches!(
+            e,
+            AgentEvent::Scoped { event, .. }
+                if matches!(&**event, AgentEvent::UserContent { native_id: Some(id), .. }
+                    if id == "msg_2110be8fc001ReEXCx05L9Aw4z")
+        )),
+        "{ev:?}"
+    );
 }
