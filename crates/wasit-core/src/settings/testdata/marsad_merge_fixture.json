@@ -1,0 +1,2446 @@
+[
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [],
+    "name": "table: no layers",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[{\"name\":\"github\",\"transport\":\"stdio\",\"command\":\"new\",\"args\":[],\"env\":{}}],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]},\"disabled\":[{\"kind\":\"skill\",\"name\":\"review\",\"path\":\"/cfg/review/SKILL.md\"}]}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"changed\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"box\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"new\",\"args\":[],\"env\":{}}},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "skill",
+              "name": "review"
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "box",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "github",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [],
+                  "command": "new",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "table: global disables, host changes another",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "skill",
+              "name": "review"
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "box",
+          "scope": "session",
+          "session": "abcdefghijkl"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "reset",
+              "kind": "skill",
+              "name": "review"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "table: session resets what global disabled",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"extra\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"box\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"session\",\"host\":\"box\",\"session\":\"abcdefghijkl\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"x\",\"args\":[],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "host": "box",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "extra",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [],
+                  "command": "x",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "box",
+          "scope": "session",
+          "session": "abcdefghijkl"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "mcp_server",
+              "name": "extra"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "table: add then narrower disables the added item",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[{\"name\":\"github\",\"transport\":\"stdio\",\"command\":\"y\",\"args\":[],\"env\":{}}],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"changed\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"session\",\"host\":\"box\",\"session\":\"abcdefghijkl\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"y\",\"args\":[],\"env\":{}}},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "mcp_server",
+              "name": "github"
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "box",
+          "scope": "session",
+          "session": "abcdefghijkl"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "github",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [],
+                  "command": "y",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "table: re-enable a disabled inherited item by setting it",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "host": "box",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "extra",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [],
+                  "command": "x",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "box",
+          "scope": "session",
+          "session": "abcdefghijkl"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "reset",
+              "kind": "mcp_server",
+              "name": "extra"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "table: reset of an added item removes it",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[{\"name\":\"github\",\"transport\":\"stdio\",\"command\":\"new\",\"args\":[],\"env\":{}},{\"name\":\"local\",\"transport\":\"stdio\",\"command\":\"l\",\"args\":[],\"env\":{}}],\"skills\":[],\"plugins\":[],\"extra_instructions\":\"be brief\\n\\nuse tabs\",\"env\":[[\"B\",\"1\"],[\"A\",\"2\"]],\"tool_policy\":{\"disallowed_tools\":[\"WebFetch\",\"Bash\"]},\"disabled\":[{\"kind\":\"skill\",\"name\":\"review\",\"path\":\"/cfg/review/SKILL.md\"}]}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "codex",
+    "effective": "{\"driver\":\"codex\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"changed\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"box\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"new\",\"args\":[],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"local\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"box\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"box\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"l\",\"args\":[],\"env\":{}}},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"extra_instructions\":{\"value\":\"be brief\\n\\nuse tabs\",\"scopes\":[{\"scope\":\"global\"},{\"scope\":\"host\",\"host\":\"box\"}]},\"env\":[[\"B\",\"1\",{\"scope\":\"global\"}],[\"A\",\"2\",{\"scope\":\"host\",\"host\":\"box\"}]],\"disallowed_tools\":[\"WebFetch\",\"Bash\"],\"ignored\":[],\"unsupported\":[{\"item\":\"tool_policy\",\"reason\":\"codex has no per-tool deny list; use its sandbox / approval policy\"}]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [
+            "WebFetch"
+          ],
+          "env": [
+            [
+              "A",
+              "1"
+            ],
+            [
+              "B",
+              "1"
+            ]
+          ],
+          "extra_instructions": "be brief",
+          "items": [
+            {
+              "action": "disable",
+              "kind": "skill",
+              "name": "review"
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "box",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [
+            "WebFetch",
+            "Bash"
+          ],
+          "env": [
+            [
+              "A",
+              "2"
+            ]
+          ],
+          "extra_instructions": "use tabs",
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "github",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [],
+                  "command": "new",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            },
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "local",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [],
+                  "command": "l",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "provenance: codex",
+    "renderer_unsupported": [
+      {
+        "item": "tool_policy",
+        "reason": "codex has no per-tool deny list; use its sandbox / approval policy"
+      }
+    ]
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]},\"disabled\":[{\"kind\":\"plugin\",\"name\":\"demo@m\",\"path\":\"/cfg/demo@m/SKILL.md\"},{\"kind\":\"agent\",\"name\":\"helper\",\"path\":\"/cfg/helper/SKILL.md\"}]}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false,\"unsupported\":\"claude has no launch-time setting that removes a custom agent\"}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "agent",
+              "name": "helper"
+            },
+            {
+              "action": "disable",
+              "kind": "plugin",
+              "name": "demo@m"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "per-driver: disable agent and plugin",
+    "renderer_unsupported": [
+      {
+        "item": "agent:helper",
+        "reason": "claude has no launch-time setting that removes a custom agent"
+      }
+    ]
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]},\"disabled\":[{\"kind\":\"plugin\",\"name\":\"demo@m\",\"path\":\"/cfg/demo@m/SKILL.md\"},{\"kind\":\"agent\",\"name\":\"helper\",\"path\":\"/cfg/helper/SKILL.md\"}]}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "codex",
+    "effective": "{\"driver\":\"codex\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false,\"unsupported\":\"codex has no verified launch-time switch for this item\"},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false,\"unsupported\":\"codex has no verified launch-time switch for this item\"}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "agent",
+              "name": "helper"
+            },
+            {
+              "action": "disable",
+              "kind": "plugin",
+              "name": "demo@m"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "per-driver: disable agent and plugin",
+    "renderer_unsupported": [
+      {
+        "item": "plugin:demo@m",
+        "reason": "codex has no verified launch-time switch for this item"
+      },
+      {
+        "item": "agent:helper",
+        "reason": "codex has no verified launch-time switch for this item"
+      }
+    ]
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]},\"disabled\":[{\"kind\":\"plugin\",\"name\":\"demo@m\",\"path\":\"/cfg/demo@m/SKILL.md\"},{\"kind\":\"agent\",\"name\":\"helper\",\"path\":\"/cfg/helper/SKILL.md\"}]}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "opencode",
+    "effective": "{\"driver\":\"opencode\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false,\"unsupported\":\"plugin lists from the CLI's config files are concatenated; a launch-time config cannot remove one\"},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "agent",
+              "name": "helper"
+            },
+            {
+              "action": "disable",
+              "kind": "plugin",
+              "name": "demo@m"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "per-driver: disable agent and plugin",
+    "renderer_unsupported": [
+      {
+        "item": "plugin:demo@m",
+        "reason": "plugin lists from the CLI's config files are concatenated; a launch-time config cannot remove one"
+      }
+    ]
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]},\"disabled\":[{\"kind\":\"plugin\",\"name\":\"demo@m\",\"path\":\"/cfg/demo@m/SKILL.md\"},{\"kind\":\"agent\",\"name\":\"helper\",\"path\":\"/cfg/helper/SKILL.md\"}]}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "kilo",
+    "effective": "{\"driver\":\"kilo\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false,\"unsupported\":\"plugin lists from the CLI's config files are concatenated; a launch-time config cannot remove one\"},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "agent",
+              "name": "helper"
+            },
+            {
+              "action": "disable",
+              "kind": "plugin",
+              "name": "demo@m"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "per-driver: disable agent and plugin",
+    "renderer_unsupported": [
+      {
+        "item": "plugin:demo@m",
+        "reason": "plugin lists from the CLI's config files are concatenated; a launch-time config cannot remove one"
+      }
+    ]
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[{\"name\":\"wasl\",\"transport\":\"stdio\",\"command\":\"marsad-agent\",\"args\":[],\"env\":{},\"trusted\":true}],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [
+      {
+        "name": "wasl",
+        "provider": "orchestration",
+        "value": {
+          "kind": "mcp_server",
+          "server": {
+            "args": [],
+            "command": "marsad-agent",
+            "env": {},
+            "transport": "stdio"
+          }
+        }
+      }
+    ],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"wasl\",\"state\":\"automatic\",\"active\":true,\"origin\":{\"from\":\"automatic\",\"provider\":\"orchestration\"},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"marsad-agent\",\"args\":[],\"env\":{}}},\"locked\":true},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[{\"scope\":{\"scope\":\"global\"},\"item\":{\"kind\":\"skill\",\"name\":\"ghost\"},\"reason\":\"there is no such item to disable\"},{\"scope\":{\"scope\":\"global\"},\"item\":{\"kind\":\"skill\",\"name\":\"review2\"},\"reason\":\"the value is for a different kind of item\"},{\"scope\":{\"scope\":\"global\"},\"item\":{\"kind\":\"mcp_server\",\"name\":\"wasl\"},\"reason\":\"there is no such item to disable\"}],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "driver": "codex",
+              "kind": "skill",
+              "name": "review"
+            },
+            {
+              "action": "disable",
+              "kind": "skill",
+              "name": "ghost"
+            },
+            {
+              "action": "set",
+              "kind": "skill",
+              "name": "review2",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [],
+                  "command": "wrong kind",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            },
+            {
+              "action": "disable",
+              "kind": "mcp_server",
+              "name": "wasl"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "driver-scoped, ignored, automatic",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [],
+    "base": [],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [],
+    "name": "edge: no base, no layers",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/proj/github",
+          "scope": "project"
+        }
+      }
+    ],
+    "driver": "opencode",
+    "effective": "{\"driver\":\"opencode\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [],
+    "name": "edge: duplicate base name, first wins",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[{\"name\":\"github\",\"transport\":\"stdio\",\"command\":\"auto\",\"args\":[],\"env\":{},\"trusted\":true}],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]},\"disabled\":[{\"kind\":\"skill\",\"name\":\"review\",\"path\":\"/cfg/review/SKILL.md\"}]}",
+    "automatic": [
+      {
+        "name": "github",
+        "provider": "orchestration",
+        "value": {
+          "kind": "mcp_server",
+          "server": {
+            "args": [],
+            "command": "auto",
+            "env": {},
+            "transport": "stdio"
+          }
+        }
+      }
+    ],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"automatic\",\"active\":true,\"origin\":{\"from\":\"automatic\",\"provider\":\"orchestration\"},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"auto\",\"args\":[],\"env\":{}}},\"locked\":true},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"box\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "host": "box",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "skill",
+              "name": "review"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "edge: automatic replaces base item of same name",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[{\"name\":\"github\",\"transport\":\"stdio\",\"command\":\"back\",\"args\":[],\"env\":{}}],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"extra\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"box\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"box\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"x\",\"args\":[],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"changed\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"box\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"back\",\"args\":[],\"env\":{}}},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "host": "box",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "extra",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [],
+                  "command": "x",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            },
+            {
+              "action": "disable",
+              "kind": "mcp_server",
+              "name": "extra"
+            },
+            {
+              "action": "disable",
+              "kind": "mcp_server",
+              "name": "github"
+            },
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "github",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [],
+                  "command": "back",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "edge: set then disable in one layer; disable then set",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "host": "box",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "github",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [],
+                  "command": "c",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "box",
+          "scope": "session",
+          "session": "abcdefghijkl"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "reset",
+              "kind": "mcp_server",
+              "name": "github"
+            },
+            {
+              "action": "reset",
+              "kind": "mcp_server",
+              "name": "nothing"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "edge: reset of base item restores it after a change; reset of nothing is a no-op",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":\"one\\n\\ntwo\\n\\nthree\",\"env\":[[\"K\",\"b\"],[\"J\",\"z\"]],\"tool_policy\":{\"disallowed_tools\":[\"Bash\",\"Write\"]}}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "kilo",
+    "effective": "{\"driver\":\"kilo\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"extra_instructions\":{\"value\":\"one\\n\\ntwo\\n\\nthree\",\"scopes\":[{\"scope\":\"global\"},{\"scope\":\"host\",\"host\":\"box\"},{\"scope\":\"session\",\"host\":\"box\",\"session\":\"abcdefghijkl\"}]},\"env\":[[\"K\",\"b\",{\"scope\":\"global\"}],[\"J\",\"z\",{\"scope\":\"session\",\"host\":\"box\",\"session\":\"abcdefghijkl\"}]],\"disallowed_tools\":[\"Bash\",\"Write\"],\"ignored\":[],\"unsupported\":[{\"item\":\"tool_policy\",\"reason\":\"per-tool deny lists are not rendered for this CLI yet (its `permission` config is not verified)\"}]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [
+            "Bash",
+            "Bash"
+          ],
+          "env": [],
+          "extra_instructions": "",
+          "items": []
+        }
+      ],
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [
+            [
+              "K",
+              "a"
+            ],
+            [
+              "K",
+              "b"
+            ]
+          ],
+          "extra_instructions": "one",
+          "items": []
+        }
+      ],
+      [
+        {
+          "host": "box",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [
+            "Write",
+            "Bash"
+          ],
+          "env": [],
+          "extra_instructions": "two",
+          "items": []
+        }
+      ],
+      [
+        {
+          "host": "box",
+          "scope": "session",
+          "session": "abcdefghijkl"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [
+            [
+              "J",
+              "z"
+            ]
+          ],
+          "extra_instructions": "three",
+          "items": []
+        }
+      ]
+    ],
+    "name": "edge: empty instructions ignored; three layers concatenate; tools union",
+    "renderer_unsupported": [
+      {
+        "item": "tool_policy",
+        "reason": "per-tool deny lists are not rendered for this CLI yet (its `permission` config is not verified)"
+      }
+    ]
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[],\"skills\":[],\"plugins\":[],\"extra_instructions\":null,\"env\":[],\"tool_policy\":{\"disallowed_tools\":[]}}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "github",
+        "path": "/cfg/github/SKILL.md",
+        "source": {
+          "path": "/cfg/github",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "agent",
+        "name": "helper",
+        "path": "/cfg/helper/SKILL.md",
+        "source": {
+          "path": "/cfg/helper",
+          "scope": "project"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "codex",
+    "effective": "{\"driver\":\"codex\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"github\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"github\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/github\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/github/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false},{\"kind\":\"agent\",\"name\":\"helper\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"}},\"base\":{\"kind\":\"agent\",\"name\":\"helper\",\"source\":{\"scope\":\"project\",\"path\":\"/cfg/helper\"},\"enabled\":true,\"path\":\"/cfg/helper/SKILL.md\"},\"locked\":false}],\"env\":[],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": []
+        }
+      ]
+    ],
+    "name": "edge: empty layers present but nothing set",
+    "renderer_unsupported": []
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[{\"name\":\"linear\",\"transport\":\"http\",\"url\":\"https://mcp.linear.app/sse\",\"headers\":{}},{\"name\":\"playwright\",\"transport\":\"stdio\",\"command\":\"npx\",\"args\":[\"@playwright/mcp\"],\"env\":{}},{\"name\":\"postgres-ledgerline\",\"transport\":\"stdio\",\"command\":\"postgres-mcp\",\"args\":[\"postgres://localhost:5432/ledgerline_dev\"],\"env\":{}}],\"skills\":[{\"name\":\"pdf-tools\",\"root\":\"~/.marsad/skills\"}],\"plugins\":[],\"extra_instructions\":\"Follow the conventions in AGENTS.md.\",\"env\":[[\"PGHOST\",\"localhost\"]],\"tool_policy\":{\"disallowed_tools\":[]},\"disabled\":[{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"path\":\"/cfg/sentry/SKILL.md\"},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"path\":\"/cfg/demo@m/SKILL.md\"}]}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "sentry",
+        "path": "/cfg/sentry/SKILL.md",
+        "source": {
+          "path": "/cfg/sentry",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "claude",
+    "effective": "{\"driver\":\"claude\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"linear\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"http\",\"url\":\"https://mcp.linear.app/sse\",\"headers\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"playwright\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"npx\",\"args\":[\"@playwright/mcp\"],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"postgres-ledgerline\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"postgres-mcp\",\"args\":[\"postgres://localhost:5432/ledgerline_dev\"],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/sentry\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/sentry\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/sentry/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"pdf-tools\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"value\":{\"kind\":\"skill\",\"root\":\"~/.marsad/skills\"},\"locked\":false,\"unsupported\":\"claude only loads skills from a `<dir>/.claude/skills` root (via --add-dir)\"},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"session\",\"host\":\"x1\",\"session\":\"abcdefghijkl\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false}],\"extra_instructions\":{\"value\":\"Follow the conventions in AGENTS.md.\",\"scopes\":[{\"scope\":\"global\"}]},\"env\":[[\"PGHOST\",\"localhost\",{\"scope\":\"host\",\"host\":\"x1\"}]],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "extra_instructions": "Follow the conventions in AGENTS.md.",
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "linear",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "headers": {},
+                  "transport": "http",
+                  "url": "https://mcp.linear.app/sse"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "x1",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [
+            [
+              "PGHOST",
+              "localhost"
+            ]
+          ],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "mcp_server",
+              "name": "sentry"
+            },
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "postgres-ledgerline",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [
+                    "postgres://localhost:5432/ledgerline_dev"
+                  ],
+                  "command": "postgres-mcp",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "node": "orchestrator",
+          "scope": "workstream_node",
+          "workstream": "ws-invoice"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "playwright",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [
+                    "@playwright/mcp"
+                  ],
+                  "command": "npx",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            },
+            {
+              "action": "set",
+              "kind": "skill",
+              "name": "pdf-tools",
+              "value": {
+                "kind": "skill",
+                "root": "~/.marsad/skills"
+              }
+            },
+            {
+              "action": "disable",
+              "driver": "codex",
+              "kind": "skill",
+              "name": "review"
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "x1",
+          "scope": "session",
+          "session": "abcdefghijkl"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "plugin",
+              "name": "demo@m"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "stored-layer examples",
+    "renderer_unsupported": [
+      {
+        "item": "skill:pdf-tools",
+        "reason": "claude only loads skills from a `<dir>/.claude/skills` root (via --add-dir)"
+      }
+    ]
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[{\"name\":\"linear\",\"transport\":\"http\",\"url\":\"https://mcp.linear.app/sse\",\"headers\":{}},{\"name\":\"playwright\",\"transport\":\"stdio\",\"command\":\"npx\",\"args\":[\"@playwright/mcp\"],\"env\":{}},{\"name\":\"postgres-ledgerline\",\"transport\":\"stdio\",\"command\":\"postgres-mcp\",\"args\":[\"postgres://localhost:5432/ledgerline_dev\"],\"env\":{}}],\"skills\":[{\"name\":\"pdf-tools\",\"root\":\"~/.marsad/skills\"}],\"plugins\":[],\"extra_instructions\":\"Follow the conventions in AGENTS.md.\",\"env\":[[\"PGHOST\",\"localhost\"]],\"tool_policy\":{\"disallowed_tools\":[]},\"disabled\":[{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"path\":\"/cfg/sentry/SKILL.md\"},{\"kind\":\"skill\",\"name\":\"review\",\"path\":\"/cfg/review/SKILL.md\"},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"path\":\"/cfg/demo@m/SKILL.md\"}]}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "sentry",
+        "path": "/cfg/sentry/SKILL.md",
+        "source": {
+          "path": "/cfg/sentry",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "codex",
+    "effective": "{\"driver\":\"codex\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"linear\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"http\",\"url\":\"https://mcp.linear.app/sse\",\"headers\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"playwright\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"npx\",\"args\":[\"@playwright/mcp\"],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"postgres-ledgerline\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"postgres-mcp\",\"args\":[\"postgres://localhost:5432/ledgerline_dev\"],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/sentry\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/sentry\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/sentry/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"pdf-tools\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"value\":{\"kind\":\"skill\",\"root\":\"~/.marsad/skills\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"session\",\"host\":\"x1\",\"session\":\"abcdefghijkl\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false,\"unsupported\":\"codex has no verified launch-time switch for this item\"}],\"extra_instructions\":{\"value\":\"Follow the conventions in AGENTS.md.\",\"scopes\":[{\"scope\":\"global\"}]},\"env\":[[\"PGHOST\",\"localhost\",{\"scope\":\"host\",\"host\":\"x1\"}]],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "extra_instructions": "Follow the conventions in AGENTS.md.",
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "linear",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "headers": {},
+                  "transport": "http",
+                  "url": "https://mcp.linear.app/sse"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "x1",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [
+            [
+              "PGHOST",
+              "localhost"
+            ]
+          ],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "mcp_server",
+              "name": "sentry"
+            },
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "postgres-ledgerline",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [
+                    "postgres://localhost:5432/ledgerline_dev"
+                  ],
+                  "command": "postgres-mcp",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "node": "orchestrator",
+          "scope": "workstream_node",
+          "workstream": "ws-invoice"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "playwright",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [
+                    "@playwright/mcp"
+                  ],
+                  "command": "npx",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            },
+            {
+              "action": "set",
+              "kind": "skill",
+              "name": "pdf-tools",
+              "value": {
+                "kind": "skill",
+                "root": "~/.marsad/skills"
+              }
+            },
+            {
+              "action": "disable",
+              "driver": "codex",
+              "kind": "skill",
+              "name": "review"
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "x1",
+          "scope": "session",
+          "session": "abcdefghijkl"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "plugin",
+              "name": "demo@m"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "stored-layer examples",
+    "renderer_unsupported": [
+      {
+        "item": "plugin:demo@m",
+        "reason": "codex has no verified launch-time switch for this item"
+      }
+    ]
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[{\"name\":\"linear\",\"transport\":\"http\",\"url\":\"https://mcp.linear.app/sse\",\"headers\":{}},{\"name\":\"playwright\",\"transport\":\"stdio\",\"command\":\"npx\",\"args\":[\"@playwright/mcp\"],\"env\":{}},{\"name\":\"postgres-ledgerline\",\"transport\":\"stdio\",\"command\":\"postgres-mcp\",\"args\":[\"postgres://localhost:5432/ledgerline_dev\"],\"env\":{}}],\"skills\":[{\"name\":\"pdf-tools\",\"root\":\"~/.marsad/skills\"}],\"plugins\":[],\"extra_instructions\":\"Follow the conventions in AGENTS.md.\",\"env\":[[\"PGHOST\",\"localhost\"]],\"tool_policy\":{\"disallowed_tools\":[]},\"disabled\":[{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"path\":\"/cfg/sentry/SKILL.md\"},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"path\":\"/cfg/demo@m/SKILL.md\"}]}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "sentry",
+        "path": "/cfg/sentry/SKILL.md",
+        "source": {
+          "path": "/cfg/sentry",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "opencode",
+    "effective": "{\"driver\":\"opencode\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"linear\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"http\",\"url\":\"https://mcp.linear.app/sse\",\"headers\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"playwright\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"npx\",\"args\":[\"@playwright/mcp\"],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"postgres-ledgerline\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"postgres-mcp\",\"args\":[\"postgres://localhost:5432/ledgerline_dev\"],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/sentry\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/sentry\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/sentry/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"pdf-tools\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"value\":{\"kind\":\"skill\",\"root\":\"~/.marsad/skills\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"session\",\"host\":\"x1\",\"session\":\"abcdefghijkl\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false,\"unsupported\":\"plugin lists from the CLI's config files are concatenated; a launch-time config cannot remove one\"}],\"extra_instructions\":{\"value\":\"Follow the conventions in AGENTS.md.\",\"scopes\":[{\"scope\":\"global\"}]},\"env\":[[\"PGHOST\",\"localhost\",{\"scope\":\"host\",\"host\":\"x1\"}]],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "extra_instructions": "Follow the conventions in AGENTS.md.",
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "linear",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "headers": {},
+                  "transport": "http",
+                  "url": "https://mcp.linear.app/sse"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "x1",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [
+            [
+              "PGHOST",
+              "localhost"
+            ]
+          ],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "mcp_server",
+              "name": "sentry"
+            },
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "postgres-ledgerline",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [
+                    "postgres://localhost:5432/ledgerline_dev"
+                  ],
+                  "command": "postgres-mcp",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "node": "orchestrator",
+          "scope": "workstream_node",
+          "workstream": "ws-invoice"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "playwright",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [
+                    "@playwright/mcp"
+                  ],
+                  "command": "npx",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            },
+            {
+              "action": "set",
+              "kind": "skill",
+              "name": "pdf-tools",
+              "value": {
+                "kind": "skill",
+                "root": "~/.marsad/skills"
+              }
+            },
+            {
+              "action": "disable",
+              "driver": "codex",
+              "kind": "skill",
+              "name": "review"
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "x1",
+          "scope": "session",
+          "session": "abcdefghijkl"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "plugin",
+              "name": "demo@m"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "stored-layer examples",
+    "renderer_unsupported": [
+      {
+        "item": "plugin:demo@m",
+        "reason": "plugin lists from the CLI's config files are concatenated; a launch-time config cannot remove one"
+      }
+    ]
+  },
+  {
+    "agent_config": "{\"mcp_servers\":[{\"name\":\"linear\",\"transport\":\"http\",\"url\":\"https://mcp.linear.app/sse\",\"headers\":{}},{\"name\":\"playwright\",\"transport\":\"stdio\",\"command\":\"npx\",\"args\":[\"@playwright/mcp\"],\"env\":{}},{\"name\":\"postgres-ledgerline\",\"transport\":\"stdio\",\"command\":\"postgres-mcp\",\"args\":[\"postgres://localhost:5432/ledgerline_dev\"],\"env\":{}}],\"skills\":[{\"name\":\"pdf-tools\",\"root\":\"~/.marsad/skills\"}],\"plugins\":[],\"extra_instructions\":\"Follow the conventions in AGENTS.md.\",\"env\":[[\"PGHOST\",\"localhost\"]],\"tool_policy\":{\"disallowed_tools\":[]},\"disabled\":[{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"path\":\"/cfg/sentry/SKILL.md\"},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"path\":\"/cfg/demo@m/SKILL.md\"}]}",
+    "automatic": [],
+    "base": [
+      {
+        "enabled": true,
+        "kind": "mcp_server",
+        "mcp": {
+          "args": [],
+          "command": "orig",
+          "env": {},
+          "transport": "stdio"
+        },
+        "name": "sentry",
+        "path": "/cfg/sentry/SKILL.md",
+        "source": {
+          "path": "/cfg/sentry",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "skill",
+        "name": "review",
+        "path": "/cfg/review/SKILL.md",
+        "source": {
+          "path": "/cfg/review",
+          "scope": "user"
+        }
+      },
+      {
+        "enabled": true,
+        "kind": "plugin",
+        "name": "demo@m",
+        "path": "/cfg/demo@m/SKILL.md",
+        "source": {
+          "path": "/cfg/demo@m",
+          "scope": "user"
+        }
+      }
+    ],
+    "driver": "kilo",
+    "effective": "{\"driver\":\"kilo\",\"items\":[{\"kind\":\"mcp_server\",\"name\":\"linear\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"global\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"http\",\"url\":\"https://mcp.linear.app/sse\",\"headers\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"playwright\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"npx\",\"args\":[\"@playwright/mcp\"],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"postgres-ledgerline\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"value\":{\"kind\":\"mcp_server\",\"server\":{\"transport\":\"stdio\",\"command\":\"postgres-mcp\",\"args\":[\"postgres://localhost:5432/ledgerline_dev\"],\"env\":{}}},\"locked\":false},{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/sentry\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"host\",\"host\":\"x1\"}},\"base\":{\"kind\":\"mcp_server\",\"name\":\"sentry\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/sentry\"},\"enabled\":true,\"mcp\":{\"transport\":\"stdio\",\"command\":\"orig\",\"args\":[],\"env\":{}},\"path\":\"/cfg/sentry/SKILL.md\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"pdf-tools\",\"state\":\"added\",\"active\":true,\"origin\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"workstream_node\",\"workstream\":\"ws-invoice\",\"node\":\"orchestrator\"}},\"value\":{\"kind\":\"skill\",\"root\":\"~/.marsad/skills\"},\"locked\":false},{\"kind\":\"skill\",\"name\":\"review\",\"state\":\"inherited\",\"active\":true,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"}},\"base\":{\"kind\":\"skill\",\"name\":\"review\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/review\"},\"enabled\":true,\"path\":\"/cfg/review/SKILL.md\"},\"locked\":false},{\"kind\":\"plugin\",\"name\":\"demo@m\",\"state\":\"disabled\",\"active\":false,\"origin\":{\"from\":\"agent\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"}},\"changed_by\":{\"from\":\"layer\",\"scope\":{\"scope\":\"session\",\"host\":\"x1\",\"session\":\"abcdefghijkl\"}},\"base\":{\"kind\":\"plugin\",\"name\":\"demo@m\",\"source\":{\"scope\":\"user\",\"path\":\"/cfg/demo@m\"},\"enabled\":true,\"path\":\"/cfg/demo@m/SKILL.md\"},\"locked\":false,\"unsupported\":\"plugin lists from the CLI's config files are concatenated; a launch-time config cannot remove one\"}],\"extra_instructions\":{\"value\":\"Follow the conventions in AGENTS.md.\",\"scopes\":[{\"scope\":\"global\"}]},\"env\":[[\"PGHOST\",\"localhost\",{\"scope\":\"host\",\"host\":\"x1\"}]],\"disallowed_tools\":[],\"ignored\":[],\"unsupported\":[]}",
+    "layers": [
+      [
+        {
+          "scope": "global"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "extra_instructions": "Follow the conventions in AGENTS.md.",
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "linear",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "headers": {},
+                  "transport": "http",
+                  "url": "https://mcp.linear.app/sse"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "x1",
+          "scope": "host"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [
+            [
+              "PGHOST",
+              "localhost"
+            ]
+          ],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "mcp_server",
+              "name": "sentry"
+            },
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "postgres-ledgerline",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [
+                    "postgres://localhost:5432/ledgerline_dev"
+                  ],
+                  "command": "postgres-mcp",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "node": "orchestrator",
+          "scope": "workstream_node",
+          "workstream": "ws-invoice"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "set",
+              "kind": "mcp_server",
+              "name": "playwright",
+              "value": {
+                "kind": "mcp_server",
+                "server": {
+                  "args": [
+                    "@playwright/mcp"
+                  ],
+                  "command": "npx",
+                  "env": {},
+                  "transport": "stdio"
+                }
+              }
+            },
+            {
+              "action": "set",
+              "kind": "skill",
+              "name": "pdf-tools",
+              "value": {
+                "kind": "skill",
+                "root": "~/.marsad/skills"
+              }
+            },
+            {
+              "action": "disable",
+              "driver": "codex",
+              "kind": "skill",
+              "name": "review"
+            }
+          ]
+        }
+      ],
+      [
+        {
+          "host": "x1",
+          "scope": "session",
+          "session": "abcdefghijkl"
+        },
+        {
+          "disallowed_tools": [],
+          "env": [],
+          "items": [
+            {
+              "action": "disable",
+              "kind": "plugin",
+              "name": "demo@m"
+            }
+          ]
+        }
+      ]
+    ],
+    "name": "stored-layer examples",
+    "renderer_unsupported": [
+      {
+        "item": "plugin:demo@m",
+        "reason": "plugin lists from the CLI's config files are concatenated; a launch-time config cannot remove one"
+      }
+    ]
+  }
+]
