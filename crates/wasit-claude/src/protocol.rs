@@ -1014,7 +1014,13 @@ impl ClaudeProtocol {
             }
         }
         if !user_parts.is_empty() {
-            out.push(AgentEvent::UserContent { parts: user_parts }.scoped(scope));
+            out.push(
+                AgentEvent::UserContent {
+                    parts: user_parts,
+                    native_id: None,
+                }
+                .scoped(scope),
+            );
         }
         out
     }

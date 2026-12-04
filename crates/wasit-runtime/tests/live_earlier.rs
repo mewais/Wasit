@@ -56,7 +56,7 @@ async fn claude_p(cwd: &std::path::Path, args: &[&str]) -> serde_json::Value {
 fn item_text(e: &wasit_runtime::wire::SessionEvent) -> String {
     match &e.kind {
         SessionEventKind::Agent { event } => match event.as_history() {
-            Some((_, AgentEvent::UserMessage { text })) => format!("user:{text}"),
+            Some((_, AgentEvent::UserMessage { text, .. })) => format!("user:{text}"),
             Some((_, AgentEvent::AssistantDelta { text, .. })) => format!("assistant:{text}"),
             Some((_, other)) => format!("other:{other:?}"),
             None => panic!("a live event among the earlier items"),

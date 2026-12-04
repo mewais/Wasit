@@ -983,7 +983,8 @@ fn history_replayed_by_session_load_is_never_an_acknowledgement() {
     assert_eq!(
         inner[0],
         &AgentEvent::UserMessage {
-            text: "old question".into()
+            text: "old question".into(),
+            native_id: None
         }
     );
     assert!(matches!(inner[1], AgentEvent::AssistantDelta { text, .. } if text == "old answer"));
@@ -1174,7 +1175,11 @@ fn a_replayed_user_message_is_one_event_flushed_by_the_next_message_or_the_load_
     let ev = p.on_line(&user("m2", "c")).events;
     assert_eq!(
         ev,
-        vec![AgentEvent::UserMessage { text: "ab".into() }.earlier(None)]
+        vec![AgentEvent::UserMessage {
+            text: "ab".into(),
+            native_id: None,
+        }
+        .earlier(None)]
     );
     // The load result flushes the last one, ahead of SessionInit.
     let ev = p
@@ -1182,7 +1187,11 @@ fn a_replayed_user_message_is_one_event_flushed_by_the_next_message_or_the_load_
         .events;
     assert_eq!(
         ev[0],
-        AgentEvent::UserMessage { text: "c".into() }.earlier(None)
+        AgentEvent::UserMessage {
+            text: "c".into(),
+            native_id: None,
+        }
+        .earlier(None)
     );
     assert!(matches!(ev[1], AgentEvent::SessionInit { .. }));
     // An image in a replayed user message is history content next to the text.

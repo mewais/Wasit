@@ -1320,10 +1320,22 @@ fn history_item(item: &Value, turn_ms: Option<u64>, out: &mut Vec<AgentEvent>) -
             }
             let text = text.join("\n");
             if !text.is_empty() {
-                out.push(AgentEvent::UserMessage { text }.earlier(started));
+                out.push(
+                    AgentEvent::UserMessage {
+                        text,
+                        native_id: None,
+                    }
+                    .earlier(started),
+                );
             }
             if !parts.is_empty() {
-                out.push(AgentEvent::UserContent { parts }.earlier(started));
+                out.push(
+                    AgentEvent::UserContent {
+                        parts,
+                        native_id: None,
+                    }
+                    .earlier(started),
+                );
             }
         }
         "agentMessage" => {

@@ -45,15 +45,15 @@
 //! knows of their loading is `snapshot.earlier`. The rule for when history is missing is in
 //! [`Core::earlier_on_start`].
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use wasit_control::TraceId;
 use wasit_core::tasks::{self, BackgroundChange};
 use wasit_core::{
     AgentEvent, Command, DriverCapabilities, DriverDescriptor, DriverError, Encoded, GateReason,
-    InputDropReason, InputId, LocalShellOrigin, Protocol, ResumeMode, SavesConversation, Scope,
-    SpawnSpec, Step, TaskOutcome, TurnBinding,
+    HarnessFacts, InputDropReason, InputId, LocalShellOrigin, Protocol, ResumeMode, Revision,
+    SavesConversation, Scope, SpawnSpec, Step, TaskOutcome, TurnBinding,
 };
 use wasit_shim::{Kind, Record};
 
@@ -79,6 +79,10 @@ const MAX_OWED: usize = 4096;
 const MAX_OPEN_INPUTS: usize = 4096;
 /// Cap on prompt texts kept for the turn that will run them (`TurnInfo::prompt`).
 const MAX_PROMPT_TEXTS: usize = 64;
+/// Cap on native ids remembered for deduplicating conversation reads. Evicting the oldest is
+/// safe: reads that reach further back anchor at the first known item and split earlier vs later
+/// around it, so anything before the cap becomes "earlier" when met again.
+pub(crate) const MAX_NATIVE_IDS: usize = 4096;
 
 /// What the runtime knows about the agent's own conversation of a session: its id, and whether
 /// the agent's storage holds the conversation. Derived only from the session's creation and the
@@ -126,6 +130,26 @@ enum SavedFact {
     TurnStarted,
 }
 use SavedFact::{Reported, TurnStarted};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NativeIdKey {
+    scope: Option<String>,
+    id: String,
+}
+
+fn native_key(item: &wasit_core::ConversationItem) -> NativeIdKey {
+    match &item.event {
+        AgentEvent::Scoped { scope, .. } => NativeIdKey::new(Some(scope), item.native_id.clone()),
+        _ => NativeIdKey::new(None, item.native_id.clone()),
+    }
+}
+
+/// A conversation read split by [`Core::place_read_items`].
+struct PlacedRead {
+    earlier: Vec<(NativeIdKey, wasit_core::ConversationItem)>,
+    later: Vec<(NativeIdKey, wasit_core::ConversationItem)>,
+    id_less: u64,
+}
 
 /// How to start the next process generation of an ended session ([`Core::continue_plan`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -245,6 +269,7 @@ pub(crate) fn blank_snapshot(
         background_running: 0,
         plan: Vec::new(),
         last_activity_ms: meta.created_at_ms,
+        external_activity_at: None,
         exit: None,
         stderr_tail: Vec::new(),
         cursor: 0,
@@ -404,6 +429,7 @@ impl Emitter {
         self.events.push(SessionEvent {
             cursor,
             t: self.t,
+            replayed: false,
             kind,
         });
     }
@@ -418,9 +444,23 @@ impl Emitter {
         self.earlier.push(SessionEvent {
             cursor,
             t: self.t,
+            replayed: false,
             kind: SessionEventKind::Agent { event },
         });
         true
+    }
+
+    /// A live event reconstructed from a conversation read: it is part of the session's own
+    /// transcript, but marked as replayed so gates and other side effects stay inert.
+    fn push_replayed(&mut self, event: AgentEvent) {
+        let cursor = self.next_cursor();
+        self.next += 1;
+        self.events.push(SessionEvent {
+            cursor,
+            t: self.t,
+            replayed: true,
+            kind: SessionEventKind::Agent { event },
+        });
     }
 }
 
@@ -514,6 +554,15 @@ pub(crate) struct Core {
     gate_facts: Vec<GateFact>,
     /// The conversation's earlier history (see [`EarlierCore`]).
     earlier: EarlierCore,
+    /// Native ids the session has already seen (live events and applied read items). Used to
+    /// deduplicate conversation reads against what the journal already holds. Bounded for
+    /// replay: eviction is safe because older reads split at the first known item.
+    known_native_ids: HashSet<NativeIdKey>,
+    known_native_ids_order: VecDeque<NativeIdKey>,
+    /// The harness revision last applied from a conversation read, if any.
+    last_read_revision: Option<Revision>,
+    /// The facts last applied from a conversation read, if any.
+    last_read_facts: Option<HarnessFacts>,
 }
 
 /// How many withdrawn external gate ids are remembered for refusing late answers.
@@ -530,6 +579,25 @@ fn push_bounded<T>(q: &mut VecDeque<T>, item: T, max: usize) {
     q.push_back(item);
     while q.len() > max {
         q.pop_front();
+    }
+}
+
+fn native_id_of(event: &AgentEvent) -> Option<String> {
+    match event {
+        AgentEvent::TurnStarted { native_turn_id, .. } => native_turn_id.clone(),
+        AgentEvent::AssistantDelta { message_id, .. }
+        | AgentEvent::AssistantContent { message_id, .. }
+        | AgentEvent::ThinkingDelta { message_id, .. } => message_id.clone(),
+        AgentEvent::ToolCallStarted { call_id, .. }
+        | AgentEvent::ToolCallUpdated { call_id, .. }
+        | AgentEvent::ToolCallFinished { call_id, .. } => Some(call_id.clone()),
+        AgentEvent::TaskStarted { call_id, .. }
+        | AgentEvent::TaskProgress { call_id, .. }
+        | AgentEvent::TaskEnded { call_id, .. } => call_id.clone(),
+        AgentEvent::Scoped { .. } => None,
+        AgentEvent::UserMessage { native_id, .. } => native_id.clone(),
+        AgentEvent::UserContent { native_id, .. } => native_id.clone(),
+        _ => None,
     }
 }
 
@@ -606,6 +674,15 @@ fn push_subagent(
     }
 }
 
+impl NativeIdKey {
+    fn new(scope: Option<&Scope>, id: String) -> Self {
+        NativeIdKey {
+            scope: scope.map(|s| s.call_id.clone()),
+            id,
+        }
+    }
+}
+
 /// The tool call that started subagent `call_id` returned. For a subagent the agent reports a
 /// task for, that is not its end (a backgrounded one returns at once): the task's end is.
 fn finish_subagent_call(subagents: &mut [SubagentInfo], call_id: &str, ok: bool, t: u64) {
@@ -668,6 +745,29 @@ fn sync_subagents(subagents: &mut [SubagentInfo], tasks: &[wasit_core::TaskInfo]
 }
 
 impl Core {
+    fn push_known_native_id(&mut self, key: NativeIdKey) {
+        if self.known_native_ids.insert(key.clone()) {
+            self.known_native_ids_order.push_back(key.clone());
+            if self.known_native_ids_order.len() > MAX_NATIVE_IDS {
+                if let Some(old) = self.known_native_ids_order.pop_front() {
+                    self.known_native_ids.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn record_native_id_scoped(&mut self, scope: Option<&Scope>, event: &AgentEvent) {
+        match event {
+            AgentEvent::Scoped { scope: s, event } => self.record_native_id_scoped(Some(s), event),
+            other => {
+                if let Some(id) = native_id_of(other) {
+                    let key = NativeIdKey::new(scope, id);
+                    self.push_known_native_id(key);
+                }
+            }
+        }
+    }
+
     /// Modes to offer until (unless) the CLI reports its own list.
     pub(crate) fn hint_modes(&mut self, modes: Vec<wasit_core::SessionMode>) {
         if self.snap.available_modes.is_empty() {
@@ -705,6 +805,10 @@ impl Core {
             withdrawn: VecDeque::new(),
             gate_facts: Vec::new(),
             earlier: EarlierCore::default(),
+            known_native_ids: HashSet::new(),
+            known_native_ids_order: VecDeque::new(),
+            last_read_revision: None,
+            last_read_facts: None,
         }
     }
 
@@ -730,6 +834,79 @@ impl Core {
 
     pub(crate) fn snapshot(&self) -> &SessionSnapshot {
         &self.snap
+    }
+
+    /// The last harness revision applied from a conversation read, when any.
+    pub(crate) fn last_read_revision(&self) -> Option<&Revision> {
+        self.last_read_revision.as_ref()
+    }
+
+    /// The last harness facts applied from a conversation read, when any.
+    pub(crate) fn last_read_facts(&self) -> Option<&HarnessFacts> {
+        self.last_read_facts.as_ref()
+    }
+
+    /// The part of a conversation the core has not seen yet, already placed: the returned items
+    /// are in harness order and the first `earlier` of them belong to the earlier history, the
+    /// rest are replayed as live events. The actor journals exactly this, so a replay applies it
+    /// without needing the items the core already knew (see [`Core::place_read_items`]).
+    pub(crate) fn unknown_items(
+        &self,
+        items: &[wasit_core::ConversationItem],
+    ) -> (Vec<wasit_core::ConversationItem>, usize) {
+        let placed = self.place_read_items(items.iter().cloned());
+        let earlier = placed.earlier.len();
+        let delta = placed
+            .earlier
+            .into_iter()
+            .chain(placed.later)
+            .map(|(_, item)| item)
+            .collect();
+        (delta, earlier)
+    }
+
+    /// The one placement rule for a conversation read: items without a `native_id` are only
+    /// counted; already-known ids (and repeats within the read) are dropped; unknown items before
+    /// the first known item are earlier history, those after it are live. With nothing known
+    /// yet, everything is earlier history; with no overlap but known ids, everything is live.
+    fn place_read_items(
+        &self,
+        items: impl IntoIterator<Item = wasit_core::ConversationItem>,
+    ) -> PlacedRead {
+        let mut keyed: Vec<(NativeIdKey, wasit_core::ConversationItem)> = Vec::new();
+        let mut id_less: u64 = 0;
+        for item in items {
+            if item.native_id.is_empty() {
+                id_less = id_less.saturating_add(1);
+                continue;
+            }
+            keyed.push((native_key(&item), item));
+        }
+        let first_known_pos = keyed
+            .iter()
+            .position(|(key, _)| self.known_native_ids.contains(key));
+        let (earlier, later) = match first_known_pos {
+            Some(pos) => {
+                let mut tail = keyed.split_off(pos);
+                tail.remove(0);
+                (keyed, tail)
+            }
+            None if self.known_native_ids.is_empty() => (keyed, Vec::new()),
+            None => (Vec::new(), keyed),
+        };
+        let mut seen: HashSet<NativeIdKey> = HashSet::new();
+        let mut fresh = |list: Vec<(NativeIdKey, wasit_core::ConversationItem)>| {
+            list.into_iter()
+                .filter(|(key, _)| !self.known_native_ids.contains(key) && seen.insert(key.clone()))
+                .collect::<Vec<_>>()
+        };
+        let earlier = fresh(earlier);
+        let later = fresh(later);
+        PlacedRead {
+            earlier,
+            later,
+            id_less,
+        }
     }
 
     pub(crate) fn last_seq(&self) -> u64 {
@@ -876,7 +1053,7 @@ impl Core {
         }
         let mut kinds = Vec::new();
         for event in self.end_inputs().into_iter().chain(self.lost_task_ends()) {
-            self.reduce(&event, 0, self.snap.last_activity_ms);
+            self.reduce(&event, 0, self.snap.last_activity_ms, false);
             kinds.push(SessionEventKind::Agent { event });
         }
         self.lost = Some(reason.to_string());
@@ -910,6 +1087,7 @@ impl Core {
             .map(|(i, kind)| SessionEvent {
                 cursor: slot - (n - 1 - i as u64),
                 t,
+                replayed: false,
                 kind,
             })
             .collect()
@@ -1199,10 +1377,17 @@ impl Core {
                     origin: LocalShellOrigin::Host,
                 };
                 let cursor = em.next_cursor();
-                self.reduce(&event, cursor, em.t);
+                self.reduce(&event, cursor, em.t, false);
                 em.push(SessionEventKind::Agent { event });
                 out.resolved.push((token, CommandStatus::Sent));
             }
+            NoteKind::Runtime(RuntimeNote::ConversationRead {
+                revision,
+                items,
+                earlier,
+                facts,
+                external,
+            }) => self.on_conversation_read(revision, items, earlier, facts, external, em, out),
             NoteKind::StdinClosed => self.close_owed = false,
             NoteKind::StdinError(error) => {
                 if self.last_echoed.is_empty() {
@@ -1579,7 +1764,7 @@ impl Core {
             });
             let event = AgentEvent::GateRequested { gate };
             let cursor = em.next_cursor();
-            self.reduce(&event, cursor, t);
+            self.reduce(&event, cursor, t, false);
             em.push(SessionEventKind::Agent { event });
             if let Some(binding) = binding {
                 self.bind_to_turn(rid, binding, t, em);
@@ -1629,7 +1814,7 @@ impl Core {
             reason: Some(reason),
         };
         let cursor = em.next_cursor();
-        self.reduce(&event, cursor, t);
+        self.reduce(&event, cursor, t, false);
         em.push(SessionEventKind::Agent { event });
     }
 
@@ -1743,7 +1928,7 @@ impl Core {
     fn end_generation_inputs(&mut self, em: &mut Emitter) {
         for event in self.end_inputs() {
             let cursor = em.next_cursor();
-            self.reduce(&event, cursor, em.t);
+            self.reduce(&event, cursor, em.t, false);
             em.push(SessionEventKind::Agent { event });
         }
     }
@@ -1780,7 +1965,7 @@ impl Core {
     fn end_generation_tasks(&mut self, em: &mut Emitter) {
         for event in self.lost_task_ends() {
             let cursor = em.next_cursor();
-            self.reduce(&event, cursor, em.t);
+            self.reduce(&event, cursor, em.t, false);
             em.push(SessionEventKind::Agent { event });
         }
     }
@@ -1819,7 +2004,7 @@ impl Core {
                 _ => {}
             }
             let cursor = em.next_cursor();
-            self.reduce(&event, cursor, em.t);
+            self.reduce(&event, cursor, em.t, false);
             let opened = matches!(event, AgentEvent::SessionInit { .. });
             em.push(SessionEventKind::Agent { event });
             if opened {
@@ -1851,10 +2036,79 @@ impl Core {
         }
     }
 
+    /// Apply conversation facts the harness reports for a read to the snapshot.
+    fn apply_harness_facts(&mut self, facts: &HarnessFacts) {
+        let running = matches!(self.gen, Gen::Running(_));
+
+        if let Some(title) = &facts.title {
+            if !running || self.snap.title.is_none() {
+                self.snap.title = Some(truncate(title, TITLE_CHARS));
+            }
+        }
+
+        if let Some(usage) = &facts.usage {
+            let baseline = self
+                .snap
+                .live_usage
+                .as_ref()
+                .unwrap_or(&self.snap.usage)
+                .clone();
+            let usage_ge = |a: &wasit_core::Usage, b: &wasit_core::Usage| {
+                a.input_tokens >= b.input_tokens
+                    && a.output_tokens >= b.output_tokens
+                    && a.cache_read_tokens >= b.cache_read_tokens
+                    && a.cache_creation_tokens >= b.cache_creation_tokens
+                    && a.cost_usd >= b.cost_usd
+            };
+
+            if usage_ge(usage, &baseline) {
+                self.snap.usage = usage.clone();
+            } else {
+                self.snap.usage = baseline;
+            }
+        }
+
+        if let Some(model) = &facts.model {
+            if !running || self.snap.model.is_none() {
+                self.snap.model = Some(model.clone());
+            }
+        }
+
+        if let Some(mode) = &facts.mode {
+            if !running || self.snap.mode.is_none() {
+                self.snap.mode = Some(mode.clone());
+            }
+        }
+
+        if let Some(slash_commands) = &facts.slash_commands {
+            if !running || self.snap.slash_commands.is_empty() {
+                self.snap.slash_commands = slash_commands.clone();
+            }
+        }
+    }
+
+    /// Record the native id an event carries, if any, so conversation reads deduplicate against
+    /// live events and earlier reads.
+    fn record_native_id(&mut self, event: &AgentEvent) {
+        self.record_native_id_scoped(None, event);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_native_id_for_test(&self, scope: Option<&Scope>, id: &str) -> bool {
+        self.known_native_ids
+            .contains(&NativeIdKey::new(scope, id.to_string()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_id_count_for_test(&self) -> usize {
+        self.known_native_ids.len()
+    }
+
     /// What an event of a subagent's own conversation does to the session: it is never part of
     /// the session's turn (no tool counts, no current tool, no usage meters); it counts toward
     /// the subagent it belongs to.
     fn reduce_scoped(&mut self, scope: &Scope, event: &AgentEvent, t: u64) {
+        self.record_native_id_scoped(Some(scope), event);
         let s = &mut self.snap;
         let known =
             |subs: &mut Vec<SubagentInfo>| subs.iter().position(|a| a.call_id == scope.call_id);
@@ -1887,7 +2141,11 @@ impl Core {
         }
     }
 
-    fn reduce(&mut self, event: &AgentEvent, cursor: u64, t: u64) {
+    fn reduce(&mut self, event: &AgentEvent, cursor: u64, t: u64, replayed: bool) {
+        self.record_native_id(event);
+        if replayed {
+            return;
+        }
         if let AgentEvent::Scoped { scope, event } = event {
             self.reduce_scoped(scope, event, t);
             return;
@@ -2059,24 +2317,28 @@ impl Core {
             // Handled before the match: see `reduce_scoped`.
             AgentEvent::Scoped { .. } => {}
             AgentEvent::GateRequested { gate } => {
-                if !self.external.contains_key(gate.request_id()) {
-                    self.gate_facts.push(GateFact::Raised {
+                if replayed {
+                    // Replayed gates are inert: they do not enter the pending list or move the phase.
+                } else {
+                    if !self.external.contains_key(gate.request_id()) {
+                        self.gate_facts.push(GateFact::Raised {
+                            request_id: gate.request_id().to_string(),
+                            kind: gate_kind(gate),
+                            bound_to: "none",
+                        });
+                    }
+                    s.pending_gates
+                        .retain(|g| g.gate.request_id() != gate.request_id());
+                    s.pending_gates.push(PendingGate {
+                        gate: gate.clone(),
+                        raised_at_ms: t,
+                        cursor,
+                    });
+                    cause = Some(PhaseCause::GateRaised {
                         request_id: gate.request_id().to_string(),
-                        kind: gate_kind(gate),
-                        bound_to: "none",
+                        external: self.external.contains_key(gate.request_id()),
                     });
                 }
-                s.pending_gates
-                    .retain(|g| g.gate.request_id() != gate.request_id());
-                s.pending_gates.push(PendingGate {
-                    gate: gate.clone(),
-                    raised_at_ms: t,
-                    cursor,
-                });
-                cause = Some(PhaseCause::GateRaised {
-                    request_id: gate.request_id().to_string(),
-                    external: self.external.contains_key(gate.request_id()),
-                });
             }
             AgentEvent::GateResolved { request_id, reason } => {
                 s.pending_gates
@@ -2457,6 +2719,104 @@ impl Core {
         self.earlier.decided
     }
 
+    /// Apply a conversation read from the harness's own record. With `earlier` given, the items
+    /// were already placed by [`Core::unknown_items`] when the read was journaled: the first
+    /// `earlier` are earlier history, the rest live. Without it (journals written before deltas),
+    /// the items are the whole conversation and are placed here by the same rule.
+    #[allow(clippy::too_many_arguments)]
+    fn on_conversation_read(
+        &mut self,
+        revision: Revision,
+        items: Vec<wasit_core::ConversationItem>,
+        earlier: Option<usize>,
+        facts: HarnessFacts,
+        external: bool,
+        em: &mut Emitter,
+        out: &mut Output,
+    ) {
+        self.last_read_revision = Some(revision);
+        self.last_read_facts = Some(facts.clone());
+        let mut applied_any = false;
+
+        if self.lost.is_some() && matches!(self.gen, Gen::Running(_)) {
+            self.lost = None;
+        }
+        self.apply_harness_facts(&facts);
+        let placed = match earlier {
+            Some(n) => {
+                let mut keyed: Vec<_> = items
+                    .into_iter()
+                    .filter(|item| !item.native_id.is_empty())
+                    .map(|item| (native_key(&item), item))
+                    .collect();
+                let later = keyed.split_off(n.min(keyed.len()));
+                PlacedRead {
+                    earlier: keyed,
+                    later,
+                    id_less: 0,
+                }
+            }
+            None => self.place_read_items(items),
+        };
+        if placed.id_less > 0 {
+            self.earlier.info.gaps.omitted = self
+                .earlier
+                .info
+                .gaps
+                .omitted
+                .saturating_add(placed.id_less);
+        }
+        let (earlier, later) = (placed.earlier, placed.later);
+        let mut earlier_added = false;
+        for (key, item) in earlier {
+            if self.known_native_ids.contains(&key) {
+                continue;
+            }
+            self.push_known_native_id(key);
+            let mut event = AgentEvent::History {
+                at_ms: item.at_ms,
+                event: Box::new(item.event),
+            };
+            crate::media::externalize(&mut event, &mut out.blobs);
+            if em.push_earlier(event) {
+                self.earlier.info.items += 1;
+                earlier_added = true;
+                applied_any = true;
+            } else {
+                self.earlier.info.gaps.omitted += 1;
+            }
+        }
+        if earlier_added {
+            if self.earlier.info.state == EarlierState::Loading && self.earlier.import.is_some() {
+                // A read can add to the earlier history while an import is still running; keep
+                // the import state so the actor continues the ongoing load.
+                self.earlier_changed(em);
+            } else {
+                self.earlier.closed = true;
+                self.earlier.info.state = EarlierState::Loaded {
+                    complete: self.earlier.info.gaps.is_empty(),
+                };
+                self.earlier_changed(em);
+            }
+        }
+        for (key, item) in later {
+            if self.known_native_ids.contains(&key) {
+                continue;
+            }
+            self.push_known_native_id(key);
+            let mut event = item.event;
+            crate::media::externalize(&mut event, &mut out.blobs);
+            let cursor = em.next_cursor();
+            self.reduce(&event, cursor, em.t, true);
+            em.push_replayed(event);
+            applied_any = true;
+        }
+
+        if external && applied_any {
+            self.snap.external_activity_at = Some(em.t);
+        }
+    }
+
     /// The import the actor must run now (or carry on), when there is one: the history is being
     /// loaded from the agent's file, the process runs, and not every chunk is journaled.
     pub(crate) fn earlier_work(&self) -> Option<ImportWork> {
@@ -2492,11 +2852,16 @@ impl Core {
                 Phase::Idle | Phase::Exited { .. } | Phase::Failed { .. }
             )
         {
-            let first = em.events.iter().find_map(|e| match &e.kind {
-                SessionEventKind::Agent { event } => {
-                    activity(event).filter(|_| !self.explained_by_a_known_subagent(event))
+            let first = em.events.iter().find_map(|e| {
+                if e.replayed {
+                    return None;
                 }
-                _ => None,
+                match &e.kind {
+                    SessionEventKind::Agent { event } => {
+                        activity(event).filter(|_| !self.explained_by_a_known_subagent(event))
+                    }
+                    _ => None,
+                }
             });
             if let Some(first) = first {
                 self.anomaly_reported = true;

@@ -7,7 +7,8 @@
 use serde::{Deserialize, Serialize};
 use wasit_control::TraceId;
 use wasit_core::{
-    AgentEvent, Command, GateReason, GateRequest, HistoryReport, SpawnSpec, TurnBinding,
+    AgentEvent, Command, ConversationItem, GateReason, GateRequest, HarnessFacts, HistoryReport,
+    Revision, SpawnSpec, TurnBinding,
 };
 
 use crate::wire::{EarlierUnavailable, NoticeCode};
@@ -113,6 +114,22 @@ pub(crate) enum RuntimeNote {
         output: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         output_truncated: bool,
+    },
+    /// A read of the harness's own record of the conversation. The runtime journaled this so a
+    /// replay applies the same items; the core deduplicates by `native_id` against live events
+    /// and earlier reads.
+    ConversationRead {
+        revision: Revision,
+        items: Vec<ConversationItem>,
+        /// How many leading `items` are earlier history, the rest being live: the read was
+        /// journaled as an already-placed delta. Absent in journals that hold the whole
+        /// conversation, which the core places on replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        earlier: Option<usize>,
+        #[serde(default)]
+        facts: HarnessFacts,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        external: bool,
     },
 }
 
@@ -278,7 +295,11 @@ mod tests {
         for n in [
             RuntimeNote::EarlierChunk {
                 first: 40,
-                events: vec![AgentEvent::UserMessage { text: "q".into() }.earlier(Some(5))],
+                events: vec![AgentEvent::UserMessage {
+                    text: "q".into(),
+                    native_id: None,
+                }
+                .earlier(Some(5))],
             },
             RuntimeNote::EarlierEnd {
                 report: HistoryReport {
@@ -304,6 +325,20 @@ mod tests {
                 exit_code: None,
                 output: String::new(),
                 output_truncated: false,
+            },
+            RuntimeNote::ConversationRead {
+                revision: Revision::new("r1"),
+                items: vec![ConversationItem {
+                    native_id: "m1".into(),
+                    at_ms: Some(1),
+                    event: AgentEvent::UserMessage {
+                        text: "hi".into(),
+                        native_id: None,
+                    },
+                }],
+                earlier: Some(1),
+                facts: HarnessFacts::default(),
+                external: true,
             },
         ] {
             assert_eq!(classify(&n.to_value()), NoteKind::Runtime(n));

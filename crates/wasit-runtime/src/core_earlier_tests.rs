@@ -202,7 +202,8 @@ fn a_replayed_conversation_is_history_and_changes_no_live_state() {
     assert_eq!(
         first,
         &AgentEvent::UserMessage {
-            text: "hello".into()
+            text: "hello".into(),
+            native_id: None,
         }
     );
     assert!(
@@ -354,7 +355,11 @@ fn claude_spec(resume: ResumeMode) -> SpawnSpec {
 }
 
 fn item(text: &str, at: u64) -> AgentEvent {
-    AgentEvent::UserMessage { text: text.into() }.earlier(Some(at))
+    AgentEvent::UserMessage {
+        text: text.into(),
+        native_id: None,
+    }
+    .earlier(Some(at))
 }
 
 fn plan() -> EarlierPlan {
@@ -504,7 +509,7 @@ fn a_chunk_journaled_twice_or_overlapping_is_never_added_twice() {
         .earlier
         .iter()
         .map(|e| match history_of(e).1 {
-            AgentEvent::UserMessage { text } => text.clone(),
+            AgentEvent::UserMessage { text, .. } => text.clone(),
             other => panic!("{other:?}"),
         })
         .collect();
@@ -671,13 +676,14 @@ fn inline_media_in_history_is_moved_to_blobs_like_any_other() {
         first: 0,
         events: vec![AgentEvent::UserContent {
             parts: vec![wasit_core::ContentPart::inline_image("image/png", data)],
+            native_id: None,
         }
         .earlier(None)],
     });
     assert_eq!(out.blobs.len(), 1, "the image bytes go to the blob store");
     let (_, inner) = history_of(&out.earlier[0]);
     match inner {
-        AgentEvent::UserContent { parts } => assert!(matches!(
+        AgentEvent::UserContent { parts, .. } => assert!(matches!(
             &parts[0],
             wasit_core::ContentPart::Image {
                 source: wasit_core::MediaSource::Blob { .. },

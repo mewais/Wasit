@@ -245,7 +245,8 @@ fn opencode_resume_and_continue() {
         history,
         vec![
             &AgentEvent::UserMessage {
-                text: "Reply with just the word hi".into()
+                text: "Reply with just the word hi".into(),
+                native_id: None
             },
             &AgentEvent::AssistantDelta {
                 text: "hi".into(),

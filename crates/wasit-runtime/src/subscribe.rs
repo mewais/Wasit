@@ -13,6 +13,16 @@
 //! beyond the last one delivered, and a source is left only once it holds nothing more. Nothing
 //! here starts an actor, polls, or times out. The stream holds no strong reference to the
 //! manager while it waits, so dropping the manager ends it.
+//!
+//! A conversation read never requires a subscriber reset. The read is one journal record like
+//! any other, so the events it brings get cursors above every cursor already delivered, and a
+//! subscriber keeps its position. Items of the conversation before the session's first known
+//! native id are earlier history: they go to the earlier log (paged by `session.history` with
+//! `earlier`) and never to this stream, so no event a subscriber holds is renumbered or taken
+//! back. Items after that id are appended as events with `replayed` set and published to live
+//! subscribers in cursor order; an item already known by its native id is skipped, so nothing is
+//! delivered twice. The `last` cursor filter above therefore covers a read the same way it covers
+//! any other record, and a subscriber continues from where it was.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};

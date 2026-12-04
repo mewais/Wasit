@@ -80,8 +80,10 @@ fn summary(events: &[AgentEvent]) -> Vec<String> {
                 .map(|s| format!("[{}:{}] ", s.call_id, s.agent_id.as_deref().unwrap_or("-")))
                 .unwrap_or_default();
             let body = match ev {
-                AgentEvent::UserMessage { text } => format!("user: {text}"),
-                AgentEvent::UserContent { parts } => format!("user-parts: {}", parts.len()),
+                AgentEvent::UserMessage { text, .. } => format!("user: {text}"),
+                AgentEvent::UserContent { parts, .. } => {
+                    format!("user-parts: {}", parts.len())
+                }
                 AgentEvent::AssistantDelta { text, .. } => format!("assistant: {text}"),
                 AgentEvent::ThinkingDelta { text, .. } => format!("thinking: {text}"),
                 AgentEvent::ToolCallStarted {
@@ -196,7 +198,7 @@ fn tool_results_name_their_tool_and_images_become_parts() {
     for e in &r.events {
         let (ev, _) = inner(e);
         match ev {
-            AgentEvent::UserContent { parts } => {
+            AgentEvent::UserContent { parts, .. } => {
                 seen_prompt_image = matches!(
                     &parts[0],
                     ContentPart::Image {
@@ -399,7 +401,7 @@ fn long_text_and_big_media_are_bounded_and_counted() {
     // A cut never splits a character.
     let multi = vec![user("u1", None, &"é".repeat(300), 0)];
     let r = parse_lines(&multi, limits).unwrap();
-    let AgentEvent::UserMessage { text } = inner(&r.events[0]).0 else {
+    let AgentEvent::UserMessage { text, .. } = inner(&r.events[0]).0 else {
         panic!()
     };
     assert!(text.starts_with(&"é".repeat(50)) && text.contains("more bytes"));

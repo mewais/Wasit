@@ -1031,12 +1031,20 @@ pub enum AgentEvent {
 
     /// Non-text content of a user message the CLI reports (history replayed on load). The
     /// user's own prompts are `input` events.
-    UserContent { parts: Vec<ContentPart> },
+    UserContent {
+        parts: Vec<ContentPart>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_id: Option<String>,
+    },
 
     /// The text of a user message of the conversation as the agent's own history holds it. Only
     /// ever inside an [`AgentEvent::History`]: a prompt of this session is an `input` event, not
     /// this. Images and files of the message are a [`AgentEvent::UserContent`] next to it.
-    UserMessage { text: String },
+    UserMessage {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_id: Option<String>,
+    },
 
     /// An event of the conversation as it was before this session's journal began: what the
     /// agent says happened earlier (`event`), with the time it happened when the agent's own
@@ -1488,6 +1496,7 @@ mod tests {
     fn earlier_history_has_its_wire_shape() {
         let item = AgentEvent::UserMessage {
             text: "hello".into(),
+            native_id: None,
         }
         .earlier(Some(1_700_000_000_123));
         let json = serde_json::to_value(&item).unwrap();

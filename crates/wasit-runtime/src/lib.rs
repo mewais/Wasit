@@ -24,6 +24,8 @@ mod continuation;
 mod core;
 #[cfg(test)]
 mod core_earlier_tests;
+#[cfg(test)]
+mod core_read_tests;
 mod cwd;
 mod diag;
 mod diag_service;

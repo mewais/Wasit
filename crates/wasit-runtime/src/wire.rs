@@ -636,6 +636,10 @@ pub struct SessionSnapshot {
     pub plan: Vec<PlanEntry>,
     /// Journal time of the last CLI output or user input (ms since the Unix epoch).
     pub last_activity_ms: u64,
+    /// Journal time of the last external change to the conversation (ms since the Unix epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(type = "number | null"))]
+    pub external_activity_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<ExitSummary>,
     /// The last stderr lines (bounded), for diagnostics.
@@ -725,6 +729,11 @@ pub struct SessionEvent {
     pub cursor: u64,
     /// Journal time of the record (ms since the Unix epoch).
     pub t: u64,
+    /// `true` when this event was reconstructed from the harness's stored conversation rather
+    /// than observed live (history replay, external rebuild). History gates marked this way are
+    /// inert.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
     #[serde(flatten)]
     pub kind: SessionEventKind,
 }
@@ -2092,6 +2101,7 @@ mod tests {
         let sub = SessionEvent {
             cursor: 1,
             t: 0,
+            replayed: false,
             kind: SessionEventKind::Agent {
                 event: AgentEvent::AssistantDelta {
                     text: "x".into(),
@@ -2104,8 +2114,13 @@ mod tests {
         let main = SessionEvent {
             cursor: 2,
             t: 0,
+            replayed: false,
             kind: SessionEventKind::Agent {
-                event: AgentEvent::UserMessage { text: "y".into() }.earlier(None),
+                event: AgentEvent::UserMessage {
+                    text: "y".into(),
+                    native_id: None,
+                }
+                .earlier(None),
             },
         };
         let of = |c: &str| HistoryScope::Subagent { call_id: c.into() };
@@ -2120,6 +2135,7 @@ mod tests {
         let e = SessionEvent {
             cursor: 1,
             t: 2,
+            replayed: false,
             kind: SessionEventKind::Stderr { text: "x".into() },
         };
         let v = serde_json::to_value(&e).unwrap();

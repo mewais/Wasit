@@ -406,8 +406,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("{line}|{terminated}"));
-            self.events
-                .push(AgentEvent::UserMessage { text: line.into() }.earlier(None));
+            self.events.push(
+                AgentEvent::UserMessage {
+                    text: line.into(),
+                    native_id: None,
+                }
+                .earlier(None),
+            );
         }
         fn end(&mut self) {
             self.log.lock().unwrap().push("end".into());
@@ -578,6 +583,7 @@ mod tests {
         let mut parse = parse_of(3);
         parse.events[1] = AgentEvent::UserMessage {
             text: "x".repeat(1000),
+            native_id: None,
         }
         .earlier(None);
         for skip in [0, 2] {
@@ -617,6 +623,7 @@ mod tests {
                 .map(|i| {
                     AgentEvent::UserMessage {
                         text: format!("m{i}"),
+                        native_id: None,
                     }
                     .earlier(None)
                 })

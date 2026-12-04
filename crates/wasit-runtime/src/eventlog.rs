@@ -1066,6 +1066,7 @@ mod tests {
         SessionEvent {
             cursor,
             t: 1,
+            replayed: false,
             kind: SessionEventKind::Notice {
                 message: message.to_string(),
                 code: NoticeCode::default(),

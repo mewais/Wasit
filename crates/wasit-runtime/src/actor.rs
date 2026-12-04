@@ -31,6 +31,10 @@ use futures::FutureExt;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 use wasit_control::TraceId;
+use wasit_core::{
+    ChangeStream, Conversation as HarnessConversation, Revision, SharedSource, SourceChange,
+    SourceError,
+};
 use wasit_core::{Command, DriverDescriptor, ResumeMode, SpawnSpec};
 use wasit_shim::{Error as ShimError, Record, RecordStream, ShimClient, ShimState, Sig};
 
@@ -40,7 +44,7 @@ use crate::core::{answer_request_id, ContinuePlan, Core};
 use crate::diag::{self, Intent};
 use crate::eventlog::{EventLog, LogView};
 use crate::history::ImportMsg;
-use crate::note::{EarlierPlan, RuntimeNote};
+use crate::note::{classify, EarlierPlan, NoteKind, RuntimeNote};
 use crate::store::{self, SessionFile};
 use crate::stream::Subscriber;
 use crate::wire::{
@@ -188,6 +192,18 @@ enum Source {
     SpawnFailed(String),
 }
 
+#[derive(Clone)]
+struct SourceReadRequest {
+    native_id: String,
+    external: bool,
+    expected_revision: Option<Revision>,
+}
+
+struct SourceReadResult {
+    request: SourceReadRequest,
+    result: Result<HarnessConversation, SourceError>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StopStage {
     CloseStdin,
@@ -221,6 +237,15 @@ pub(crate) struct Actor {
     stream_is_live: bool,
     offline_state: Option<ShimState>,
     client: Option<Arc<ShimClient>>,
+    conversation_source: Option<SharedSource>,
+    source_native_id: Option<String>,
+    change_stream: Option<Box<dyn ChangeStream>>,
+    source_stream_closed: bool,
+    pending_source_reads: VecDeque<SourceReadRequest>,
+    source_read: Option<BoxFuture<'static, SourceReadResult>>,
+    active_read: Option<SourceReadRequest>,
+    pending_read_revision: Option<Revision>,
+    open_read_requested: bool,
     inflight: Option<BoxFuture<'static, (Op, Result<u64, ShimError>)>>,
     outbox: VecDeque<Op>,
 
@@ -315,6 +340,13 @@ async fn opt_fut<T>(f: &mut Option<BoxFuture<'static, T>>) -> T {
 }
 
 async fn next_record(s: &mut Option<RecordStream>) -> Option<Result<Record, ShimError>> {
+    match s {
+        Some(s) => s.next().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_change(s: &mut Option<Box<dyn ChangeStream>>) -> Option<SourceChange> {
     match s {
         Some(s) => s.next().await,
         None => std::future::pending().await,
@@ -423,6 +455,7 @@ impl Actor {
         let start_earlier = init.file.earlier.clone();
         let mut event_log = init.event_log;
         let log_writer = event_log.as_mut().and_then(|l| l.take_writer());
+        let conversation_source = init.desc.conversation_source();
         Actor {
             id: meta.id,
             dir: init.dir,
@@ -445,6 +478,15 @@ impl Actor {
             stream_is_live: false,
             offline_state: None,
             client: None,
+            conversation_source,
+            source_native_id: None,
+            change_stream: None,
+            source_stream_closed: false,
+            pending_source_reads: VecDeque::new(),
+            source_read: None,
+            active_read: None,
+            pending_read_revision: None,
+            open_read_requested: false,
             inflight: None,
             outbox: VecDeque::new(),
             live: false,
@@ -485,11 +527,15 @@ impl Actor {
         loop {
             self.pump_ops();
             self.publish_snapshot();
+            self.drive_conversation_source();
             let deadline = self.next_deadline();
             tokio::select! {
                 r = opt_fut(&mut self.source) => {
                     self.source = None;
                     self.on_source(r);
+                }
+                change = next_change(&mut self.change_stream) => {
+                    self.on_source_change(change);
                 }
                 item = next_record(&mut self.stream) => {
                     self.on_stream_item(item);
@@ -500,6 +546,9 @@ impl Actor {
                     self.import_note.is_none() && !self.import_last
                 ) => {
                     self.on_import_msg(msg);
+                }
+                r = opt_fut(&mut self.source_read) => {
+                    self.on_source_read(r);
                 }
                 r = opt_fut(&mut self.inflight) => {
                     self.inflight = None;
@@ -515,6 +564,203 @@ impl Actor {
     }
 
     // ── sources and records ─────────────────────────────────────────────────
+
+    fn drive_conversation_source(&mut self) {
+        let Some(native_id) = self.core.snapshot().native_session_id.clone() else {
+            return;
+        };
+        let Some(source) = self.conversation_source.clone() else {
+            return;
+        };
+        if self.source_native_id.as_deref() != Some(native_id.as_str()) {
+            self.source_native_id = Some(native_id.clone());
+            self.source_stream_closed = false;
+            self.change_stream = Some(source.changes(&native_id));
+            self.pending_source_reads.clear();
+            self.source_read = None;
+            self.active_read = None;
+            self.pending_read_revision = None;
+            self.open_read_requested = false;
+        } else if self.change_stream.is_none() && !self.source_stream_closed {
+            self.change_stream = Some(source.changes(&native_id));
+        }
+        if !self.open_read_requested {
+            self.enqueue_source_read(false, None);
+            self.open_read_requested = true;
+        }
+        self.start_next_source_read();
+    }
+
+    fn enqueue_source_read(&mut self, external: bool, expected_revision: Option<Revision>) {
+        if self.conversation_source.is_none() {
+            return;
+        }
+        let Some(native_id) = self
+            .source_native_id
+            .clone()
+            .or_else(|| self.core.snapshot().native_session_id.clone())
+        else {
+            return;
+        };
+        if let Some(rev) = expected_revision.as_ref() {
+            if self.core.last_read_revision().is_some_and(|r| r == rev)
+                || self.pending_read_revision.as_ref() == Some(rev)
+                || self
+                    .active_read
+                    .as_ref()
+                    .and_then(|r| r.expected_revision.as_ref())
+                    == Some(rev)
+                || self
+                    .pending_source_reads
+                    .iter()
+                    .any(|r| r.expected_revision.as_ref() == Some(rev))
+            {
+                return;
+            }
+        } else if self
+            .active_read
+            .as_ref()
+            .is_some_and(|r| r.expected_revision.is_none())
+            || self
+                .pending_source_reads
+                .iter()
+                .any(|r| r.expected_revision.is_none())
+        {
+            return;
+        }
+        self.pending_source_reads.push_back(SourceReadRequest {
+            native_id,
+            external,
+            expected_revision,
+        });
+    }
+
+    fn start_next_source_read(&mut self) {
+        if self.source_read.is_some() {
+            return;
+        }
+        let Some(req) = self.pending_source_reads.pop_front() else {
+            return;
+        };
+        let Some(source) = self.conversation_source.clone() else {
+            return;
+        };
+        let request = req.clone();
+        let failed_req = req.clone();
+        self.active_read = Some(req);
+        self.source_read = Some(
+            tokio::spawn(async move {
+                let result = source.read(&request.native_id).await;
+                SourceReadResult { request, result }
+            })
+            .map(move |r| match r {
+                Ok(r) => r,
+                Err(e) => SourceReadResult {
+                    request: failed_req,
+                    result: Err(SourceError::Failed(e.to_string())),
+                },
+            })
+            .boxed(),
+        );
+    }
+
+    /// Hint: whether a change from the harness likely came from outside the CLI. A change that
+    /// arrives while a turn is running, or before the core has seen that turn end (requests in
+    /// flight, pending replies, queued notes), is treated as ours and not external. The core
+    /// still requires the read to contain at least one new item before it marks external
+    /// activity.
+    fn source_external(&self) -> bool {
+        if self.core.snapshot().turn.is_some() {
+            return false;
+        }
+        if self.inflight.is_some() || !self.pending.is_empty() {
+            return false;
+        }
+        if self
+            .outbox
+            .iter()
+            .any(|op| matches!(op, Op::Note { token: Some(_), .. }))
+        {
+            return false;
+        }
+        if !self.continuation.is_idle() {
+            return false;
+        }
+        true
+    }
+
+    fn on_source_change(&mut self, change: Option<SourceChange>) {
+        match change {
+            Some(change) => {
+                if self
+                    .source_native_id
+                    .as_deref()
+                    .is_some_and(|id| id == change.native_id)
+                {
+                    let external = self.source_external();
+                    self.enqueue_source_read(external, Some(change.revision));
+                    self.start_next_source_read();
+                }
+            }
+            None => {
+                self.change_stream = None;
+                self.source_stream_closed = true;
+            }
+        }
+    }
+
+    fn on_source_read(&mut self, res: SourceReadResult) {
+        self.source_read = None;
+        self.active_read = None;
+        if self
+            .source_native_id
+            .as_deref()
+            .is_some_and(|id| id != res.request.native_id)
+        {
+            self.start_next_source_read();
+            return;
+        }
+        match res.result {
+            Ok(conv) => {
+                let rev = conv.revision.clone();
+                if self.core.last_read_revision().is_some_and(|r| r == &rev)
+                    || self.pending_read_revision.as_ref() == Some(&rev)
+                {
+                    self.start_next_source_read();
+                    return;
+                }
+
+                let (delta, earlier) = self.core.unknown_items(&conv.items);
+                let unchanged_facts = self
+                    .core
+                    .last_read_facts()
+                    .is_some_and(|f| f == &conv.facts);
+                if delta.is_empty() && unchanged_facts {
+                    self.start_next_source_read();
+                    return;
+                }
+
+                self.pending_read_revision = Some(rev.clone());
+                self.push_op(Op::Note {
+                    data: RuntimeNote::ConversationRead {
+                        revision: rev,
+                        items: delta,
+                        earlier: Some(earlier),
+                        facts: conv.facts,
+                        external: res.request.external,
+                    }
+                    .to_value(),
+                    token: None,
+                    attach: false,
+                });
+            }
+            Err(SourceError::NotFound(_)) => {}
+            Err(SourceError::Failed(reason)) => {
+                diag::conversation_read_failed(&self.id, &reason);
+            }
+        }
+        self.start_next_source_read();
+    }
 
     fn on_source(&mut self, s: Source) {
         match s {
@@ -762,6 +1008,14 @@ impl Actor {
     }
 
     fn on_record(&mut self, rec: Record) {
+        let mut conversation_read_revision = None;
+        if let wasit_shim::Kind::Note = rec.kind {
+            if let NoteKind::Runtime(RuntimeNote::ConversationRead { revision, .. }) =
+                classify(&rec.data)
+            {
+                conversation_read_revision = Some(revision);
+            }
+        }
         let mut out = self.core.apply(&rec);
         // Diagnostics for what this record changed: only a record applied live is new; a replay
         // of the journal makes the same facts again.
@@ -778,6 +1032,7 @@ impl Actor {
         let continued = if out.spawned {
             // A new process generation: an import given up on may go on with it.
             self.import_aborted = false;
+            self.enqueue_source_read(false, None);
             // The core shows the new generation now.
             self.continuation.spawned()
         } else {
@@ -792,6 +1047,11 @@ impl Actor {
         for r in continued {
             // The new process is up and attached, and the snapshot shows it.
             let _ = r.send(Ok(())); // requester may have given up
+        }
+        if let Some(revision) = conversation_read_revision {
+            if self.pending_read_revision.as_ref() == Some(&revision) {
+                self.pending_read_revision = None;
+            }
         }
         for (tok, status) in resolved {
             if let Some(p) = self.pending.remove(&tok) {
@@ -1877,6 +2137,105 @@ async fn persist(dir: PathBuf, initial: SessionFile, mut rx: mpsc::UnboundedRece
 }
 
 #[cfg(test)]
+struct FakeConversationSource {
+    inner: std::sync::Mutex<FakeConversationInner>,
+    changes_tx: tokio::sync::mpsc::UnboundedSender<Option<SourceChange>>,
+    changes_rx:
+        std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Option<SourceChange>>>>,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct FakeConversationInner {
+    conversation: Option<HarnessConversation>,
+    reads: usize,
+    fail_next: Option<SourceError>,
+}
+
+#[cfg(test)]
+impl FakeConversationSource {
+    fn new(conversation: HarnessConversation) -> Arc<Self> {
+        let (changes_tx, changes_rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::new(FakeConversationSource {
+            inner: std::sync::Mutex::new(FakeConversationInner {
+                conversation: Some(conversation),
+                reads: 0,
+                fail_next: None,
+            }),
+            changes_tx,
+            changes_rx: std::sync::Mutex::new(Some(changes_rx)),
+        })
+    }
+
+    fn set_conversation(&self, conversation: HarnessConversation) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.conversation = Some(conversation);
+        }
+    }
+
+    fn fail_next(&self, error: SourceError) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.fail_next = Some(error);
+        }
+    }
+
+    fn reads(&self) -> usize {
+        self.inner.lock().map(|i| i.reads).unwrap_or(0)
+    }
+
+    fn change_sender(&self) -> tokio::sync::mpsc::UnboundedSender<Option<SourceChange>> {
+        self.changes_tx.clone()
+    }
+}
+
+#[cfg(test)]
+struct FakeChangeStream {
+    rx: Option<tokio::sync::mpsc::UnboundedReceiver<Option<SourceChange>>>,
+}
+
+#[cfg(test)]
+impl ChangeStream for FakeChangeStream {
+    fn next(&mut self) -> wasit_core::SourceFuture<'_, Option<SourceChange>> {
+        Box::pin(async move {
+            match &mut self.rx {
+                Some(rx) => rx.recv().await.flatten(),
+                None => None,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+impl wasit_core::ConversationSource for FakeConversationSource {
+    fn read(
+        &self,
+        native_id: &str,
+    ) -> wasit_core::SourceFuture<'_, Result<HarnessConversation, SourceError>> {
+        let id = native_id.to_string();
+        Box::pin(async move {
+            let mut inner = self.inner.lock().unwrap();
+            inner.reads += 1;
+            if let Some(error) = inner.fail_next.take() {
+                return Err(error);
+            }
+            match inner.conversation.clone() {
+                Some(c) => Ok(c),
+                None => Err(SourceError::NotFound(id)),
+            }
+        })
+    }
+
+    fn changes(&self, _native_id: &str) -> Box<dyn ChangeStream> {
+        let mut guard = self.changes_rx.lock().unwrap();
+        let rx = guard.take().unwrap_or_else(|| {
+            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            rx
+        });
+        Box::new(FakeChangeStream { rx: Some(rx) })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     //! Every way out of a continue that is under way, with the requests waiting for it. The
     //! actor's I/O is not involved: the test hands it the outcome of the spawn the way the run
@@ -1885,6 +2244,7 @@ mod tests {
     use super::*;
     use crate::core::{Conversation, SessionMeta};
     use crate::wire::CommandOutcome;
+    use wasit_core::{AgentEvent, ConversationItem, HarnessFacts};
     use wasit_shim::{ExitInfo, Kind};
 
     const U: &str = "3b241101-e2bb-4255-8caf-4136c566a962";
@@ -1932,6 +2292,54 @@ mod tests {
         }
         fn discovery(&self, ctx: &wasit_core::DiscoveryContext) -> Vec<wasit_core::DiscoveryProbe> {
             self.0.discovery(ctx)
+        }
+    }
+
+    struct WithSource {
+        inner: Arc<dyn DriverDescriptor>,
+        source: Arc<FakeConversationSource>,
+    }
+
+    impl wasit_core::ConfigRenderer for WithSource {
+        fn render_config(
+            &self,
+            c: &wasit_core::AgentConfig,
+            s: &mut SpawnSpec,
+        ) -> Vec<wasit_core::Unsupported> {
+            self.inner.render_config(c, s)
+        }
+    }
+
+    impl DriverDescriptor for WithSource {
+        fn id(&self) -> wasit_core::DriverId {
+            self.inner.id()
+        }
+        fn display_name(&self) -> &str {
+            self.inner.display_name()
+        }
+        fn default_binary(&self) -> &str {
+            self.inner.default_binary()
+        }
+        fn argv(&self, spec: &SpawnSpec) -> Vec<String> {
+            self.inner.argv(spec)
+        }
+        fn env(&self, spec: &SpawnSpec) -> Vec<(String, String)> {
+            self.inner.env(spec)
+        }
+        fn capabilities(&self) -> wasit_core::DriverCapabilities {
+            self.inner.capabilities()
+        }
+        fn saves_conversation(&self) -> wasit_core::SavesConversation {
+            self.inner.saves_conversation()
+        }
+        fn new_protocol(&self) -> Box<dyn wasit_core::Protocol> {
+            self.inner.new_protocol()
+        }
+        fn discovery(&self, ctx: &wasit_core::DiscoveryContext) -> Vec<wasit_core::DiscoveryProbe> {
+            self.inner.discovery(ctx)
+        }
+        fn conversation_source(&self) -> Option<SharedSource> {
+            Some(self.source.clone())
         }
     }
 
@@ -2124,6 +2532,76 @@ mod tests {
         assert!(a.core.snapshot().continuable);
         let _again = prompt(&mut a, "three");
         assert!(a.continuation.is_starting());
+    }
+
+    fn with_source(
+        conversation: HarnessConversation,
+    ) -> (Arc<dyn DriverDescriptor>, Arc<FakeConversationSource>) {
+        let source = FakeConversationSource::new(conversation);
+        let desc = Arc::new(WithSource {
+            inner: wasit_claude::descriptor(),
+            source: source.clone(),
+        });
+        (desc, source)
+    }
+
+    fn harness_conversation(rev: &str) -> HarnessConversation {
+        HarnessConversation {
+            revision: Revision::new(rev),
+            items: vec![ConversationItem {
+                native_id: U.to_string(),
+                at_ms: Some(1),
+                event: AgentEvent::AssistantDelta {
+                    text: format!("assistant-{rev}"),
+                    message_id: None,
+                },
+            }],
+            facts: HarnessFacts::default(),
+        }
+    }
+
+    /// [`harness_conversation`] at a later revision with one item more: a read of it has
+    /// something new to journal (a read with nothing new journals nothing).
+    fn grown_conversation(rev: &str) -> HarnessConversation {
+        let mut conv = harness_conversation(rev);
+        conv.items.push(ConversationItem {
+            native_id: "m2".to_string(),
+            at_ms: Some(2),
+            event: AgentEvent::AssistantDelta {
+                text: format!("assistant-{rev}-2"),
+                message_id: None,
+            },
+        });
+        conv
+    }
+
+    async fn drive_source_read(a: &mut Actor) {
+        a.drive_conversation_source();
+        if a.source_read.is_some() {
+            let res = opt_fut(&mut a.source_read).await;
+            a.on_source_read(res);
+        }
+    }
+
+    fn pop_conversation_note(a: &mut Actor) -> RuntimeNote {
+        match a.outbox.pop_back() {
+            Some(Op::Note { data, .. }) => match classify(&data) {
+                NoteKind::Runtime(n) => n,
+                _ => panic!("expected runtime note"),
+            },
+            _ => panic!("expected a note"),
+        }
+    }
+
+    fn journal_note(a: &mut Actor, note: RuntimeNote, seq: u64) {
+        let seq = seq.max(a.core.last_seq() + 1);
+        a.on_record(Record {
+            seq,
+            t: seq,
+            kind: Kind::Note,
+            data: note.to_value(),
+            partial: false,
+        });
     }
 
     #[tokio::test]
@@ -2448,5 +2926,656 @@ mod tests {
         a.on_source(Source::SpawnFailed("gone".into()));
         assert!(matches!(stop.try_recv(), Ok(Ok(()))));
         assert_clean(&a);
+    }
+
+    #[tokio::test]
+    async fn open_reads_source_once() {
+        let (desc, source) = with_source(harness_conversation("r1"));
+        let (mut a, _s) = ended_with(desc);
+        drive_source_read(&mut a).await;
+        let note = pop_conversation_note(&mut a);
+        match note {
+            RuntimeNote::ConversationRead {
+                revision, external, ..
+            } => {
+                assert_eq!(revision, Revision::new("r1"));
+                assert!(!external);
+            }
+            other => panic!("unexpected note: {other:?}"),
+        }
+        assert_eq!(source.reads(), 1);
+        a.drive_conversation_source();
+        assert!(a.pending_source_reads.is_empty());
+        assert!(a.source_read.is_none());
+        assert_eq!(source.reads(), 1);
+    }
+
+    #[tokio::test]
+    async fn change_event_triggers_read_and_journal() {
+        let (desc, source) = with_source(harness_conversation("r1"));
+        let (mut a, _s) = ended_with(desc);
+        drive_source_read(&mut a).await;
+        let initial = pop_conversation_note(&mut a);
+        journal_note(&mut a, initial, 1);
+
+        source.set_conversation(grown_conversation("r2"));
+        source
+            .change_sender()
+            .send(Some(SourceChange {
+                native_id: U.into(),
+                revision: Revision::new("r2"),
+            }))
+            .unwrap();
+        let change = next_change(&mut a.change_stream).await;
+        a.on_source_change(change);
+        if a.source_read.is_some() {
+            let res = opt_fut(&mut a.source_read).await;
+            a.on_source_read(res);
+        }
+        let note = pop_conversation_note(&mut a);
+        match note {
+            RuntimeNote::ConversationRead {
+                revision,
+                items,
+                external,
+                ..
+            } => {
+                assert_eq!(revision, Revision::new("r2"));
+                let ids: Vec<_> = items.iter().map(|i| i.native_id.as_str()).collect();
+                assert_eq!(ids, ["m2"]);
+                assert!(external);
+            }
+            other => panic!("unexpected note: {other:?}"),
+        }
+        assert_eq!(source.reads(), 2);
+    }
+
+    #[tokio::test]
+    async fn same_revision_is_ignored() {
+        let (desc, source) = with_source(harness_conversation("r1"));
+        let (mut a, _s) = ended_with(desc);
+        drive_source_read(&mut a).await;
+        let initial = pop_conversation_note(&mut a);
+        journal_note(&mut a, initial, 1);
+
+        source
+            .change_sender()
+            .send(Some(SourceChange {
+                native_id: U.into(),
+                revision: Revision::new("r1"),
+            }))
+            .unwrap();
+        let change = next_change(&mut a.change_stream).await;
+        a.on_source_change(change);
+        assert!(a.source_read.is_none());
+        assert!(a.pending_source_reads.is_empty());
+        assert!(a.outbox.is_empty());
+        assert_eq!(source.reads(), 1);
+    }
+
+    #[tokio::test]
+    async fn change_during_our_turn_is_not_external() {
+        let (desc, source) = with_source(harness_conversation("r1"));
+        let (mut a, _s) = ended_with(desc);
+        drive_source_read(&mut a).await;
+        let initial = pop_conversation_note(&mut a);
+        journal_note(&mut a, initial, 1);
+
+        let (reply, _rx) = oneshot::channel();
+        a.pending.insert(
+            "tok".into(),
+            Pending {
+                reply: Reply::Command(reply),
+                continued: false,
+                note_failed: None,
+                deadline: Instant::now(),
+                intent: Some(Intent::new("prompt", None)),
+            },
+        );
+
+        source.set_conversation(grown_conversation("r2"));
+        source
+            .change_sender()
+            .send(Some(SourceChange {
+                native_id: U.into(),
+                revision: Revision::new("r2"),
+            }))
+            .unwrap();
+        let change = next_change(&mut a.change_stream).await;
+        a.on_source_change(change);
+        if a.source_read.is_some() {
+            let res = opt_fut(&mut a.source_read).await;
+            a.on_source_read(res);
+        }
+        let note = pop_conversation_note(&mut a);
+        match note {
+            RuntimeNote::ConversationRead { external, .. } => {
+                assert!(!external);
+            }
+            other => panic!("unexpected note: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn change_while_idle_is_external() {
+        let (desc, source) = with_source(harness_conversation("r1"));
+        let (mut a, _s) = ended_with(desc);
+        drive_source_read(&mut a).await;
+        let initial = pop_conversation_note(&mut a);
+        journal_note(&mut a, initial, 1);
+
+        source.set_conversation(grown_conversation("r2"));
+        source
+            .change_sender()
+            .send(Some(SourceChange {
+                native_id: U.into(),
+                revision: Revision::new("r2"),
+            }))
+            .unwrap();
+        let change = next_change(&mut a.change_stream).await;
+        a.on_source_change(change);
+        if a.source_read.is_some() {
+            let res = opt_fut(&mut a.source_read).await;
+            a.on_source_read(res);
+        }
+        let note = pop_conversation_note(&mut a);
+        match note {
+            RuntimeNote::ConversationRead { external, .. } => assert!(external),
+            other => panic!("unexpected note: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_end_stops_listening() {
+        let (desc, source) = with_source(harness_conversation("r1"));
+        let (mut a, _s) = ended_with(desc);
+        drive_source_read(&mut a).await;
+        let initial = pop_conversation_note(&mut a);
+        journal_note(&mut a, initial, 1);
+
+        let tx = source.change_sender();
+        tx.send(None).unwrap();
+        let change = next_change(&mut a.change_stream).await;
+        a.on_source_change(change);
+        assert!(a.change_stream.is_none());
+        assert!(a.source_stream_closed);
+
+        let result = tx.send(Some(SourceChange {
+            native_id: U.into(),
+            revision: Revision::new("r2"),
+        }));
+        assert!(result.is_err());
+        assert!(a.pending_source_reads.is_empty());
+        assert!(a.source_read.is_none());
+        assert_eq!(source.reads(), 1);
+        a.drive_conversation_source();
+        assert_eq!(source.reads(), 1);
+    }
+
+    #[tokio::test]
+    async fn change_during_active_read_is_queued_not_overlapped() {
+        let (desc, source) = with_source(harness_conversation("r1"));
+        let (mut a, _s) = ended_with(desc);
+
+        a.drive_conversation_source();
+        assert!(a.source_read.is_some());
+        tokio::task::yield_now().await;
+        assert_eq!(source.reads(), 1);
+
+        source
+            .change_sender()
+            .send(Some(SourceChange {
+                native_id: U.into(),
+                revision: Revision::new("r2"),
+            }))
+            .unwrap();
+        let change = next_change(&mut a.change_stream).await;
+        a.on_source_change(change);
+
+        assert_eq!(source.reads(), 1, "second read must wait for the first");
+        assert_eq!(a.pending_source_reads.len(), 1);
+
+        let first = opt_fut(&mut a.source_read).await;
+        a.on_source_read(first);
+        if a.source_read.is_some() {
+            let res = opt_fut(&mut a.source_read).await;
+            a.on_source_read(res);
+        }
+        assert_eq!(source.reads(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_read_then_next_change_reads_again() {
+        let (desc, source) = with_source(harness_conversation("r1"));
+        source.fail_next(SourceError::Failed("boom".into()));
+        let (mut a, _s) = ended_with(desc);
+
+        a.drive_conversation_source();
+        let first = opt_fut(&mut a.source_read).await;
+        a.on_source_read(first);
+        assert_eq!(source.reads(), 1);
+
+        source.set_conversation(harness_conversation("r2"));
+        source
+            .change_sender()
+            .send(Some(SourceChange {
+                native_id: U.into(),
+                revision: Revision::new("r2"),
+            }))
+            .unwrap();
+        let change = next_change(&mut a.change_stream).await;
+        a.on_source_change(change);
+        if a.source_read.is_some() {
+            let res = opt_fut(&mut a.source_read).await;
+            a.on_source_read(res);
+        }
+        let note = pop_conversation_note(&mut a);
+        match note {
+            RuntimeNote::ConversationRead { revision, .. } => {
+                assert_eq!(revision, Revision::new("r2"));
+            }
+            other => panic!("unexpected note: {other:?}"),
+        }
+        assert_eq!(source.reads(), 2);
+    }
+
+    #[tokio::test]
+    async fn reopen_at_same_revision_journals_nothing() {
+        let (desc, source) = with_source(harness_conversation("r1"));
+        let (mut a, _s) = ended_with(desc);
+        drive_source_read(&mut a).await;
+        let initial = pop_conversation_note(&mut a);
+        journal_note(&mut a, initial, 1);
+
+        assert_eq!(a.core.last_read_revision(), Some(&Revision::new("r1")));
+
+        a.source_read = None;
+        a.pending_source_reads.clear();
+        a.change_stream = None;
+        a.open_read_requested = false;
+
+        drive_source_read(&mut a).await;
+        assert!(a.outbox.is_empty());
+        assert!(a.pending_source_reads.is_empty());
+        assert!(a.source_read.is_none());
+        assert_eq!(source.reads(), 2);
+    }
+
+    #[tokio::test]
+    async fn unchanged_read_journals_nothing() {
+        let (desc, source) = with_source(harness_conversation("r1"));
+        let (mut a, _s) = ended_with(desc);
+        drive_source_read(&mut a).await;
+        let initial = pop_conversation_note(&mut a);
+        journal_note(&mut a, initial, 1);
+
+        source.set_conversation(harness_conversation("r2"));
+        source
+            .change_sender()
+            .send(Some(SourceChange {
+                native_id: U.into(),
+                revision: Revision::new("r2"),
+            }))
+            .unwrap();
+        let change = next_change(&mut a.change_stream).await;
+        a.on_source_change(change);
+        if a.source_read.is_some() {
+            let res = opt_fut(&mut a.source_read).await;
+            a.on_source_read(res);
+        }
+
+        assert!(a.outbox.is_empty());
+        assert_eq!(source.reads(), 2);
+    }
+
+    #[tokio::test]
+    async fn delta_only_is_journaled() {
+        let (desc, source) = with_source(conversation_of("r1", &[("a", "first")]));
+        let (mut a, _s) = ended_with(desc);
+        drive_source_read(&mut a).await;
+        let initial = pop_conversation_note(&mut a);
+        journal_note(&mut a, initial, 1);
+
+        source.set_conversation(conversation_of("r2", &[("a", "first"), ("b", "second")]));
+        source
+            .change_sender()
+            .send(Some(SourceChange {
+                native_id: U.into(),
+                revision: Revision::new("r2"),
+            }))
+            .unwrap();
+        let change = next_change(&mut a.change_stream).await;
+        a.on_source_change(change);
+        if a.source_read.is_some() {
+            let res = opt_fut(&mut a.source_read).await;
+            a.on_source_read(res);
+        }
+        let note = pop_conversation_note(&mut a);
+        match note {
+            RuntimeNote::ConversationRead { items, .. } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].native_id, "b");
+            }
+            other => panic!("unexpected note: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_loop_reads_source_and_change() {
+        use tokio::time::{sleep, timeout};
+
+        let (desc, source) = with_source(harness_conversation("r1"));
+        let (mut a, _s) = ended_with(desc);
+        a.source = None;
+        a.loading = false;
+
+        let (tx, rx) = mpsc::channel(1);
+        let handle = tokio::spawn(async move { a.run(rx).await });
+
+        timeout(Duration::from_secs(1), async {
+            while source.reads() < 1 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial read");
+
+        source.set_conversation(harness_conversation("r2"));
+        source
+            .change_sender()
+            .send(Some(SourceChange {
+                native_id: U.into(),
+                revision: Revision::new("r2"),
+            }))
+            .unwrap();
+
+        timeout(Duration::from_secs(1), async {
+            while source.reads() < 2 {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("changed read");
+
+        drop(tx);
+        handle.await.unwrap();
+    }
+
+    // ── conversation reads seen by subscribers and by history paging ────────────────────────────
+
+    use crate::eventlog::{EventLog, LogFile, LogView};
+    use crate::wire::{SessionEvent, SessionEventKind};
+
+    /// The byte budget of a page in these tests: far above anything they write.
+    const PAGE_BYTES: u64 = 1 << 30;
+
+    /// A conversation of assistant items, one per `(native id, text)`, in the order the agent
+    /// holds them, under revision `rev`.
+    fn conversation_of(rev: &str, items: &[(&str, &str)]) -> HarnessConversation {
+        HarnessConversation {
+            revision: Revision::new(rev),
+            items: items
+                .iter()
+                .enumerate()
+                .map(|(i, (id, text))| ConversationItem {
+                    native_id: (*id).to_string(),
+                    at_ms: Some(i as u64 + 1),
+                    event: AgentEvent::AssistantDelta {
+                        text: (*text).to_string(),
+                        message_id: Some((*id).to_string()),
+                    },
+                })
+                .collect(),
+            facts: HarnessFacts::default(),
+        }
+    }
+
+    /// The text of an agent item, whether it is a live event or an item of the earlier history.
+    fn text_of(e: &SessionEvent) -> String {
+        let SessionEventKind::Agent { event } = &e.kind else {
+            panic!("not an agent event: {e:?}");
+        };
+        let inner = event.as_history().map_or(event, |(_, inner)| inner);
+        match inner {
+            AgentEvent::AssistantDelta { text, .. } => text.clone(),
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
+
+    /// The texts of the agent items among `events`. The events log also holds the loading
+    /// status of the earlier history (`SessionEventKind::Earlier`) when a read adds earlier items;
+    /// those are not items and are left out.
+    fn texts(events: &[SessionEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, SessionEventKind::Agent { .. }))
+            .map(text_of)
+            .collect()
+    }
+
+    fn assert_increasing(events: &[SessionEvent]) {
+        for w in events.windows(2) {
+            assert!(w[0].cursor < w[1].cursor, "cursors not increasing: {w:?}");
+        }
+    }
+
+    /// Drains what a subscriber has been sent so far.
+    fn drain(rx: &mut tokio::sync::mpsc::Receiver<SessionEvent>) -> Vec<SessionEvent> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            out.push(e);
+        }
+        out
+    }
+
+    /// [`ended_with`] with its derived log open and ready, as a running manager has it: what the
+    /// actor publishes is appended to the log, and the log is read back through its view.
+    async fn ended_logged(desc: Arc<dyn DriverDescriptor>) -> (Actor, Scratch, LogView) {
+        let (mut a, scratch) = ended_with(desc);
+        let log = EventLog::open(&a.dir, "test", 0, None).await.unwrap();
+        log.mark_ready().unwrap();
+        let view = log.view();
+        a.event_log = Some(log);
+        (a, scratch, view)
+    }
+
+    /// The first read of the conversation (the one the session starts with), journaled at `seq`.
+    async fn read_initial(a: &mut Actor, seq: u64) {
+        drive_source_read(a).await;
+        let note = pop_conversation_note(a);
+        journal_note(a, note, seq);
+    }
+
+    /// A change of the conversation to `conversation`, read through the source and journaled at
+    /// `seq`, the way the actor takes it.
+    async fn read_changed(
+        a: &mut Actor,
+        source: &FakeConversationSource,
+        conversation: HarnessConversation,
+        seq: u64,
+    ) {
+        let revision = conversation.revision.clone();
+        source.set_conversation(conversation);
+        source
+            .change_sender()
+            .send(Some(SourceChange {
+                native_id: U.into(),
+                revision,
+            }))
+            .unwrap();
+        let change = next_change(&mut a.change_stream).await;
+        a.on_source_change(change);
+        if a.source_read.is_some() {
+            let res = opt_fut(&mut a.source_read).await;
+            a.on_source_read(res);
+        }
+        let note = pop_conversation_note(a);
+        journal_note(a, note, seq);
+    }
+
+    /// One page of `file` before `before` (all when `None`), once the log has settled.
+    async fn page_of(
+        view: &LogView,
+        file: LogFile,
+        before: Option<u64>,
+        limit: usize,
+    ) -> (Vec<SessionEvent>, bool) {
+        view.settled().await.unwrap();
+        view.page(file, before, limit, PAGE_BYTES, Some)
+            .await
+            .unwrap()
+    }
+
+    /// Every event of `file`, oldest first, read by walking back a page of `limit` at a time.
+    async fn paged(view: &LogView, file: LogFile, limit: usize) -> Vec<SessionEvent> {
+        let mut pages = Vec::new();
+        let mut before = None;
+        loop {
+            let (page, more) = page_of(view, file, before, limit).await;
+            assert!(page.len() <= limit, "{page:?}");
+            let Some(first) = page.first() else {
+                assert!(!more, "an empty page must reach the start");
+                break;
+            };
+            before = Some(first.cursor);
+            pages.push(page);
+            if !more {
+                break;
+            }
+        }
+        pages.into_iter().rev().flatten().collect()
+    }
+
+    /// A subscriber attached before reads that bring new items is sent the replayed ones once
+    /// each, in cursor order, continuing the events already in the log. The items before the
+    /// first known one are earlier history: paged back from the earlier log, never sent to the
+    /// subscriber.
+    #[tokio::test]
+    async fn subscriber_sees_read_items_without_gap() {
+        let (desc, source) = with_source(conversation_of("r1", &[("a", "first")]));
+        let (mut a, _s, view) = ended_logged(desc).await;
+        read_initial(&mut a, 3).await;
+        // "x" is new and before the known "a": earlier history. "c" is new after it: replayed.
+        read_changed(
+            &mut a,
+            &source,
+            conversation_of("r2", &[("x", "second"), ("a", "first"), ("c", "third")]),
+            4,
+        )
+        .await;
+        let before = page_of(&view, LogFile::Events, None, 100).await.0;
+        assert_eq!(texts(&before), ["third"]);
+
+        // Attached before the next read.
+        let sub = a.subscribe();
+        let mut live = sub.live;
+        // "x" and "a" are known and "c" is delivered: "d" and "e" are the new replayed items.
+        read_changed(
+            &mut a,
+            &source,
+            conversation_of(
+                "r3",
+                &[
+                    ("x", "second"),
+                    ("a", "first"),
+                    ("c", "third"),
+                    ("d", "fourth"),
+                    ("e", "fifth"),
+                ],
+            ),
+            5,
+        )
+        .await;
+
+        let got = drain(&mut live);
+        assert_eq!(texts(&got), ["fourth", "fifth"]);
+        assert!(got.iter().all(|e| e.replayed), "{got:?}");
+        assert_increasing(&got);
+        // No gap and no duplicate: what the subscriber got is exactly the log's events after
+        // what it had before it attached, the same records in the same order.
+        let logged = paged(&view, LogFile::Events, 1).await;
+        assert_eq!(
+            logged[..before.len()],
+            before[..],
+            "the events before the subscriber are not repeated"
+        );
+        assert_eq!(logged[before.len()..], got[..]);
+
+        // The earlier items, "first" and "second", are reachable through the earlier log in
+        // cursor order, and the subscriber was never sent them.
+        let earlier = paged(&view, LogFile::Earlier, 1).await;
+        assert_eq!(texts(&earlier), ["first", "second"]);
+        assert_increasing(&earlier);
+        let (newest, more) = page_of(&view, LogFile::Earlier, Some(earlier[1].cursor), 10).await;
+        assert_eq!(texts(&newest), ["first"]);
+        assert!(!more);
+        assert!(got
+            .iter()
+            .chain(logged.iter())
+            .all(|e| !matches!(&e.kind, SessionEventKind::Agent { event } if event.as_history().is_some())));
+    }
+
+    /// History pages fetched before and after a read agree on every cursor they share, and the
+    /// items the read adds appear only after them.
+    #[tokio::test]
+    async fn paging_before_and_after_read_is_consistent() {
+        let (desc, source) = with_source(conversation_of("r1", &[("a", "first")]));
+        let (mut a, _s, view) = ended_logged(desc).await;
+        read_initial(&mut a, 3).await;
+        read_changed(
+            &mut a,
+            &source,
+            conversation_of("r2", &[("a", "first"), ("c", "third"), ("d", "fourth")]),
+            4,
+        )
+        .await;
+
+        let (events_before, _) = page_of(&view, LogFile::Events, None, 100).await;
+        let (earlier_before, _) = page_of(&view, LogFile::Earlier, None, 100).await;
+        let older_before =
+            page_of(&view, LogFile::Events, Some(events_before[1].cursor), 100).await;
+        assert_eq!(texts(&events_before), ["third", "fourth"]);
+        assert_eq!(texts(&earlier_before), ["first"]);
+
+        // "x" is new before the known "a" (earlier history); "e" is new after the known "d".
+        read_changed(
+            &mut a,
+            &source,
+            conversation_of(
+                "r3",
+                &[
+                    ("x", "second"),
+                    ("a", "first"),
+                    ("c", "third"),
+                    ("d", "fourth"),
+                    ("e", "fifth"),
+                ],
+            ),
+            5,
+        )
+        .await;
+
+        // Overlapping cursors agree exactly; the new event is last and nothing before it moved.
+        let (events_after, more) = page_of(&view, LogFile::Events, None, 100).await;
+        assert!(!more);
+        let new = &events_after[events_before.len()..];
+        assert_eq!(events_after[..events_before.len()], events_before[..]);
+        assert_eq!(texts(new), ["fifth"], "{new:?}");
+        let last_before = events_before.last().unwrap().cursor;
+        assert!(new.iter().all(|e| e.cursor > last_before), "{new:?}");
+        assert_eq!(
+            page_of(&view, LogFile::Events, Some(events_before[1].cursor), 100).await,
+            older_before,
+            "a page of older events is the same after the read"
+        );
+
+        let (earlier_after, _) = page_of(&view, LogFile::Earlier, None, 100).await;
+        assert_eq!(earlier_after[..earlier_before.len()], earlier_before[..]);
+        assert_eq!(texts(&earlier_after), ["first", "second"]);
+        assert!(earlier_after[1].cursor > earlier_before[0].cursor);
+
+        // Walking back a page at a time gives the same lists as the single pages.
+        assert_eq!(paged(&view, LogFile::Events, 1).await, events_after);
+        assert_eq!(paged(&view, LogFile::Earlier, 1).await, earlier_after);
     }
 }

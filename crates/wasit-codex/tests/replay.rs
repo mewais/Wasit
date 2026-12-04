@@ -243,7 +243,8 @@ fn resume_and_continue() {
             (
                 Some(1_794_958_574_369),
                 &AgentEvent::UserMessage {
-                    text: "hello".into()
+                    text: "hello".into(),
+                    native_id: None
                 }
             ),
             (

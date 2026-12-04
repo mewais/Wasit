@@ -396,11 +396,11 @@ impl Markdown {
     /// The events other than assistant prose and its history wrappers.
     fn other(&mut self, event: &AgentEvent, out: &mut String) {
         match event {
-            AgentEvent::UserMessage { text } => {
+            AgentEvent::UserMessage { text, .. } => {
                 self.flush(out);
                 self.user(text, out);
             }
-            AgentEvent::UserContent { parts } => {
+            AgentEvent::UserContent { parts, .. } => {
                 self.flush(out);
                 if let Some(text) = text_of(parts) {
                     self.user(&text, out);

@@ -881,7 +881,10 @@ impl AcpProtocol {
                 if parts.is_empty() {
                     Vec::new()
                 } else {
-                    vec![AgentEvent::UserContent { parts }]
+                    vec![AgentEvent::UserContent {
+                        parts,
+                        native_id: None,
+                    }]
                 }
             }
             "tool_call" => self.on_tool_call(update),
@@ -1096,7 +1099,13 @@ impl AcpProtocol {
             }
             if let Some(part) = part {
                 out.extend(self.flush_replayed_user());
-                out.push(AgentEvent::UserContent { parts: vec![part] }.earlier(None));
+                out.push(
+                    AgentEvent::UserContent {
+                        parts: vec![part],
+                        native_id: None,
+                    }
+                    .earlier(None),
+                );
             }
             return Some(out);
         }
@@ -1127,9 +1136,11 @@ impl AcpProtocol {
     /// The replayed user message, once complete.
     fn flush_replayed_user(&mut self) -> Vec<AgentEvent> {
         match self.replay_user.take() {
-            Some((_, text)) if !text.is_empty() => {
-                vec![AgentEvent::UserMessage { text }.earlier(None)]
+            Some((_, text)) if !text.is_empty() => vec![AgentEvent::UserMessage {
+                text,
+                native_id: None,
             }
+            .earlier(None)],
             _ => Vec::new(),
         }
     }

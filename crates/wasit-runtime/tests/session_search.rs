@@ -101,6 +101,7 @@ fn agent(cursor: u64, event: AgentEvent) -> SessionEvent {
     SessionEvent {
         cursor,
         t: cursor * 10,
+        replayed: false,
         kind: SessionEventKind::Agent { event },
     }
 }
@@ -166,11 +167,13 @@ async fn hits_come_from_the_live_and_the_earlier_logs() {
     let history = SessionEvent {
         cursor: base + 1,
         t: 1,
+        replayed: false,
         kind: SessionEventKind::Agent {
             event: AgentEvent::History {
                 at_ms: None,
                 event: Box::new(AgentEvent::UserMessage {
                     text: "a needle earlier".into(),
+                    native_id: None,
                 }),
             },
         },

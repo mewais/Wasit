@@ -558,7 +558,13 @@ fn convert(
                         c.prompt = true;
                         let mut t = t.clone();
                         c.shortened += cut(&mut t, item);
-                        push(&mut c, AgentEvent::UserMessage { text: t });
+                        push(
+                            &mut c,
+                            AgentEvent::UserMessage {
+                                text: t,
+                                native_id: None,
+                            },
+                        );
                     }
                 }
                 Some(Value::Array(blocks)) => {
@@ -706,10 +712,22 @@ fn user_blocks(
     if !texts.is_empty() {
         let mut text = texts.join("\n");
         c.shortened += cut(&mut text, item);
-        c.events.push(AgentEvent::UserMessage { text }.earlier(at));
+        c.events.push(
+            AgentEvent::UserMessage {
+                text,
+                native_id: None,
+            }
+            .earlier(at),
+        );
     }
     if !parts.is_empty() {
-        c.events.push(AgentEvent::UserContent { parts }.earlier(at));
+        c.events.push(
+            AgentEvent::UserContent {
+                parts,
+                native_id: None,
+            }
+            .earlier(at),
+        );
     }
     c.events.extend(events.into_iter().map(|e| e.earlier(at)));
 }

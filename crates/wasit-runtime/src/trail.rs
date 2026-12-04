@@ -1308,6 +1308,7 @@ mod tests {
         SessionEvent {
             cursor: 65_536,
             t: 1_000,
+            replayed: false,
             kind,
         }
     }

@@ -70,10 +70,10 @@ fn resume(d: &Path, driver: &str, native: &str) -> CreateSession {
 fn describe(e: &SessionEvent) -> String {
     fn of(a: &AgentEvent) -> String {
         match a {
-            AgentEvent::UserMessage { text } => format!("user:{text}"),
+            AgentEvent::UserMessage { text, .. } => format!("user:{text}"),
             AgentEvent::AssistantDelta { text, .. } => format!("assistant:{text}"),
             AgentEvent::ThinkingDelta { .. } => "thinking".into(),
-            AgentEvent::UserContent { parts } => format!("user-content:{}", parts.len()),
+            AgentEvent::UserContent { parts, .. } => format!("user-content:{}", parts.len()),
             AgentEvent::ToolCallStarted { name, .. } => format!("tool:{name}"),
             AgentEvent::ToolCallFinished { name, ok, .. } => format!("result:{name}:{ok}"),
             AgentEvent::Compaction { .. } => "compaction".into(),
@@ -252,7 +252,7 @@ async fn a_conversation_only_the_agent_has_shows_before_the_live_events() {
         .iter()
         .find_map(|e| match &e.kind {
             SessionEventKind::Agent { event } => match event.as_history().unwrap().1 {
-                AgentEvent::UserContent { parts } => Some(parts.clone()),
+                AgentEvent::UserContent { parts, .. } => Some(parts.clone()),
                 _ => None,
             },
             _ => None,

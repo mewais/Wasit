@@ -92,8 +92,8 @@ pub fn searchable(event: &SessionEvent) -> Vec<(Field, String)> {
 
 fn agent(event: &AgentEvent, out: &mut Vec<(Field, String)>) {
     match event {
-        AgentEvent::UserMessage { text } => push(out, Field::UserText, text),
-        AgentEvent::UserContent { parts } => parts_text(out, Field::UserText, parts),
+        AgentEvent::UserMessage { text, .. } => push(out, Field::UserText, text),
+        AgentEvent::UserContent { parts, .. } => parts_text(out, Field::UserText, parts),
         AgentEvent::AssistantDelta { text, .. } => push(out, Field::AssistantText, text),
         AgentEvent::AssistantContent { parts, .. } => parts_text(out, Field::AssistantText, parts),
         AgentEvent::ThinkingDelta { text, .. } => push(out, Field::Thinking, text),
@@ -540,6 +540,7 @@ mod tests {
         let event = SessionEvent {
             cursor: 1,
             t: 1,
+            replayed: false,
             kind: SessionEventKind::Agent {
                 event: AgentEvent::ToolCallFinished {
                     call_id: "c".into(),
@@ -558,6 +559,7 @@ mod tests {
         SessionEvent {
             cursor,
             t: cursor * 10,
+            replayed: false,
             kind: SessionEventKind::Notice {
                 message: message.into(),
                 code: NoticeCode::default(),
@@ -569,6 +571,7 @@ mod tests {
         SessionEvent {
             cursor,
             t: cursor * 10,
+            replayed: false,
             kind: SessionEventKind::Agent {
                 event: AgentEvent::Scoped {
                     scope: Scope {
@@ -746,8 +749,12 @@ mod tests {
         SessionEvent {
             cursor,
             t: cursor * 10,
+            replayed: false,
             kind: SessionEventKind::Agent {
-                event: AgentEvent::UserMessage { text: text.into() },
+                event: AgentEvent::UserMessage {
+                    text: text.into(),
+                    native_id: None,
+                },
             },
         }
     }
