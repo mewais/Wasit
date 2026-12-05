@@ -528,7 +528,7 @@ async fn a_cut_last_line_and_a_bounded_import_are_shown_as_what_they_are() {
     assert!(items.len() < 100 * 4);
 }
 
-/// A later start of the same session does not import its conversation again.
+/// A later start of the same session imports its conversation again and adds none of it twice.
 #[tokio::test]
 async fn a_continued_session_does_not_import_twice() {
     let d = TempDir::new();
@@ -547,7 +547,17 @@ async fn a_continued_session_does_not_import_twice() {
     stopped(&m, &id).await;
     let second = m.snapshot(&id).unwrap();
     assert_eq!(second.earlier, first.earlier);
-    assert_eq!(journal_notes(d.path(), &id, "earlier_end").len(), 1);
+    // Every connect imports the agent's file again; placed by native id, none of it is new.
+    assert_eq!(journal_notes(d.path(), &id, "earlier_end").len(), 2);
+    let appended: Vec<_> = m
+        .history(&id, None, 2000)
+        .await
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|e| e.replayed)
+        .collect();
+    assert!(appended.is_empty(), "{appended:#?}");
     // The conversation grew by the first process's turns (a live transcript now), and the
     // earlier part is the same items.
     let items = earlier(&m, &id, HistoryScope::All, 1000).await;
@@ -628,9 +638,17 @@ async fn another_session_resumes_the_conversation(driver: &str) {
     let after = m.snapshot(&two).unwrap().earlier;
     assert_eq!(after.items, before.items, "{driver}");
     assert_eq!(after.state, before.state, "{driver}");
-    if driver != "claude" {
-        assert_eq!(after.gaps.replays_ignored, 1, "{driver}");
-    }
+    // Placed by native id, the reload holds nothing new: no live event is appended from it
+    // (the session's own prompt goes with its known reply).
+    let appended: Vec<_> = m
+        .history(&two, None, 2000)
+        .await
+        .unwrap()
+        .events
+        .into_iter()
+        .filter(|e| e.replayed)
+        .collect();
+    assert!(appended.is_empty(), "{driver}: {appended:#?}");
     assert_eq!(
         earlier(&m, &two, HistoryScope::All, 100).await.len(),
         items.len(),

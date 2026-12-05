@@ -28,7 +28,6 @@ mod event;
 mod history;
 mod protocol;
 pub mod settings;
-mod source;
 mod spec;
 pub mod tasks;
 pub mod transcript;
@@ -62,9 +61,5 @@ pub use history::{
     HistoryReport,
 };
 pub use protocol::{Command, DriverError, Encoded, InputId, OutLine, Protocol, Step};
-pub use source::{
-    ChangeStream, Conversation, ConversationItem, ConversationSource, HarnessFacts, Revision,
-    SharedSource, SourceChange, SourceError, SourceFuture,
-};
 pub use spec::{GeneratedFile, ResumeMode, SpawnSpec};
 pub use tasks::TaskInfo;

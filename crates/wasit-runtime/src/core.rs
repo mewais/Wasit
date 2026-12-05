@@ -52,8 +52,8 @@ use wasit_control::TraceId;
 use wasit_core::tasks::{self, BackgroundChange};
 use wasit_core::{
     AgentEvent, Command, DriverCapabilities, DriverDescriptor, DriverError, Encoded, GateReason,
-    HarnessFacts, InputDropReason, InputId, LocalShellOrigin, Protocol, ResumeMode, Revision,
-    SavesConversation, Scope, SpawnSpec, Step, TaskOutcome, TurnBinding,
+    InputDropReason, InputId, LocalShellOrigin, Protocol, ResumeMode, SavesConversation, Scope,
+    SpawnSpec, Step, TaskOutcome, TurnBinding,
 };
 use wasit_shim::{Kind, Record};
 
@@ -137,18 +137,102 @@ struct NativeIdKey {
     id: String,
 }
 
-fn native_key(item: &wasit_core::ConversationItem) -> NativeIdKey {
-    match &item.event {
-        AgentEvent::Scoped { scope, .. } => NativeIdKey::new(Some(scope), item.native_id.clone()),
-        _ => NativeIdKey::new(None, item.native_id.clone()),
+/// An item of a conversation the harness gives again, as [`place_by_native_id`] sees it.
+struct Given<T> {
+    key: Option<NativeIdKey>,
+    /// A user message (or its content): the session's own prompt when a known item follows.
+    user: bool,
+    item: T,
+}
+
+/// Where [`place_by_native_id`] put the items it was given.
+struct Placed<T> {
+    earlier: Vec<(Option<NativeIdKey>, T)>,
+    later: Vec<(Option<NativeIdKey>, T)>,
+    /// Ids of user items taken for the session's own prompts: known from now on.
+    adopted: Vec<NativeIdKey>,
+}
+
+/// The one native-id placement rule for a conversation the harness gives again: a read of its
+/// record, a replay over its protocol at a connect, an import of its file at a connect.
+///
+/// Known ids are skipped. Unknown items before the first known item are earlier history, those
+/// after it are new; with no known item at all, everything is earlier history when
+/// `nothing_known_is_earlier`, else new. An id-less item, and a user item, belongs to the next
+/// item with an id that is not a user item: it is skipped with a known one and placed with an
+/// unknown one. This is how the session's own prompt is recognised without comparing text: the
+/// agents echo no id for it live, so the user item right before a reply the session already
+/// has is that reply's prompt.
+fn place_by_native_id<T>(
+    known: &HashSet<NativeIdKey>,
+    items: Vec<Given<T>>,
+    nothing_known_is_earlier: bool,
+) -> Placed<T> {
+    let mut before = Vec::new();
+    let mut later = Vec::new();
+    let mut earlier = None;
+    let mut adopted = Vec::new();
+    let mut pending: Vec<(Option<NativeIdKey>, T)> = Vec::new();
+    for given in items {
+        let known_item = given.key.as_ref().is_some_and(|k| known.contains(k));
+        if known_item {
+            if earlier.is_none() {
+                earlier = Some(std::mem::take(&mut before));
+            }
+            adopted.extend(pending.drain(..).filter_map(|(k, _)| k));
+            continue;
+        }
+        let anchors = given.key.is_some() && !given.user;
+        pending.push((given.key, given.item));
+        if anchors {
+            let into = if earlier.is_some() {
+                &mut later
+            } else {
+                &mut before
+            };
+            into.append(&mut pending);
+        }
+    }
+    let earlier = match earlier {
+        Some(earlier) => {
+            later.append(&mut pending);
+            earlier
+        }
+        None => {
+            before.append(&mut pending);
+            if nothing_known_is_earlier {
+                before
+            } else {
+                later = before;
+                Vec::new()
+            }
+        }
+    };
+    Placed {
+        earlier,
+        later,
+        adopted,
     }
 }
 
-/// A conversation read split by [`Core::place_read_items`].
-struct PlacedRead {
-    earlier: Vec<(NativeIdKey, wasit_core::ConversationItem)>,
-    later: Vec<(NativeIdKey, wasit_core::ConversationItem)>,
-    id_less: u64,
+/// The native id key of an item of earlier history (an [`AgentEvent::History`]).
+fn history_key(event: &AgentEvent) -> Option<NativeIdKey> {
+    let inner = event.as_history().map_or(event, |(_, e)| e);
+    match inner {
+        AgentEvent::Scoped { scope, event } => {
+            native_id_of(event).map(|id| NativeIdKey::new(Some(scope), id))
+        }
+        other => native_id_of(other).map(|id| NativeIdKey::new(None, id)),
+    }
+}
+
+/// The item is a message of the user (or its content), scoped or not.
+fn is_user_item(event: &AgentEvent) -> bool {
+    match event.as_history().map_or(event, |(_, e)| e) {
+        AgentEvent::Scoped { event, .. } => is_user_item(event),
+        AgentEvent::UserMessage { .. } | AgentEvent::UserContent { .. } => true,
+        _ => false,
+    }
 }
 
 /// How to start the next process generation of an ended session ([`Core::continue_plan`]).
@@ -483,12 +567,18 @@ struct EarlierCore {
     /// Items accepted from replays so far: a later replay's first `accepted` items are the
     /// ones the journal already holds.
     accepted: u64,
-    /// The replay of this generation was ignored already (counted once).
-    replay_ignored: bool,
     /// The import of the agent's file, when the plan is one: its path and the length it reads.
     import: Option<(String, u64)>,
     /// History items of the import in the journal: the next chunk starts with this number.
     imported: u64,
+    /// The session's first generation started the conversation: nothing of it is earlier.
+    began_here: bool,
+    /// What a connect after the history was closed replays or imports, held until all of it
+    /// is there and then placed by native id against what the journal holds
+    /// ([`Core::place_given_again`]). `None`: nothing of the kind is under way.
+    again: Option<Vec<AgentEvent>>,
+    /// `again` is filled by an import of the agent's file (not by the agent's replay).
+    reimport: bool,
 }
 
 /// What the actor does to bring the earlier history of the agent's file into the journal
@@ -554,15 +644,11 @@ pub(crate) struct Core {
     gate_facts: Vec<GateFact>,
     /// The conversation's earlier history (see [`EarlierCore`]).
     earlier: EarlierCore,
-    /// Native ids the session has already seen (live events and applied read items). Used to
-    /// deduplicate conversation reads against what the journal already holds. Bounded for
-    /// replay: eviction is safe because older reads split at the first known item.
+    /// Native ids the session has already seen (live events and replayed imports). Used to
+    /// deduplicate repeated replays against what the journal already holds. Bounded for
+    /// replay: eviction is safe because older replays split at the first known item.
     known_native_ids: HashSet<NativeIdKey>,
     known_native_ids_order: VecDeque<NativeIdKey>,
-    /// The harness revision last applied from a conversation read, if any.
-    last_read_revision: Option<Revision>,
-    /// The facts last applied from a conversation read, if any.
-    last_read_facts: Option<HarnessFacts>,
 }
 
 /// How many withdrawn external gate ids are remembered for refusing late answers.
@@ -807,8 +893,6 @@ impl Core {
             earlier: EarlierCore::default(),
             known_native_ids: HashSet::new(),
             known_native_ids_order: VecDeque::new(),
-            last_read_revision: None,
-            last_read_facts: None,
         }
     }
 
@@ -834,79 +918,6 @@ impl Core {
 
     pub(crate) fn snapshot(&self) -> &SessionSnapshot {
         &self.snap
-    }
-
-    /// The last harness revision applied from a conversation read, when any.
-    pub(crate) fn last_read_revision(&self) -> Option<&Revision> {
-        self.last_read_revision.as_ref()
-    }
-
-    /// The last harness facts applied from a conversation read, when any.
-    pub(crate) fn last_read_facts(&self) -> Option<&HarnessFacts> {
-        self.last_read_facts.as_ref()
-    }
-
-    /// The part of a conversation the core has not seen yet, already placed: the returned items
-    /// are in harness order and the first `earlier` of them belong to the earlier history, the
-    /// rest are replayed as live events. The actor journals exactly this, so a replay applies it
-    /// without needing the items the core already knew (see [`Core::place_read_items`]).
-    pub(crate) fn unknown_items(
-        &self,
-        items: &[wasit_core::ConversationItem],
-    ) -> (Vec<wasit_core::ConversationItem>, usize) {
-        let placed = self.place_read_items(items.iter().cloned());
-        let earlier = placed.earlier.len();
-        let delta = placed
-            .earlier
-            .into_iter()
-            .chain(placed.later)
-            .map(|(_, item)| item)
-            .collect();
-        (delta, earlier)
-    }
-
-    /// The one placement rule for a conversation read: items without a `native_id` are only
-    /// counted; already-known ids (and repeats within the read) are dropped; unknown items before
-    /// the first known item are earlier history, those after it are live. With nothing known
-    /// yet, everything is earlier history; with no overlap but known ids, everything is live.
-    fn place_read_items(
-        &self,
-        items: impl IntoIterator<Item = wasit_core::ConversationItem>,
-    ) -> PlacedRead {
-        let mut keyed: Vec<(NativeIdKey, wasit_core::ConversationItem)> = Vec::new();
-        let mut id_less: u64 = 0;
-        for item in items {
-            if item.native_id.is_empty() {
-                id_less = id_less.saturating_add(1);
-                continue;
-            }
-            keyed.push((native_key(&item), item));
-        }
-        let first_known_pos = keyed
-            .iter()
-            .position(|(key, _)| self.known_native_ids.contains(key));
-        let (earlier, later) = match first_known_pos {
-            Some(pos) => {
-                let mut tail = keyed.split_off(pos);
-                tail.remove(0);
-                (keyed, tail)
-            }
-            None if self.known_native_ids.is_empty() => (keyed, Vec::new()),
-            None => (Vec::new(), keyed),
-        };
-        let mut seen: HashSet<NativeIdKey> = HashSet::new();
-        let mut fresh = |list: Vec<(NativeIdKey, wasit_core::ConversationItem)>| {
-            list.into_iter()
-                .filter(|(key, _)| !self.known_native_ids.contains(key) && seen.insert(key.clone()))
-                .collect::<Vec<_>>()
-        };
-        let earlier = fresh(earlier);
-        let later = fresh(later);
-        PlacedRead {
-            earlier,
-            later,
-            id_less,
-        }
     }
 
     pub(crate) fn last_seq(&self) -> u64 {
@@ -1258,7 +1269,7 @@ impl Core {
                 self.on_earlier_chunk(first, events, em, out)
             }
             NoteKind::Runtime(RuntimeNote::EarlierEnd { report }) => {
-                self.on_earlier_end(&report, em)
+                self.on_earlier_end(&report, em, out)
             }
             NoteKind::Runtime(RuntimeNote::EarlierFailed { reason }) => {
                 self.on_earlier_failed(reason, em)
@@ -1381,13 +1392,6 @@ impl Core {
                 em.push(SessionEventKind::Agent { event });
                 out.resolved.push((token, CommandStatus::Sent));
             }
-            NoteKind::Runtime(RuntimeNote::ConversationRead {
-                revision,
-                items,
-                earlier,
-                facts,
-                external,
-            }) => self.on_conversation_read(revision, items, earlier, facts, external, em, out),
             NoteKind::StdinClosed => self.close_owed = false,
             NoteKind::StdinError(error) => {
                 if self.last_echoed.is_empty() {
@@ -2009,7 +2013,7 @@ impl Core {
             em.push(SessionEventKind::Agent { event });
             if opened {
                 // The agent has told everything it replays of a resumed conversation.
-                self.earlier_replay_done(em);
+                self.earlier_replay_done(em, out);
             }
         }
         if !step.write.is_empty() {
@@ -2036,72 +2040,10 @@ impl Core {
         }
     }
 
-    /// Apply conversation facts the harness reports for a read to the snapshot.
-    fn apply_harness_facts(&mut self, facts: &HarnessFacts) {
-        let running = matches!(self.gen, Gen::Running(_));
-
-        if let Some(title) = &facts.title {
-            if !running || self.snap.title.is_none() {
-                self.snap.title = Some(truncate(title, TITLE_CHARS));
-            }
-        }
-
-        if let Some(usage) = &facts.usage {
-            let baseline = self
-                .snap
-                .live_usage
-                .as_ref()
-                .unwrap_or(&self.snap.usage)
-                .clone();
-            let usage_ge = |a: &wasit_core::Usage, b: &wasit_core::Usage| {
-                a.input_tokens >= b.input_tokens
-                    && a.output_tokens >= b.output_tokens
-                    && a.cache_read_tokens >= b.cache_read_tokens
-                    && a.cache_creation_tokens >= b.cache_creation_tokens
-                    && a.cost_usd >= b.cost_usd
-            };
-
-            if usage_ge(usage, &baseline) {
-                self.snap.usage = usage.clone();
-            } else {
-                self.snap.usage = baseline;
-            }
-        }
-
-        if let Some(model) = &facts.model {
-            if !running || self.snap.model.is_none() {
-                self.snap.model = Some(model.clone());
-            }
-        }
-
-        if let Some(mode) = &facts.mode {
-            if !running || self.snap.mode.is_none() {
-                self.snap.mode = Some(mode.clone());
-            }
-        }
-
-        if let Some(slash_commands) = &facts.slash_commands {
-            if !running || self.snap.slash_commands.is_empty() {
-                self.snap.slash_commands = slash_commands.clone();
-            }
-        }
-    }
-
     /// Record the native id an event carries, if any, so conversation reads deduplicate against
     /// live events and earlier reads.
     fn record_native_id(&mut self, event: &AgentEvent) {
         self.record_native_id_scoped(None, event);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_native_id_for_test(&self, scope: Option<&Scope>, id: &str) -> bool {
-        self.known_native_ids
-            .contains(&NativeIdKey::new(scope, id.to_string()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_id_count_for_test(&self) -> usize {
-        self.known_native_ids.len()
     }
 
     /// What an event of a subagent's own conversation does to the session: it is never part of
@@ -2534,7 +2476,27 @@ impl Core {
     /// import the start note planned, until that is complete.
     fn earlier_on_start(&mut self, spec: &SpawnSpec, plan: Option<EarlierPlan>, em: &mut Emitter) {
         self.earlier.replay_pos = 0;
-        self.earlier.replay_ignored = false;
+        self.earlier.again = None;
+        self.earlier.reimport = false;
+        if self.earlier.decided && self.earlier.closed {
+            // Every connect reloads the conversation: what it replays or imports is placed by
+            // native id once all of it is there.
+            match (self.desc.capabilities().earlier_history, plan) {
+                (wasit_core::HistoryDelivery::Wire, _) => self.earlier.again = Some(Vec::new()),
+                (
+                    wasit_core::HistoryDelivery::Storage,
+                    Some(EarlierPlan::Storage { path, len }),
+                ) => {
+                    let e = &mut self.earlier;
+                    e.again = Some(Vec::new());
+                    e.reimport = true;
+                    e.import = Some((path, len));
+                    e.imported = 0;
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.earlier.decided {
             if !self.earlier.closed && self.earlier.info.state != EarlierState::Loading {
                 // An interrupted history goes on: the replay skips what the journal holds, the
@@ -2549,6 +2511,7 @@ impl Core {
         if matches!(spec.resume, ResumeMode::Fresh) {
             // The conversation begins here: nothing earlier exists.
             self.earlier.closed = true;
+            self.earlier.began_here = true;
             return;
         }
         let delivery = self.desc.capabilities().earlier_history;
@@ -2586,13 +2549,12 @@ impl Core {
     /// An item the agent replayed over its protocol ([`AgentEvent::History`]).
     fn earlier_replayed(&mut self, mut event: AgentEvent, em: &mut Emitter, out: &mut Output) {
         let e = &mut self.earlier;
+        if let (Some(again), false) = (e.again.as_mut(), e.reimport) {
+            again.push(event);
+            return;
+        }
         if e.closed || e.info.source != Some(EarlierSource::AgentReplay) {
-            // The journal has this history already (or none is expected): a reloaded
-            // conversation is replayed in full at every start.
-            if !e.replay_ignored {
-                e.replay_ignored = true;
-                e.info.gaps.replays_ignored = e.info.gaps.replays_ignored.saturating_add(1);
-            }
+            // No history is expected from this agent's protocol.
             return;
         }
         let pos = e.replay_pos;
@@ -2601,17 +2563,87 @@ impl Core {
             // An interrupted replay went on: this item is in the journal already.
             return;
         }
+        let key = history_key(&event);
         crate::media::externalize(&mut event, &mut out.blobs);
         if em.push_earlier(event) {
-            e.accepted += 1;
-            e.info.items += 1;
+            self.earlier.accepted += 1;
+            self.earlier.info.items += 1;
+            // Known, so that a later connect's replay skips it.
+            if let Some(key) = key {
+                self.push_known_native_id(key);
+            }
         } else {
-            e.info.gaps.omitted += 1;
+            self.earlier.info.gaps.omitted += 1;
+        }
+    }
+
+    /// The replay or import of a connect after the history was closed is all there: place it by
+    /// native id ([`place_by_native_id`]). Unknown items before the first known one join the
+    /// earlier history; those after it are appended as replayed live events (work done in the
+    /// agent's own CLI meanwhile).
+    fn place_given_again(&mut self, em: &mut Emitter, out: &mut Output) {
+        self.earlier.reimport = false;
+        let Some(events) = self.earlier.again.take() else {
+            return;
+        };
+        let given = events
+            .into_iter()
+            .map(|event| Given {
+                key: history_key(&event),
+                user: is_user_item(&event),
+                item: event,
+            })
+            .collect();
+        let nothing_known_is_earlier = self.known_native_ids.is_empty() && !self.earlier.began_here;
+        let placed = place_by_native_id(&self.known_native_ids, given, nothing_known_is_earlier);
+        for key in placed.adopted {
+            self.push_known_native_id(key);
+        }
+        let mut earlier_added = false;
+        for (key, mut event) in placed.earlier {
+            if let Some(key) = key {
+                self.push_known_native_id(key);
+            }
+            crate::media::externalize(&mut event, &mut out.blobs);
+            if em.push_earlier(event) {
+                self.earlier.info.items += 1;
+                earlier_added = true;
+            } else {
+                self.earlier.info.gaps.omitted += 1;
+            }
+        }
+        if earlier_added {
+            self.earlier.info.state = EarlierState::Loaded {
+                complete: self.earlier.info.gaps.is_empty(),
+            };
+            self.earlier_changed(em);
+        }
+        let mut applied_later = false;
+        for (key, event) in placed.later {
+            if let Some(key) = key {
+                self.push_known_native_id(key);
+            }
+            let mut event = match event {
+                AgentEvent::History { event, .. } => *event,
+                other => other,
+            };
+            crate::media::externalize(&mut event, &mut out.blobs);
+            let cursor = em.next_cursor();
+            self.reduce(&event, cursor, em.t, true);
+            em.push_replayed(event);
+            applied_later = true;
+        }
+
+        if applied_later && !self.known_native_ids.is_empty() {
+            self.snap.external_activity_at = Some(em.t);
         }
     }
 
     /// The agent's handshake reported the conversation: whatever it replays came before.
-    fn earlier_replay_done(&mut self, em: &mut Emitter) {
+    fn earlier_replay_done(&mut self, em: &mut Emitter, out: &mut Output) {
+        if !self.earlier.reimport {
+            self.place_given_again(em, out);
+        }
         let e = &mut self.earlier;
         if e.closed || e.info.source != Some(EarlierSource::AgentReplay) {
             return;
@@ -2625,6 +2657,13 @@ impl Core {
 
     /// The process generation ended: a history still arriving will not, from this process.
     fn earlier_generation_ended(&mut self, em: &mut Emitter) {
+        // A connect's replay or import that did not arrive whole is not placed: an item cut
+        // off before the first known one could not be told from new work. The next connect
+        // brings all of it again.
+        self.earlier.again = None;
+        if std::mem::take(&mut self.earlier.reimport) {
+            self.earlier.import = None;
+        }
         if self.earlier.info.state != EarlierState::Loading {
             return;
         }
@@ -2642,7 +2681,7 @@ impl Core {
         out: &mut Output,
     ) {
         let e = &mut self.earlier;
-        if e.import.is_none() || e.info.state != EarlierState::Loading {
+        if e.import.is_none() || (e.info.state != EarlierState::Loading && !e.reimport) {
             em.push(SessionEventKind::Notice {
                 message: "ignored a chunk of earlier history outside an import".into(),
                 code: NoticeCode::Other,
@@ -2662,7 +2701,16 @@ impl Core {
         // What the journal holds already (a chunk journaled twice, an import resumed with another
         // chunking) is skipped by its number.
         let held = (e.imported - first) as usize;
+        if let (Some(again), true) = (e.again.as_mut(), e.reimport) {
+            // A connect's import of a closed history: placed by native id when it ends.
+            let new = events.into_iter().skip(held);
+            let before = again.len();
+            again.extend(new.filter(|ev| matches!(ev, AgentEvent::History { .. })));
+            e.imported += (again.len() - before) as u64;
+            return;
+        }
         let mut changed = false;
+        let mut keys = Vec::new();
         for mut event in events.into_iter().skip(held) {
             changed = true;
             e.imported += 1;
@@ -2670,12 +2718,20 @@ impl Core {
                 e.info.gaps.unrecognised += 1;
                 continue;
             }
+            let key = history_key(&event);
             crate::media::externalize(&mut event, &mut out.blobs);
             if em.push_earlier(event) {
                 e.info.items += 1;
+                // Known, so that a later connect's import skips it.
+                if let Some(key) = key {
+                    keys.push(key);
+                }
             } else {
                 e.info.gaps.omitted += 1;
             }
+        }
+        for key in keys {
+            self.push_known_native_id(key);
         }
         if changed {
             self.earlier_changed(em);
@@ -2683,14 +2739,22 @@ impl Core {
     }
 
     /// The import ended: all its chunks are journaled.
-    fn on_earlier_end(&mut self, report: &wasit_core::HistoryReport, em: &mut Emitter) {
+    fn on_earlier_end(
+        &mut self,
+        report: &wasit_core::HistoryReport,
+        em: &mut Emitter,
+        out: &mut Output,
+    ) {
+        if self.earlier.reimport {
+            self.earlier.import = None;
+            self.place_given_again(em, out);
+            return;
+        }
         let e = &mut self.earlier;
         if e.import.is_none() || e.closed {
             return;
         }
-        let replays = e.info.gaps.replays_ignored;
         e.info.gaps = EarlierGaps::of_report(report);
-        e.info.gaps.replays_ignored = replays;
         e.closed = true;
         e.info.state = EarlierState::Loaded {
             complete: e.info.gaps.is_empty(),
@@ -2700,6 +2764,12 @@ impl Core {
 
     /// The import failed: what it had journaled stays, and the rest is not coming.
     fn on_earlier_failed(&mut self, reason: EarlierUnavailable, em: &mut Emitter) {
+        if std::mem::take(&mut self.earlier.reimport) {
+            // Not placed: see `earlier_generation_ended`.
+            self.earlier.import = None;
+            self.earlier.again = None;
+            return;
+        }
         let e = &mut self.earlier;
         if e.import.is_none() || e.closed {
             return;
@@ -2719,111 +2789,14 @@ impl Core {
         self.earlier.decided
     }
 
-    /// Apply a conversation read from the harness's own record. With `earlier` given, the items
-    /// were already placed by [`Core::unknown_items`] when the read was journaled: the first
-    /// `earlier` are earlier history, the rest live. Without it (journals written before deltas),
-    /// the items are the whole conversation and are placed here by the same rule.
-    #[allow(clippy::too_many_arguments)]
-    fn on_conversation_read(
-        &mut self,
-        revision: Revision,
-        items: Vec<wasit_core::ConversationItem>,
-        earlier: Option<usize>,
-        facts: HarnessFacts,
-        external: bool,
-        em: &mut Emitter,
-        out: &mut Output,
-    ) {
-        self.last_read_revision = Some(revision);
-        self.last_read_facts = Some(facts.clone());
-        let mut applied_any = false;
-
-        if self.lost.is_some() && matches!(self.gen, Gen::Running(_)) {
-            self.lost = None;
-        }
-        self.apply_harness_facts(&facts);
-        let placed = match earlier {
-            Some(n) => {
-                let mut keyed: Vec<_> = items
-                    .into_iter()
-                    .filter(|item| !item.native_id.is_empty())
-                    .map(|item| (native_key(&item), item))
-                    .collect();
-                let later = keyed.split_off(n.min(keyed.len()));
-                PlacedRead {
-                    earlier: keyed,
-                    later,
-                    id_less: 0,
-                }
-            }
-            None => self.place_read_items(items),
-        };
-        if placed.id_less > 0 {
-            self.earlier.info.gaps.omitted = self
-                .earlier
-                .info
-                .gaps
-                .omitted
-                .saturating_add(placed.id_less);
-        }
-        let (earlier, later) = (placed.earlier, placed.later);
-        let mut earlier_added = false;
-        for (key, item) in earlier {
-            if self.known_native_ids.contains(&key) {
-                continue;
-            }
-            self.push_known_native_id(key);
-            let mut event = AgentEvent::History {
-                at_ms: item.at_ms,
-                event: Box::new(item.event),
-            };
-            crate::media::externalize(&mut event, &mut out.blobs);
-            if em.push_earlier(event) {
-                self.earlier.info.items += 1;
-                earlier_added = true;
-                applied_any = true;
-            } else {
-                self.earlier.info.gaps.omitted += 1;
-            }
-        }
-        if earlier_added {
-            if self.earlier.info.state == EarlierState::Loading && self.earlier.import.is_some() {
-                // A read can add to the earlier history while an import is still running; keep
-                // the import state so the actor continues the ongoing load.
-                self.earlier_changed(em);
-            } else {
-                self.earlier.closed = true;
-                self.earlier.info.state = EarlierState::Loaded {
-                    complete: self.earlier.info.gaps.is_empty(),
-                };
-                self.earlier_changed(em);
-            }
-        }
-        for (key, item) in later {
-            if self.known_native_ids.contains(&key) {
-                continue;
-            }
-            self.push_known_native_id(key);
-            let mut event = item.event;
-            crate::media::externalize(&mut event, &mut out.blobs);
-            let cursor = em.next_cursor();
-            self.reduce(&event, cursor, em.t, true);
-            em.push_replayed(event);
-            applied_any = true;
-        }
-
-        if external && applied_any {
-            self.snap.external_activity_at = Some(em.t);
-        }
-    }
-
     /// The import the actor must run now (or carry on), when there is one: the history is being
     /// loaded from the agent's file, the process runs, and not every chunk is journaled.
     pub(crate) fn earlier_work(&self) -> Option<ImportWork> {
         let e = &self.earlier;
         match &e.import {
             Some((path, len))
-                if e.info.state == EarlierState::Loading && self.process_running() =>
+                if (e.info.state == EarlierState::Loading || e.reimport)
+                    && self.process_running() =>
             {
                 Some(ImportWork {
                     path: path.clone(),
@@ -5504,3 +5477,9 @@ mod tests {
         assert_eq!(snap.tasks[0].ok, None);
     }
 }
+
+/// What a connect's reload of the conversation does to the session, placed by native id: these
+/// read the core's id set, so they live inside it.
+#[cfg(test)]
+#[path = "core_read_tests.rs"]
+mod read_tests;

@@ -71,6 +71,16 @@ pub(crate) async fn plan(
     spec: &SpawnSpec,
     native_id: &str,
 ) -> Option<EarlierPlan> {
+    plan_now(cfg, desc, spec, native_id)
+}
+
+/// [`plan`], for a caller that cannot wait: it only looks up the file's metadata.
+pub(crate) fn plan_now(
+    cfg: &RuntimeConfig,
+    desc: &dyn DriverDescriptor,
+    spec: &SpawnSpec,
+    native_id: &str,
+) -> Option<EarlierPlan> {
     if desc.capabilities().earlier_history != HistoryDelivery::Storage {
         return None;
     }
@@ -92,7 +102,7 @@ pub(crate) async fn plan(
         });
     };
     let limit = cfg.history.max_source_bytes;
-    Some(match tokio::fs::metadata(&path).await {
+    Some(match std::fs::metadata(&path) {
         Ok(m) if m.is_file() && m.len() > limit => EarlierPlan::Unavailable {
             why: EarlierUnavailable::TooLarge {
                 bytes: m.len(),

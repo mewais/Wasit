@@ -114,9 +114,6 @@ wasit_diag::diag_events! {
         /// The session's process is given up: its shim could not be reached.
         #[diag(ev = "session.lost", lvl = warn)]
         Lost { session: Ident, error: ErrorInfo },
-        /// Reading the driver's conversation source failed.
-        #[diag(ev = "session.conversation_read_failed", lvl = warn)]
-        ConversationReadFailed { session: Ident, error: ErrorInfo },
         /// The shim could not be reached; the runtime tries again (`attempt` counts from 1).
         #[diag(ev = "session.retry", lvl = debug)]
         Retry {
@@ -342,14 +339,6 @@ pub(crate) fn lost(id: &SessionId, reason: &str) {
     wasit_diag::emit(&RuntimeEvent::Lost {
         session: session(id),
         error: foreign("shim_unreachable", &reason),
-    });
-}
-
-/// Reading the driver's conversation source failed.
-pub(crate) fn conversation_read_failed(id: &SessionId, reason: &str) {
-    wasit_diag::emit(&RuntimeEvent::ConversationReadFailed {
-        session: session(id),
-        error: foreign("conversation_read", &reason),
     });
 }
 

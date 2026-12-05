@@ -9,7 +9,6 @@ use crate::content::PromptInput;
 use crate::discovery::{DiscoveryContext, DiscoveryKind, DiscoveryProbe};
 use crate::history::{HistoryDelivery, HistoryLimits, HistoryParser};
 use crate::protocol::Protocol;
-use crate::source::SharedSource;
 use crate::spec::SpawnSpec;
 
 /// A driver id (`"claude"`, `"codex"`, `"opencode"`, `"kilo"`).
@@ -240,13 +239,6 @@ pub trait DriverDescriptor: ConfigRenderer + Send + Sync {
         _path: &str,
         _limits: &HistoryLimits,
     ) -> Option<Box<dyn HistoryParser>> {
-        None
-    }
-
-    /// The harness's own record of conversations for this driver, when it can be read. The
-    /// runtime listens for changes to rebuild the derived event log; `None` keeps existing
-    /// drivers compiling unchanged.
-    fn conversation_source(&self) -> Option<SharedSource> {
         None
     }
 }

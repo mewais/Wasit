@@ -614,11 +614,13 @@ impl Claude {
             set(&mut a, "thinking_display", json!("updates"));
         }
         io.send(&a);
+        // The file holds the message under the id the CLI streamed, as the real CLI's does.
+        let msg_id = self.msg_id.clone();
         let w = self.rec();
         if kind == "thinking" {
-            w.assistant_thinking();
+            w.assistant_thinking(Some(&msg_id));
         } else {
-            w.assistant_text(text);
+            w.assistant_text(Some(&msg_id), text);
         }
         w.flush_logged();
         if self.partial {
@@ -669,8 +671,9 @@ impl Claude {
         let m = self.envelope(m);
         io.send(&m);
         let call = self.tool_use_id.clone();
+        let msg_id = self.msg_id.clone();
         let w = self.rec();
-        let assistant = w.tool_use_with_id(&call, name, input);
+        let assistant = w.tool_use_with_id(Some(&msg_id), &call, name, input);
         w.flush_logged();
         self.tool_assistant = assistant;
     }

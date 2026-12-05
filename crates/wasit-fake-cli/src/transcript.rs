@@ -525,8 +525,21 @@ impl Writer {
     /// the same `message.id`; every block but the last has no `stop_reason`, the last has
     /// `stop` (`end_turn`, `tool_use`). Returns the uuids of the records.
     pub fn assistant_message(&mut self, blocks: Vec<Value>, stop: &str) -> Vec<String> {
+        self.assistant_message_with_id(None, blocks, stop)
+    }
+
+    /// [`Self::assistant_message`] under API message id `msg_id`: the one the CLI streamed for
+    /// this message, so a reader of the file can tell it from what it already saw live. `None`
+    /// makes one up (a message nobody streamed).
+    pub fn assistant_message_with_id(
+        &mut self,
+        msg_id: Option<&str>,
+        blocks: Vec<Value>,
+        stop: &str,
+    ) -> Vec<String> {
         self.api_calls += 1;
-        let msg_id = format!("msg_{}", crate::util::alnum(24));
+        let msg_id =
+            msg_id.map_or_else(|| format!("msg_{}", crate::util::alnum(24)), str::to_owned);
         let request_id = format!("req_{}", crate::util::alnum(24));
         let n = blocks.len();
         let usage = json!({"input_tokens":10,"cache_creation_input_tokens":0,
@@ -553,16 +566,17 @@ impl Writer {
             .collect()
     }
 
-    /// An assistant message holding one text block.
-    pub fn assistant_text(&mut self, text: &str) -> String {
-        self.assistant_message(vec![json!({"type":"text","text":text})], "end_turn")
+    /// An assistant message holding one text block (`msg_id`: see [`Self::assistant_message`]).
+    pub fn assistant_text(&mut self, msg_id: Option<&str>, text: &str) -> String {
+        self.assistant_message_with_id(msg_id, vec![json!({"type":"text","text":text})], "end_turn")
             .remove(0)
     }
 
     /// A thinking block as the real files hold it: no text, a signature.
-    pub fn assistant_thinking(&mut self) -> String {
+    pub fn assistant_thinking(&mut self, msg_id: Option<&str>) -> String {
         let sig = self.src.hex(24);
-        self.assistant_message(
+        self.assistant_message_with_id(
+            msg_id,
             vec![json!({"type":"thinking","thinking":"","signature":format!("sig-{sig}")})],
             "end_turn",
         )
@@ -589,12 +603,20 @@ impl Writer {
     /// uuid)`.
     pub fn tool_use(&mut self, name: &str, input: &Value) -> (String, String) {
         let call = format!("toolu_{}", crate::util::alnum(24));
-        let uuid = self.tool_use_with_id(&call, name, input);
+        let uuid = self.tool_use_with_id(None, &call, name, input);
         (call, uuid)
     }
 
-    pub fn tool_use_with_id(&mut self, call: &str, name: &str, input: &Value) -> String {
-        self.assistant_message(
+    /// [`Self::tool_use`] with the call id given (`msg_id`: see [`Self::assistant_message`]).
+    pub fn tool_use_with_id(
+        &mut self,
+        msg_id: Option<&str>,
+        call: &str,
+        name: &str,
+        input: &Value,
+    ) -> String {
+        self.assistant_message_with_id(
+            msg_id,
             vec![
                 json!({"type":"tool_use","id":call,"name":name,"input":input,
                         "caller":{"type":"direct"}}),
@@ -745,10 +767,10 @@ impl Writer {
         for c in items {
             match c {
                 Content::Text(t) => {
-                    self.assistant_text(t);
+                    self.assistant_text(None, t);
                 }
                 Content::Thinking => {
-                    self.assistant_thinking();
+                    self.assistant_thinking(None);
                 }
                 Content::Tool {
                     name,
@@ -1183,10 +1205,10 @@ impl Transcript {
                             json!({"command":format!("echo {i}"),"description":"filler"}),
                             body.clone(),
                         )]);
-                        w.assistant_text(&format!(
-                            "answer {i}: {}",
-                            filler_text(*bytes_per_turn / 2, i + 1)
-                        ));
+                        w.assistant_text(
+                            None,
+                            &format!("answer {i}: {}", filler_text(*bytes_per_turn / 2, i + 1)),
+                        );
                         if w.pending_bytes() > (1 << 20) {
                             w.flush_logged();
                         }
