@@ -1164,7 +1164,7 @@ fn a_resumed_threads_turns_become_history_before_session_init() {
         h[0].1,
         AgentEvent::UserMessage {
             text: "first\nsecond".into(),
-            native_id: None
+            native_id: Some("i1".into())
         }
     );
     // The file change never completed: no end is invented for it.

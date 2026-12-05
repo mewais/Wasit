@@ -3,6 +3,7 @@
 //! `CodexProtocol` and checks the events and the exact lines written back.
 
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use wasit_codex::CodexProtocol;
 use wasit_core::transcript::{input_id, parse, replay, Record, Replay};
 use wasit_core::{AgentEvent, Command, EndReason, InputId, ResumeMode};
@@ -244,7 +245,7 @@ fn resume_and_continue() {
                 Some(1_794_958_574_369),
                 &AgentEvent::UserMessage {
                     text: "hello".into(),
-                    native_id: None
+                    native_id: Some("01a1ebde-431f-7ae1-ac13-f7768c6609ee".into())
                 }
             ),
             (
@@ -273,6 +274,84 @@ fn resume_and_continue() {
 }
 
 /// The inputs a transcript sends the CLI: the start record's first prompt, then each prompt command.
+/// The native ids of `events`, per kind (only the events that carry one).
+fn ids_by_kind<'a>(
+    events: impl Iterator<Item = &'a AgentEvent>,
+) -> BTreeMap<&'static str, BTreeSet<String>> {
+    let mut out: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
+    for e in events {
+        let (kind, id) = match e {
+            AgentEvent::UserMessage {
+                native_id: Some(i), ..
+            }
+            | AgentEvent::UserContent {
+                native_id: Some(i), ..
+            } => ("user", i),
+            AgentEvent::AssistantDelta {
+                message_id: Some(i),
+                ..
+            }
+            | AgentEvent::AssistantContent {
+                message_id: Some(i),
+                ..
+            } => ("assistant", i),
+            AgentEvent::TurnStarted {
+                native_turn_id: Some(i),
+                ..
+            } => ("turn", i),
+            AgentEvent::ToolCallStarted { call_id, .. } => ("tool", call_id),
+            _ => continue,
+        };
+        out.entry(kind).or_default().insert(id.clone());
+    }
+    out
+}
+
+/// The same thread, live (`basic`) and replayed from `thread/resume` (`resume`): an item carries
+/// the same native id on both, so a reconnect's replay can place it with the live copy.
+#[test]
+fn live_and_replayed_ids_agree() {
+    let live = run("basic");
+    let replayed = run("resume");
+    let live_ids = ids_by_kind(live.events.iter().filter(|e| e.as_history().is_none()));
+    let replay_ids = ids_by_kind(
+        replayed
+            .events
+            .iter()
+            .filter_map(|e| e.as_history().map(|(_, e)| e)),
+    );
+    // Assistant messages come with an id both live and in history, and the sets agree.
+    assert_eq!(
+        live_ids.get("assistant"),
+        Some(&BTreeSet::from(["msg_6".to_string()]))
+    );
+    for (kind, ids) in &live_ids {
+        if let Some(replayed) = replay_ids.get(kind) {
+            assert_eq!(ids, replayed, "{kind}: live and replayed ids differ");
+        }
+    }
+    // The user item's id is on the live stream (`item/started`) and in the replay, the same.
+    let user = "01a1ebde-431f-7ae1-ac13-f7768c6609ee";
+    assert_eq!(
+        replay_ids.get("user"),
+        Some(&BTreeSet::from([user.to_string()]))
+    );
+    let basic = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/basic.ndjson",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    assert!(
+        basic
+            .lines()
+            .any(|l| l.contains("item/started") && l.contains("userMessage") && l.contains(user)),
+        "the live stream carries the user item with this id"
+    );
+    // Not yet: the live driver emits no user message for a prompt (the prompt is an input event,
+    // which the core renders), so there is no live user id to compare with the replayed one.
+    assert!(!live_ids.contains_key("user"));
+}
+
 fn prompt_inputs(records: &[Record]) -> Vec<InputId> {
     records
         .iter()

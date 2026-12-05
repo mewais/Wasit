@@ -1295,6 +1295,9 @@ fn history_item(item: &Value, turn_ms: Option<u64>, out: &mut Vec<AgentEvent>) -
     let id = opt_s(item, "id").unwrap_or_default();
     match s(item, "type") {
         "userMessage" => {
+            // The item's id is the one the live stream carries on this item too, so a replay of
+            // the thread places the message with the copy it already has.
+            let native_id = Some(id.clone()).filter(|i| !i.is_empty());
             let mut text: Vec<&str> = Vec::new();
             let mut parts = Vec::new();
             for block in item
@@ -1323,19 +1326,13 @@ fn history_item(item: &Value, turn_ms: Option<u64>, out: &mut Vec<AgentEvent>) -
                 out.push(
                     AgentEvent::UserMessage {
                         text,
-                        native_id: None,
+                        native_id: native_id.clone(),
                     }
                     .earlier(started),
                 );
             }
             if !parts.is_empty() {
-                out.push(
-                    AgentEvent::UserContent {
-                        parts,
-                        native_id: None,
-                    }
-                    .earlier(started),
-                );
+                out.push(AgentEvent::UserContent { parts, native_id }.earlier(started));
             }
         }
         "agentMessage" => {
