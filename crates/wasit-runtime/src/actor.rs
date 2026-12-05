@@ -222,6 +222,8 @@ pub(crate) struct Actor {
     offline_state: Option<ShimState>,
     client: Option<Arc<ShimClient>>,
     inflight: Option<BoxFuture<'static, (Op, Result<u64, ShimError>)>>,
+    plan_future: Option<BoxFuture<'static, Option<EarlierPlan>>>,
+    pending_spawn: Option<(wasit_shim::ShimSpec, bool)>,
     outbox: VecDeque<Op>,
 
     live: bool,
@@ -446,6 +448,8 @@ impl Actor {
             offline_state: None,
             client: None,
             inflight: None,
+            plan_future: None,
+            pending_spawn: None,
             outbox: VecDeque::new(),
             live: false,
             loading: true,
@@ -504,6 +508,10 @@ impl Actor {
                 r = opt_fut(&mut self.inflight) => {
                     self.inflight = None;
                     self.on_op_done(r.0, r.1);
+                }
+                plan = opt_fut(&mut self.plan_future) => {
+                    self.plan_future = None;
+                    self.on_plan_ready(plan);
                 }
                 msg = rx.recv() => match msg {
                     Some(m) => self.on_msg(m),
@@ -581,6 +589,18 @@ impl Actor {
             match stream.next().now_or_never() {
                 Some(item) => self.on_stream_item(item),
                 None => return,
+            }
+        }
+    }
+
+    fn on_plan_ready(&mut self, plan: Option<EarlierPlan>) {
+        self.start_earlier = plan;
+        self.file.earlier = None;
+        if let Some((shim_spec, old_shim_closing)) = self.pending_spawn.take() {
+            if old_shim_closing && self.stream_is_live && self.stream.is_some() {
+                self.spawn_after_close = Some(shim_spec);
+            } else {
+                self.source = Some(self.new_shim_source(shim_spec));
             }
         }
     }
@@ -695,6 +715,8 @@ impl Actor {
     /// and get [`CommandError::ContinueFailed`] saying why.
     fn fail_continue(&mut self, error: RuntimeError) {
         self.spawn_after_close = None;
+        self.pending_spawn = None;
+        self.plan_future = None;
         let waiting = self.continuation.failed();
         for r in waiting.continues {
             let _ = r.send(Err(error.clone())); // requester may have given up
@@ -1770,23 +1792,38 @@ impl Actor {
         // interrupted one is continued from the journal's own state); every later connect
         // reloads the agent's file, which the core places by native id against the journal.
         self.start_trace = None;
+        self.start_earlier = None;
         if self.core.earlier_decided() {
-            self.start_earlier = match &spec.resume {
-                ResumeMode::Resume(native) => {
-                    crate::history::plan_now(&self.cfg, self.desc.as_ref(), &spec, native)
-                }
-                _ => None,
-            };
             self.file.earlier = None;
         }
+        let spec_for_plan = spec.clone();
         self.file.spec = spec;
         self.save_file(None);
         self.reconnect_attempt = 0;
         self.continuation.begin();
-        if old_shim_closing {
-            self.spawn_after_close = Some(shim_spec);
+
+        let plan_future = if self.core.earlier_decided() {
+            match &spec_for_plan.resume {
+                ResumeMode::Resume(native) => {
+                    let cfg = self.cfg.clone();
+                    let desc = self.desc.clone();
+                    let spec_for_plan = spec_for_plan.clone();
+                    let native = native.clone();
+                    Some(Box::pin(async move {
+                        crate::history::plan(&cfg, desc.as_ref(), &spec_for_plan, &native).await
+                    }))
+                }
+                _ => None,
+            }
         } else {
-            self.source = Some(self.new_shim_source(shim_spec));
+            None
+        };
+
+        self.pending_spawn = Some((shim_spec, old_shim_closing));
+        if let Some(fut) = plan_future {
+            self.plan_future = Some(fut);
+        } else {
+            self.on_plan_ready(None);
         }
         Ok(())
     }

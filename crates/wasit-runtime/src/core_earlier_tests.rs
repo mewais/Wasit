@@ -47,7 +47,7 @@ pub(crate) struct Sim {
     pub(crate) events: Vec<SessionEvent>,
     pub(crate) earlier: Vec<SessionEvent>,
     /// The shim was found gone after the record of this seq (the actor's `mark_lost`, which is
-    /// not journaled): a replay marks it lost at the same point.
+    /// not journaled): a replay marks it lost at the same point (see `replay.rs` 69–82).
     lost_after: Option<(u64, String)>,
 }
 

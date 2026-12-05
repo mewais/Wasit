@@ -17,6 +17,7 @@ use std::io::{BufRead, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use tokio::fs;
 use tokio::sync::mpsc;
 use wasit_core::{
     AgentEvent, DriverDescriptor, FileProblem, HistoryDelivery, HistoryFailure, HistoryLimits,
@@ -71,16 +72,6 @@ pub(crate) async fn plan(
     spec: &SpawnSpec,
     native_id: &str,
 ) -> Option<EarlierPlan> {
-    plan_now(cfg, desc, spec, native_id)
-}
-
-/// [`plan`], for a caller that cannot wait: it only looks up the file's metadata.
-pub(crate) fn plan_now(
-    cfg: &RuntimeConfig,
-    desc: &dyn DriverDescriptor,
-    spec: &SpawnSpec,
-    native_id: &str,
-) -> Option<EarlierPlan> {
     if desc.capabilities().earlier_history != HistoryDelivery::Storage {
         return None;
     }
@@ -102,7 +93,7 @@ pub(crate) fn plan_now(
         });
     };
     let limit = cfg.history.max_source_bytes;
-    Some(match std::fs::metadata(&path) {
+    Some(match fs::metadata(&path).await {
         Ok(m) if m.is_file() && m.len() > limit => EarlierPlan::Unavailable {
             why: EarlierUnavailable::TooLarge {
                 bytes: m.len(),

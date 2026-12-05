@@ -81,7 +81,8 @@ const MAX_OPEN_INPUTS: usize = 4096;
 const MAX_PROMPT_TEXTS: usize = 64;
 /// Cap on native ids remembered for deduplicating conversation reads. Evicting the oldest is
 /// safe: reads that reach further back anchor at the first known item and split earlier vs later
-/// around it, so anything before the cap becomes "earlier" when met again.
+/// around it, with a low-water mark (`native_id_floor`) so the evicted prefix is skipped on
+/// reconnect.
 pub(crate) const MAX_NATIVE_IDS: usize = 4096;
 
 /// What the runtime knows about the agent's own conversation of a session: its id, and whether
@@ -154,7 +155,8 @@ struct Placed<T> {
 }
 
 /// The one native-id placement rule for a conversation the harness gives again: a read of its
-/// record, a replay over its protocol at a connect, an import of its file at a connect.
+/// record, a replay over its protocol at a connect, an import of its file at a connect. The
+/// `skip_known_prefix` drops that many anchored items as already accounted for (evicted ids).
 ///
 /// Known ids are skipped. Unknown items before the first known item are earlier history, those
 /// after it are new; with no known item at all, everything is earlier history when
@@ -167,14 +169,21 @@ fn place_by_native_id<T>(
     known: &HashSet<NativeIdKey>,
     items: Vec<Given<T>>,
     nothing_known_is_earlier: bool,
+    skip_known_prefix: usize,
 ) -> Placed<T> {
     let mut before = Vec::new();
     let mut later = Vec::new();
     let mut earlier = None;
     let mut adopted = Vec::new();
     let mut pending: Vec<(Option<NativeIdKey>, T)> = Vec::new();
+    let mut skip_remaining = skip_known_prefix;
     for given in items {
-        let known_item = given.key.as_ref().is_some_and(|k| known.contains(k));
+        let anchor = given.key.is_some() && !given.user;
+        let mut known_item = given.key.as_ref().is_some_and(|k| known.contains(k));
+        if !known_item && anchor && skip_remaining > 0 {
+            skip_remaining -= 1;
+            known_item = true;
+        }
         if known_item {
             if earlier.is_none() {
                 earlier = Some(std::mem::take(&mut before));
@@ -182,7 +191,7 @@ fn place_by_native_id<T>(
             adopted.extend(pending.drain(..).filter_map(|(k, _)| k));
             continue;
         }
-        let anchors = given.key.is_some() && !given.user;
+        let anchors = anchor;
         pending.push((given.key, given.item));
         if anchors {
             let into = if earlier.is_some() {
@@ -646,9 +655,12 @@ pub(crate) struct Core {
     earlier: EarlierCore,
     /// Native ids the session has already seen (live events and replayed imports). Used to
     /// deduplicate repeated replays against what the journal already holds. Bounded for
-    /// replay: eviction is safe because older replays split at the first known item.
+    /// replay: eviction is safe because older replays split at the first known item. The
+    /// `native_id_floor` counts how many anchors were evicted so replays skip that prefix even
+    /// when none of it is still remembered.
     known_native_ids: HashSet<NativeIdKey>,
     known_native_ids_order: VecDeque<NativeIdKey>,
+    native_id_floor: usize,
 }
 
 /// How many withdrawn external gate ids are remembered for refusing late answers.
@@ -834,8 +846,9 @@ impl Core {
     fn push_known_native_id(&mut self, key: NativeIdKey) {
         if self.known_native_ids.insert(key.clone()) {
             self.known_native_ids_order.push_back(key.clone());
-            if self.known_native_ids_order.len() > MAX_NATIVE_IDS {
+            while self.known_native_ids_order.len() > MAX_NATIVE_IDS {
                 if let Some(old) = self.known_native_ids_order.pop_front() {
+                    self.native_id_floor = self.native_id_floor.saturating_add(1);
                     self.known_native_ids.remove(&old);
                 }
             }
@@ -893,6 +906,7 @@ impl Core {
             earlier: EarlierCore::default(),
             known_native_ids: HashSet::new(),
             known_native_ids_order: VecDeque::new(),
+            native_id_floor: 0,
         }
     }
 
@@ -2594,8 +2608,15 @@ impl Core {
                 item: event,
             })
             .collect();
-        let nothing_known_is_earlier = self.known_native_ids.is_empty() && !self.earlier.began_here;
-        let placed = place_by_native_id(&self.known_native_ids, given, nothing_known_is_earlier);
+        let nothing_known_is_earlier = self.known_native_ids.is_empty()
+            && self.native_id_floor == 0
+            && !self.earlier.began_here;
+        let placed = place_by_native_id(
+            &self.known_native_ids,
+            given,
+            nothing_known_is_earlier,
+            self.native_id_floor,
+        );
         for key in placed.adopted {
             self.push_known_native_id(key);
         }
@@ -2634,7 +2655,11 @@ impl Core {
             applied_later = true;
         }
 
-        if applied_later && !self.known_native_ids.is_empty() {
+        if applied_later
+            && !(self.earlier.began_here
+                && self.native_id_floor == 0
+                && self.known_native_ids.is_empty())
+        {
             self.snap.external_activity_at = Some(em.t);
         }
     }
@@ -2867,7 +2892,7 @@ impl Core {
 mod tests {
     use super::*;
     use serde_json::json;
-    use wasit_core::{GateDecision, TaskOutcome, TaskUsage, TurnTrigger};
+    use wasit_core::{AgentEvent, GateDecision, TaskOutcome, TaskUsage, TurnTrigger};
 
     fn meta() -> SessionMeta {
         SessionMeta {
@@ -3832,6 +3857,31 @@ mod tests {
         assert!(ev[0].cursor < ev[1].cursor);
         assert!(matches!(c.snapshot().phase, Phase::Lost { .. }));
         assert!(c.mark_lost("again").is_empty());
+    }
+
+    /// A conversation that began here and has no native ids does not treat its own reload as
+    /// external activity even though the items are placed as "later".
+    #[test]
+    fn begun_here_reload_without_ids_is_not_external_activity() {
+        let desc = wasit_claude::descriptor();
+        let mut c = Core::new(desc, &meta());
+        c.earlier.began_here = true;
+        c.earlier.closed = true;
+        c.earlier.decided = true;
+        c.earlier.again = Some(vec![AgentEvent::History {
+            event: Box::new(AgentEvent::UserMessage {
+                text: "hi".into(),
+                native_id: None,
+            }),
+            at_ms: Some(1),
+        }]);
+
+        let mut em = Emitter::new(1, 10);
+        let mut out = Output::default();
+        c.place_given_again(&mut em, &mut out);
+
+        assert!(c.snapshot().external_activity_at.is_none());
+        assert_eq!(c.native_id_floor, 0);
     }
 
     // ── inputs: first prompt, ids, written, drops, turn association, causes, anomaly ──

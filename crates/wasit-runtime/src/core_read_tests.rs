@@ -208,6 +208,24 @@ fn id_set_is_bounded() {
     sim.assert_replays_exactly(wasit_claude::descriptor(), &m);
 }
 
+/// Items beyond the native-id bound are remembered as "accounted for": a reconnect with the
+/// whole transcript does not re-emit the evicted prefix.
+#[test]
+fn evicted_ids_are_not_reemitted_on_reconnect() {
+    let (mut sim, m, spec) = storage_sim();
+    let total = MAX_NATIVE_IDS + 5;
+    let replies: Vec<_> = (0..total)
+        .map(|i| reply(&format!("id-{i}"), "earlier answer"))
+        .collect();
+    import(&mut sim, replies.clone());
+    sim.exit();
+    let mut next = spec;
+    next.first_prompt = None;
+    let from = second_connect(&mut sim, &next, replies);
+    assert!(appended(&sim, from).is_empty());
+    sim.assert_replays_exactly(wasit_claude::descriptor(), &m);
+}
+
 /// A session found lost while its process ran is not lost once a connect brings the process
 /// back and reloads the conversation. (The lost line was cleared by an out-of-band read of the
 /// agent's record before; on this path the connect's spawn is what proves the agent alive, and
