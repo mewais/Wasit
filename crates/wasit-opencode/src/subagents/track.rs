@@ -208,6 +208,9 @@ impl Tasks {
                 session,
                 permission,
             } => self.permission_asked(id, &session, &permission),
+            Note::QuestionAsked { .. }
+            | Note::QuestionReplied { .. }
+            | Note::QuestionRejected { .. } => Effects::default(),
             Note::BackgroundJobs { session, jobs } => self.background_jobs(&session, &jobs),
             Note::StateLost { .. } => Effects::events(self.lost()),
             Note::SessionStatus { .. }

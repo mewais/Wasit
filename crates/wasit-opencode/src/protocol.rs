@@ -54,8 +54,9 @@ use wasit_core::wire::{
 use wasit_core::{
     AgentEvent, Attachment, Command, CompactionInfo, ContentPart, DriverError, Encoded, EndReason,
     GateChoice, GateChoiceKind, GateDecision, GateOwner, GateReason, GateRequest, InputDropReason,
-    InputId, LocalShellOrigin, MediaSource, ModelInfo, OutLine, PlanEntry, Protocol, ResumeMode,
-    SessionMode, SlashCommandInfo, SpawnSpec, Step, TurnTrigger, Usage,
+    InputId, LocalShellOrigin, MediaSource, ModelInfo, OutLine, PlanEntry, Protocol,
+    QuestionAnswer, QuestionPrompt, ResumeMode, SessionMode, SlashCommandInfo, SpawnSpec, Step,
+    TurnTrigger, Usage,
 };
 
 use crate::subagents::track::{Effects, Tasks};
@@ -104,6 +105,13 @@ struct PendingGate {
     owner: GateOwner,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct QuestionGate {
+    questions: Vec<QuestionPrompt>,
+    owner: GateOwner,
+    session: String,
+}
+
 /// The ACP protocol state machine.
 #[derive(Debug)]
 pub struct AcpProtocol {
@@ -127,6 +135,7 @@ pub struct AcpProtocol {
     model: Option<String>,
     mode: Option<String>,
     gates: Vec<PendingGate>,
+    questions: HashMap<String, QuestionGate>,
     tools: HashMap<String, String>,
     subagents: HashSet<String>,
     subagents_started: HashSet<String>,
@@ -187,6 +196,7 @@ impl AcpProtocol {
             model: None,
             mode: None,
             gates: Vec::new(),
+            questions: HashMap::new(),
             tools: HashMap::new(),
             subagents: HashSet::new(),
             prompt_image: false,
@@ -216,6 +226,19 @@ impl AcpProtocol {
             .into_iter()
             .partition(|g| g.owner.is_main());
         self.gates = children;
+        ours
+    }
+
+    fn take_session_questions(&mut self) -> Vec<(String, QuestionGate)> {
+        let mut ours = Vec::new();
+        self.questions.retain(|id, q| {
+            if q.owner.is_main() {
+                ours.push((id.clone(), q.clone()));
+                false
+            } else {
+                true
+            }
+        });
         ours
     }
 
@@ -250,6 +273,31 @@ impl AcpProtocol {
                 ),
             });
             step.events.splice(at..at, resolved);
+
+            let mut gone_q = Vec::new();
+            self.questions.retain(|req, q| {
+                if q.owner.session.as_deref() == Some(task_id.as_str()) {
+                    gone_q.push(req.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            let resolved_q = gone_q.into_iter().map(|id| AgentEvent::GateResolved {
+                request_id: id,
+                reason: Some(
+                    GateReason::new(GateReason::WITHDRAWN)
+                        .with_detail("the subagent ended without the request being answered"),
+                ),
+            });
+            let at = step
+                .events
+                .iter()
+                .position(
+                    |e| matches!(e, AgentEvent::TaskEnded { task_id: t, .. } if *t == task_id),
+                )
+                .map_or(step.events.len(), |i| i + 1);
+            step.events.splice(at..at, resolved_q);
         }
     }
 
@@ -425,12 +473,30 @@ impl AcpProtocol {
                 }
                 step.write.push(selected(&gate.raw_id, &decision.choice));
             }
-            Command::AnswerQuestion { request_id, .. } => {
-                return Err(DriverError::Invalid {
-                    detail: format!(
-                        "gate {request_id} is not a question (ACP has no question requests)"
-                    ),
-                });
+            Command::AnswerQuestion { request_id, answer } => {
+                if self.gates.iter().any(|g| g.routing_id == request_id) {
+                    return Err(DriverError::Invalid {
+                        detail: format!("gate {request_id} is not a question"),
+                    });
+                }
+                let Some(gate) = self.questions.get(&request_id) else {
+                    return Err(DriverError::NotFound {
+                        detail: format!("no pending question {request_id}"),
+                    });
+                };
+                let answers = map_question_answers(&gate.questions, &answer);
+                let reject = answers.iter().all(|a| a.is_empty());
+                let cmd = if reject {
+                    subagents::Command::RejectQuestion {
+                        id: request_id.clone(),
+                    }
+                } else {
+                    subagents::Command::ReplyQuestion {
+                        id: request_id.clone(),
+                        answers,
+                    }
+                };
+                step.write.push(subagents::control_line(&cmd));
             }
             Command::StopTask { task_id } => {
                 if !self.bridged {
@@ -552,6 +618,7 @@ impl AcpProtocol {
     fn can_interrupt_now(&self) -> bool {
         !self.queue.is_empty()
             || !self.gates.is_empty()
+            || !self.questions.is_empty()
             || ((self.prompt_active || self.driver_turn) && !self.cancel_sent)
     }
 
@@ -564,6 +631,12 @@ impl AcpProtocol {
             step.write.push(cancelled(&g.raw_id));
             step.events.push(AgentEvent::GateResolved {
                 request_id: g.routing_id,
+                reason: None,
+            });
+        }
+        for (id, _) in self.take_session_questions() {
+            step.events.push(AgentEvent::GateResolved {
+                request_id: id,
                 reason: None,
             });
         }
@@ -734,6 +807,12 @@ impl AcpProtocol {
         for g in self.take_session_gates() {
             step.events.push(AgentEvent::GateResolved {
                 request_id: g.routing_id,
+                reason: None,
+            });
+        }
+        for (id, _) in self.take_session_questions() {
+            step.events.push(AgentEvent::GateResolved {
+                request_id: id,
                 reason: None,
             });
         }
@@ -1041,6 +1120,51 @@ impl AcpProtocol {
             }]),
             Note::CommandResult { .. } => Step::default(),
             Note::StateLost { .. } if self.phase == Phase::Closed => Step::default(),
+            Note::QuestionAsked {
+                id,
+                session,
+                questions,
+                call_id,
+            } => {
+                let mut owner = if self.session_id.as_deref() == Some(session.as_str()) {
+                    GateOwner::default()
+                } else {
+                    self.tasks
+                        .gate_owner(&session)
+                        .unwrap_or_else(|| GateOwner::session(session.clone(), call_id.clone()))
+                };
+                if !owner.is_main() && owner.call_id.is_none() {
+                    owner.call_id = call_id.clone();
+                }
+                let gate = GateRequest::Question {
+                    request_id: id.clone(),
+                    questions: questions.clone(),
+                    owner: owner.clone(),
+                };
+                self.questions.insert(
+                    id.clone(),
+                    QuestionGate {
+                        questions,
+                        owner,
+                        session,
+                    },
+                );
+                events(vec![AgentEvent::GateRequested { gate }])
+            }
+            Note::QuestionReplied { request_id } => {
+                self.questions.remove(&request_id);
+                events(vec![AgentEvent::GateResolved {
+                    request_id,
+                    reason: None,
+                }])
+            }
+            Note::QuestionRejected { request_id } => {
+                self.questions.remove(&request_id);
+                events(vec![AgentEvent::GateResolved {
+                    request_id,
+                    reason: None,
+                }])
+            }
             note => {
                 let fx = self.tasks.note(note);
                 self.with_effects(fx)
@@ -1766,4 +1890,58 @@ fn selected(id: &Value, option: &str) -> OutLine {
 
 fn cancelled(id: &Value) -> OutLine {
     rpc_result(id, json!({"outcome": {"outcome": "cancelled"}}))
+}
+
+fn map_question_answers(prompts: &[QuestionPrompt], answer: &QuestionAnswer) -> Vec<Vec<String>> {
+    prompts
+        .iter()
+        .map(|q| answer.answers.get(&q.id).cloned().unwrap_or_default())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn child_session_question_is_owned_by_child() {
+        let mut p = AcpProtocol::with_bridge("wasit-kilo");
+        p.session_id = Some("ses_parent".into());
+        p.tasks.set_parent("ses_parent");
+        let child_created =
+            json!({"kind": "session.created", "session": "ses_child", "parent": "ses_parent"});
+        p.on_note(&child_created);
+        let question = json!({
+            "kind": "question.asked",
+            "id": "q1",
+            "session": "ses_child",
+            "questions": [{
+                "id": "q1",
+                "question": "Pick one",
+                "header": "h",
+                "multi_select": false,
+                "options": [{"label": "A", "description": ""}],
+                "allow_other": false,
+                "secret": false
+            }],
+            "call_id": "call_child",
+        });
+        let step = p.on_note(&question);
+        let gate = step
+            .events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::GateRequested { gate } => Some(gate.clone()),
+                _ => None,
+            })
+            .expect("gate requested");
+        match gate {
+            GateRequest::Question { owner, .. } => {
+                assert_eq!(owner.session.as_deref(), Some("ses_child"));
+                assert_eq!(owner.call_id.as_deref(), Some("call_child"));
+            }
+            _ => panic!("not a question gate"),
+        }
+    }
 }

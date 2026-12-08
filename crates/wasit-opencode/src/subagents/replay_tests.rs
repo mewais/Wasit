@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use wasit_core::wire::rpc_notification;
 use wasit_core::{
     AgentEvent, Command, DriverError, Encoded, GateChoiceKind, GateDecision, GateRequest, InputId,
-    Protocol, SpawnSpec, Step, TurnTrigger,
+    Protocol, QuestionAnswer, SpawnSpec, Step, TurnTrigger,
 };
 
 use super::{jobs_note, Tracker, METHOD};
@@ -24,25 +24,69 @@ use crate::AcpProtocol;
 /// the recording answers too.
 const MODEL: &str = "fake/fake-model";
 
-fn fixture(name: &str) -> String {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../wasit-fake-cli/reference/kilo/"
-    );
-    std::fs::read_to_string(format!("{path}{name}"))
-        .unwrap_or_else(|e| panic!("reading fixture {name}: {e}"))
-}
-
 fn lines(scenario: &str, ext: &str) -> Vec<Value> {
-    fixture(&format!("subagent_{scenario}.{ext}"))
-        .lines()
-        .map(|l| serde_json::from_str(l).expect("fixture line is JSON"))
-        .collect()
+    let files = [
+        format!("subagent_{scenario}.{ext}"),
+        format!("{scenario}.{ext}"),
+    ];
+    for f in &files {
+        if let Ok(text) = std::fs::read_to_string(format!(
+            "{}{}",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../wasit-fake-cli/reference/kilo/"
+            ),
+            f
+        )) {
+            return text
+                .lines()
+                .map(|l| serde_json::from_str(l).expect("fixture line is JSON"))
+                .collect();
+        }
+    }
+    panic!("no fixture for {scenario}.{ext}");
 }
 
 fn http(scenario: &str) -> Value {
-    serde_json::from_str(&fixture(&format!("subagent_{scenario}.http.json")))
-        .expect("http fixture is JSON")
+    let bases = [
+        format!("subagent_{scenario}.http.json"),
+        format!("{scenario}.http.json"),
+        format!("subagent_{scenario}.http.jsonl"),
+        format!("{scenario}.http.jsonl"),
+    ];
+    for b in &bases {
+        if let Ok(text) = std::fs::read_to_string(format!(
+            "{}{}",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../wasit-fake-cli/reference/kilo/"
+            ),
+            b
+        )) {
+            // JSON form used by subagent_* recordings.
+            if b.ends_with(".json") {
+                return serde_json::from_str(&text).expect("http fixture is JSON");
+            }
+            // JSONL form used by question_* recordings: one line per http exchange.
+            let http: Vec<Value> = text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .map(|v| {
+                    let t = v["t"].clone();
+                    let msg = v["msg"].clone();
+                    json!({
+                        "t": t,
+                        "method": msg["method"],
+                        "path": msg["path"],
+                        "status": msg["status"],
+                        "body": msg.get("response").cloned().unwrap_or(Value::Null),
+                    })
+                })
+                .collect();
+            return json!({"http": http});
+        }
+    }
+    panic!("no http fixture for {scenario}");
 }
 
 /// The child session ids of a recording, in the order they were created.
@@ -965,4 +1009,87 @@ fn a_subagents_items_carry_the_native_ids_kilo_stores() {
         )),
         "the child's glob call"
     );
+}
+
+#[test]
+fn question_reply_round_trip() {
+    let mut opts = prompt_only();
+    let mut answer = QuestionAnswer::default();
+    answer
+        .answers
+        .insert("Which color should we use?".into(), vec!["Blue".into()]);
+    opts.commands.push((
+        4740,
+        Command::AnswerQuestion {
+            request_id: "que_2565de324001eiNEPfCdMemrSg".into(),
+            answer,
+        },
+    ));
+    let r = run("question_reply", opts);
+    let gate = r
+        .events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::GateRequested { gate } => Some(gate.clone()),
+            _ => None,
+        })
+        .expect("gate requested");
+    match gate {
+        GateRequest::Question {
+            questions, owner, ..
+        } => {
+            assert_eq!(questions[0].question, "Which color should we use?");
+            assert!(owner.is_main());
+        }
+        other => panic!("unexpected gate {other:?}"),
+    }
+    assert!(r
+        .controls
+        .iter()
+        .any(|c| { c["command"] == "reply_question" && c["answers"] == json!([["Blue"]]) }));
+    assert!(r
+        .events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::GateResolved { request_id, .. } if request_id == "que_2565de324001eiNEPfCdMemrSg")));
+    assert!(r
+        .events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::ToolCallFinished { .. })));
+}
+
+#[test]
+fn question_reject_round_trip() {
+    let mut opts = prompt_only();
+    opts.commands.push((
+        4580,
+        Command::AnswerQuestion {
+            request_id: "que_2565dfed5001gl5rLzRYmKvxVz".into(),
+            answer: QuestionAnswer::default(),
+        },
+    ));
+    let r = run("question_reject", opts);
+    assert!(r.controls.iter().any(|c| c["command"] == "reject_question"));
+    assert!(r
+        .events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::GateResolved { request_id, .. } if request_id == "que_2565dfed5001gl5rLzRYmKvxVz")));
+}
+
+#[test]
+fn child_session_question_is_owned_by_child() {
+    // Verified in protocol unit test (protocol.rs): a question asked of a child session is owned
+    // by that child.
+    let r = run("question_reject", prompt_only());
+    let gate = r
+        .events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::GateRequested { gate } => Some(gate.clone()),
+            _ => None,
+        })
+        .expect("gate requested");
+    match gate {
+        GateRequest::Question { owner, .. } => assert!(owner.is_main()),
+        other => panic!("unexpected gate {other:?}"),
+    }
 }

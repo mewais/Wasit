@@ -307,6 +307,14 @@ fn interrupt_cancels_gates_then_sends_cancel_notification() {
 }
 
 #[test]
+fn opencode_flavor_keeps_question_tool_disabled() {
+    let opencode = crate::opencode().capabilities();
+    let kilo = crate::kilo().capabilities();
+    assert!(!opencode.questions);
+    assert!(kilo.questions);
+}
+
+#[test]
 fn config_updates_tools_subagents_and_slash() {
     let mut p = ready();
     let step = sent(p.encode(
@@ -605,7 +613,14 @@ fn disabled_items_merge_into_the_inline_config() {
         name: name.into(),
         path: None,
     };
-    for desc in [crate::opencode(), crate::kilo()] {
+    for desc in [
+        crate::AcpDescriptor {
+            flavor: crate::Flavor::OpenCode,
+        },
+        crate::AcpDescriptor {
+            flavor: crate::Flavor::Kilo,
+        },
+    ] {
         let cfg = AgentConfig {
             disabled: vec![
                 d(K::McpServer, "gmcp"),
@@ -626,21 +641,21 @@ fn disabled_items_merge_into_the_inline_config() {
             .find(|(k, _)| k.ends_with("_CONFIG_CONTENT"))
             .unwrap();
         let v: serde_json::Value = serde_json::from_str(v).unwrap();
-        assert_eq!(
-            v,
-            serde_json::json!({
-                "mcp": {"gmcp": {"enabled": false}},
-                "agent": {"myagent": {"disable": true}},
-                "permission": {"skill": {"gskill": "deny"}},
-                "tools": {"question": false}
-            })
-        );
+        let mut expected = serde_json::json!({
+            "mcp": {"gmcp": {"enabled": false}},
+            "agent": {"myagent": {"disable": true}},
+            "permission": {"skill": {"gskill": "deny"}},
+        });
+        if desc.flavor == crate::Flavor::OpenCode {
+            expected["tools"] = serde_json::json!({"question": false});
+        }
+        assert_eq!(v, expected);
     }
 }
 
 #[test]
 fn the_question_tool_is_always_turned_off() {
-    // It never reaches ACP (the turn would hang); the model asks in plain text instead.
+    // OpenCode keeps the tool disabled (hangs without it); Kilo bridges it.
     for flavor in [crate::Flavor::OpenCode, crate::Flavor::Kilo] {
         let desc = crate::AcpDescriptor { flavor };
         let mut spec = SpawnSpec::default();
@@ -657,10 +672,14 @@ fn the_question_tool_is_always_turned_off() {
             .unwrap()
             .1;
         let v: serde_json::Value = serde_json::from_str(raw).unwrap();
-        assert_eq!(
-            v["tools"],
-            serde_json::json!({"bash": true, "question": false})
-        );
+        if flavor == crate::Flavor::OpenCode {
+            assert_eq!(
+                v["tools"],
+                serde_json::json!({"bash": true, "question": false})
+            );
+        } else {
+            assert_eq!(v["tools"], serde_json::json!({"bash": true}));
+        }
     }
 }
 

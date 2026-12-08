@@ -160,7 +160,7 @@ impl DriverDescriptor for AcpDescriptor {
             set_mode: true,
             slash_commands: true,
             permission_gates: true,
-            questions: false,
+            questions: self.flavor == Flavor::Kilo,
             plan_gate: false,
             usage: true,
             cost: true,
@@ -343,12 +343,11 @@ impl ConfigRenderer for AcpDescriptor {
                 "per-tool deny lists are not rendered for this CLI yet (its `permission` config is not verified)",
             ));
         }
-        // The CLI's built-in `question` tool never reaches ACP: kilo 7.8.27 offers it to the
-        // model and the turn then blocks with no request on the wire; opencode 1.19.6 hides it
-        // under ACP (`OPENCODE_CLIENT=acp`) unless `OPENCODE_ENABLE_QUESTION_TOOL` is set, with
-        // the same hang. Turning it off makes the model ask in plain text instead (verified
-        // with both CLIs on free models).
-        inline.insert("tools".into(), json!({ "question": false }));
+        // Kilo's built-in `question` tool is bridged; OpenCode's stays disabled to avoid the
+        // hang observed in 1.19.6 without `OPENCODE_ENABLE_QUESTION_TOOL`.
+        if self.flavor == Flavor::OpenCode {
+            inline.insert("tools".into(), json!({ "question": false }));
+        }
         {
             let var = self.flavor.config_env();
             // Merge over any inline config the caller already set.

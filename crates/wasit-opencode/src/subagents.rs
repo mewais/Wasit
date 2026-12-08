@@ -32,8 +32,9 @@
 //!   bridge's stdin is a normal shutdown: no `state_lost`.
 //! - **Content-free.** Notifications carry ids, statuses, counts and token numbers. Prompts,
 //!   message text, tool input, permission patterns, job titles and metadata never leave the
-//!   bridge. The only exception is shell output: `_wasit/kilo` may carry the user's own
-//!   `!` command result (stdout/stderr) so the transcript can show it.
+//!   bridge. The exceptions are shell output and `question.asked`: `_wasit/kilo` may carry the
+//!   user's own `!` command result (stdout/stderr) so the transcript can show it, and the
+//!   questions the agent asked so the user can read and answer them.
 //! - **Background jobs** are fetched when a session event shows that a child of a session is
 //!   changing, not on a timer.
 //!
@@ -56,7 +57,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use wasit_core::wire::rpc_notification;
+use wasit_core::{wire::rpc_notification, QuestionOption, QuestionPrompt};
 
 use crate::http::{self, is_path_id, Endpoint};
 
@@ -123,6 +124,57 @@ fn num_of(v: Option<&Value>, key: &str) -> Value {
         .and_then(|x| x.get(key))
         .and_then(Value::as_f64)
         .unwrap_or(0.0))
+}
+
+fn questions_of(v: Option<&Value>) -> Option<Vec<QuestionPrompt>> {
+    let mut out = Vec::new();
+    let list = v.and_then(Value::as_array)?;
+    for (i, q) in list.iter().enumerate() {
+        let question = q
+            .get("question")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let id = if question.is_empty() {
+            i.to_string()
+        } else {
+            question.clone()
+        };
+        let header = q
+            .get("header")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let multi = q.get("multiple").and_then(Value::as_bool).unwrap_or(false);
+        let options = q
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|opts| {
+                opts.iter()
+                    .filter_map(|o| {
+                        Some(QuestionOption {
+                            label: o.get("label")?.as_str()?.to_string(),
+                            description: o
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(QuestionPrompt {
+            id,
+            question,
+            header,
+            multi_select: multi,
+            options,
+            allow_other: false,
+            secret: false,
+        });
+    }
+    Some(out)
 }
 
 fn state_lost(reason: &str) -> Value {
@@ -224,6 +276,39 @@ impl Tracker {
                     "permission": str_of(props, "permission").unwrap_or_default(),
                 }));
             }
+            "question.asked" => {
+                let (Some(id), Some(session)) = (str_of(props, "id"), str_of(props, "sessionID"))
+                else {
+                    return m;
+                };
+                let Some(questions) = questions_of(props.get("questions")) else {
+                    return m;
+                };
+                let mut note = json!({
+                    "kind": "question.asked",
+                    "id": id,
+                    "session": session,
+                    "questions": questions,
+                });
+                if let Some(tool) = props.get("tool") {
+                    if let Some(call_id) = str_of(tool, "callID") {
+                        note["call_id"] = json!(call_id);
+                    }
+                }
+                m.notes.push(note);
+            }
+            "question.replied" => {
+                if let Some(request) = str_of(props, "requestID") {
+                    m.notes
+                        .push(json!({"kind": "question.replied", "request_id": request}));
+                }
+            }
+            "question.rejected" => {
+                if let Some(request) = str_of(props, "requestID") {
+                    m.notes
+                        .push(json!({"kind": "question.rejected", "request_id": request}));
+                }
+            }
             _ => {}
         }
         m
@@ -266,9 +351,14 @@ pub enum Note {
         parent: Option<String>,
     },
     /// `busy`, `retry`, `idle` or `offline` (Kilo's `session.status`).
-    SessionStatus { session: String, status: String },
+    SessionStatus {
+        session: String,
+        status: String,
+    },
     /// The session went idle (Kilo's `session.idle`).
-    SessionIdle { session: String },
+    SessionIdle {
+        session: String,
+    },
     /// One assistant message's tokens and cost, as the message reports them so far.
     Tokens {
         session: String,
@@ -286,12 +376,32 @@ pub enum Note {
         session: String,
         permission: String,
     },
+    QuestionAsked {
+        id: String,
+        session: String,
+        questions: Vec<QuestionPrompt>,
+        call_id: Option<String>,
+    },
+    QuestionReplied {
+        request_id: String,
+    },
+    QuestionRejected {
+        request_id: String,
+    },
     /// The background jobs of `session`, as they are now.
-    BackgroundJobs { session: String, jobs: Vec<Job> },
+    BackgroundJobs {
+        session: String,
+        jobs: Vec<Job>,
+    },
     /// The bridge lost the server's event stream (`connect`, `stream_closed`, `stream_error`).
-    StateLost { reason: String },
+    StateLost {
+        reason: String,
+    },
     /// A control command succeeded (HTTP `status`).
-    CommandResult { command: String, status: u64 },
+    CommandResult {
+        command: String,
+        status: u64,
+    },
     /// A control command failed; `status` is the HTTP status when there was one.
     CommandFailed {
         command: String,
@@ -306,7 +416,10 @@ pub enum Note {
         truncated: bool,
     },
     /// The shell request failed (HTTP / IO / refusal).
-    ShellError { command: String, message: String },
+    ShellError {
+        command: String,
+        message: String,
+    },
 }
 
 /// Read one bridge notification's params. `None` for an unknown kind or a malformed one.
@@ -344,6 +457,18 @@ pub fn parse_note(params: &Value) -> Option<Note> {
             id: text("id")?,
             session: text("session")?,
             permission: text("permission").unwrap_or_default(),
+        },
+        "question.asked" => Note::QuestionAsked {
+            id: text("id")?,
+            session: text("session")?,
+            questions: serde_json::from_value(params.get("questions")?.clone()).ok()?,
+            call_id: text("call_id"),
+        },
+        "question.replied" => Note::QuestionReplied {
+            request_id: text("request_id")?,
+        },
+        "question.rejected" => Note::QuestionRejected {
+            request_id: text("request_id")?,
         },
         "background_jobs" => Note::BackgroundJobs {
             session: text("session")?,
@@ -416,6 +541,13 @@ pub enum Command {
     Abort { session: String, scope: Scope },
     /// `POST /permission/{id}/reply`.
     ReplyPermission { id: String, reply: Reply },
+    /// `POST /question/{id}/reply`.
+    ReplyQuestion {
+        id: String,
+        answers: Vec<Vec<String>>,
+    },
+    /// `POST /question/{id}/reject`.
+    RejectQuestion { id: String },
     /// `POST /session/{session}/shell`.
     RunShell {
         session: String,
@@ -448,6 +580,12 @@ impl Command {
                 };
                 json!({"command": "reply_permission", "id": id, "reply": reply})
             }
+            Command::ReplyQuestion { id, answers } => {
+                json!({"command": "reply_question", "id": id, "answers": answers})
+            }
+            Command::RejectQuestion { id } => {
+                json!({"command": "reject_question", "id": id})
+            }
             Command::RunShell {
                 session,
                 agent,
@@ -478,6 +616,8 @@ impl Command {
             Command::Steer { .. } => "steer",
             Command::Abort { .. } => "abort",
             Command::ReplyPermission { .. } => "reply_permission",
+            Command::ReplyQuestion { .. } => "reply_question",
+            Command::RejectQuestion { .. } => "reject_question",
             Command::RunShell { .. } => "run_shell",
         }
     }
@@ -534,6 +674,22 @@ pub fn exchange_for(cmd: &Command) -> Result<Exchange, String> {
                 method: "POST",
                 path: format!("/permission/{id}/reply"),
                 body: Some(json!({"reply": reply})),
+            })
+        }
+        Command::ReplyQuestion { id, answers } => {
+            check_id(id)?;
+            Ok(Exchange {
+                method: "POST",
+                path: format!("/question/{id}/reply"),
+                body: Some(json!({"answers": answers})),
+            })
+        }
+        Command::RejectQuestion { id } => {
+            check_id(id)?;
+            Ok(Exchange {
+                method: "POST",
+                path: format!("/question/{id}/reject"),
+                body: None,
             })
         }
         Command::RunShell {
@@ -632,6 +788,25 @@ fn command_from_params(p: &Value) -> Option<Command> {
                 _ => return None,
             },
         }),
+        "reply_question" => Some(Command::ReplyQuestion {
+            id: field("id")?,
+            answers: p
+                .get("answers")?
+                .as_array()?
+                .iter()
+                .map(|a| {
+                    a.as_array()
+                        .map(|inner| {
+                            inner
+                                .iter()
+                                .filter_map(|s| s.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .collect(),
+        }),
+        "reject_question" => Some(Command::RejectQuestion { id: field("id")? }),
         "run_shell" => Some(Command::RunShell {
             session: field("session")?,
             agent: field("agent")?,
