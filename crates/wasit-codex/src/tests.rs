@@ -3,7 +3,7 @@ use serde_json::json;
 use wasit_core::{
     AgentEvent, Command, CompactionInfo, ContentPart, DriverError, Encoded, EndReason,
     GateDecision, GateRequest, InputDropReason, InputId, QuestionAnswer, ResumeMode, RunShellMode,
-    SkillRef, SlashCommandInfo, Step, Usage,
+    SkillRef, SlashCommandInfo, Step, ToolKind, Usage,
 };
 
 fn w(step: &Step) -> Vec<Value> {
@@ -1507,9 +1507,14 @@ fn user_shell_command_item_is_a_tool_row_marked_as_the_users() {
         vec![AgentEvent::ToolCallStarted {
             name: "make".into(),
             call_id: "u1".into(),
+            summary: Some("make".into()),
+            kind: Some(ToolKind::Execute),
+            locations: Vec::new(),
             input: json!({"source": "userShell"}),
             is_subagent: false,
             subagent_model: None,
+            subagent_type: None,
+            description: None,
         }]
     );
     let ev = p.on_line(r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"u1","status":"completed","exitCode":0,"aggregatedOutput":"built\n","source":"userShell"}}}"#).events;
@@ -1951,4 +1956,136 @@ fn a_new_generation_or_a_falling_total_never_gives_negative_turn_usage() {
     p.on_line(&token_total(500, 50, 200));
     let (_, t) = codex_turn(&mut p, 102, "u1", (400, 40, 150));
     assert_eq!(t, None, "a total that fell is not a usage");
+}
+
+/// Live `item/started` for one tool item; returns the `ToolCallStarted` it produces.
+fn live_started(item: &Value) -> AgentEvent {
+    let mut p = ready();
+    let line = json!({"method": "item/started", "params": {"item": item}}).to_string();
+    p.on_line(&line)
+        .events
+        .into_iter()
+        .find(|e| matches!(e, AgentEvent::ToolCallStarted { .. }))
+        .expect("item/started yields ToolCallStarted")
+}
+
+/// (name, summary, kind, locations) of a `ToolCallStarted`.
+fn started_fields(ev: &AgentEvent) -> (String, Option<String>, Option<ToolKind>, Vec<String>) {
+    match ev {
+        AgentEvent::ToolCallStarted {
+            name,
+            summary,
+            kind,
+            locations,
+            ..
+        } => (name.clone(), summary.clone(), *kind, locations.clone()),
+        other => panic!("expected ToolCallStarted, got {other:?}"),
+    }
+}
+
+fn file_change_item(changes: Value) -> Value {
+    json!({"type": "fileChange", "id": "f1", "status": "inProgress", "changes": changes})
+}
+
+#[test]
+fn file_change_has_locations() {
+    let item = file_change_item(json!([
+        {"path": "/w/a.rs", "kind": {"type": "update", "move_path": null}, "diff": "-a\n+b\n"},
+        {"path": "/w/b.rs", "kind": {"type": "add"}, "diff": "new\n"}
+    ]));
+    let (_, summary, kind, locations) = started_fields(&live_started(&item));
+    assert_eq!(
+        locations,
+        vec!["/w/a.rs".to_string(), "/w/b.rs".to_string()]
+    );
+    // Mixed change kinds (update + add) are an edit.
+    assert_eq!(kind, Some(ToolKind::Edit));
+    // Summary is the first path, with the count of the rest.
+    let summary = summary.expect("summary");
+    assert!(summary.starts_with("/w/a.rs"), "{summary}");
+    assert!(summary.contains("+1 more"), "{summary}");
+}
+
+#[test]
+fn single_delete_change_is_delete() {
+    let item = file_change_item(json!([
+        {"path": "/w/old.rs", "kind": {"type": "delete"}, "diff": "-gone\n"}
+    ]));
+    let (_, summary, kind, locations) = started_fields(&live_started(&item));
+    assert_eq!(kind, Some(ToolKind::Delete));
+    assert_eq!(locations, vec!["/w/old.rs".to_string()]);
+    assert_eq!(summary.as_deref(), Some("/w/old.rs"));
+
+    // A single add is the write counterpart.
+    let item = file_change_item(json!([
+        {"path": "/w/new.rs", "kind": {"type": "add"}, "diff": "new\n"}
+    ]));
+    let (_, _, kind, _) = started_fields(&live_started(&item));
+    assert_eq!(kind, Some(ToolKind::Write));
+}
+
+#[test]
+fn live_and_history_fields_agree() {
+    let items = [
+        json!({"type": "commandExecution", "id": "c9", "command": "cargo test", "cwd": "/w",
+               "status": "inProgress", "commandActions": []}),
+        file_change_item(json!([
+            {"path": "/w/a.rs", "kind": {"type": "update", "move_path": null}, "diff": ""},
+            {"path": "/w/b.rs", "kind": {"type": "update", "move_path": null}, "diff": ""}
+        ])),
+        file_change_item(json!([
+            {"path": "/w/old.rs", "kind": {"type": "delete"}, "diff": ""}
+        ])),
+    ];
+    for item in items {
+        let live = started_fields(&live_started(&item));
+
+        // The same item, delivered as history by a `thread/resume` of a completed turn.
+        let mut p = CodexProtocol::new();
+        p.start(&SpawnSpec {
+            resume: ResumeMode::Resume("t9".into()),
+            ..SpawnSpec::default()
+        });
+        p.on_line(r#"{"id":1,"result":{}}"#);
+        let resume = json!({"id": 3, "result": {
+        "model": "m", "cwd": "/c",
+        "thread": {"id": "t9", "turns": [
+            {"id": "u1", "startedAt": 1000, "itemsView": "full", "status": "completed",
+             "items": [item.clone()]}
+        ]}}})
+        .to_string();
+        let step = p.on_line(&resume);
+        let history = history_events(&step)
+            .into_iter()
+            .map(|(_, ev)| ev)
+            .find(|e| matches!(e, AgentEvent::ToolCallStarted { .. }))
+            .unwrap_or_else(|| panic!("history has no ToolCallStarted for {item}"));
+        assert_eq!(live, started_fields(&history), "item {item}");
+    }
+}
+
+/// Live `item/fileChange/requestApproval` after the matching `fileChange` item started.
+#[test]
+fn patch_approval_gate_carries_kind() {
+    let mut p = ready();
+    p.on_line(
+        &json!({"method": "item/started", "params": {"item": file_change_item(json!([
+            {"path": "/w/a.rs", "kind": {"type": "update", "move_path": null}, "diff": ""}
+        ]))}})
+        .to_string(),
+    );
+    let ev = p
+        .on_line(r#"{"method":"item/fileChange/requestApproval","id":9,"params":{"itemId":"f1","reason":"write"}}"#)
+        .events;
+    let gate = ev
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::GateRequested { gate } => Some(gate),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no gate: {ev:?}"));
+    match gate {
+        GateRequest::Permission { kind, .. } => assert_eq!(*kind, Some(ToolKind::Edit)),
+        other => panic!("expected Permission gate, got {other:?}"),
+    }
 }

@@ -6,7 +6,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use wasit_codex::CodexProtocol;
 use wasit_core::transcript::{input_id, parse, replay, Record, Replay};
-use wasit_core::{AgentEvent, Command, EndReason, InputId, ResumeMode};
+use wasit_core::{AgentEvent, Command, EndReason, GateRequest, InputId, ResumeMode, ToolKind};
 
 fn load(name: &str) -> Vec<Record> {
     let path = format!(
@@ -482,4 +482,64 @@ fn steered_prompt_is_acknowledged_as_steered() {
         e,
         AgentEvent::TurnCompleted { reply: Some(t), .. } if t == "Hello from fake: steer me please"
     )));
+}
+
+/// A `ToolCallStarted` event's fields: (call_id, summary, kind, locations).
+type StartedFields = (String, Option<String>, Option<ToolKind>, Vec<String>);
+
+/// The `ToolCallStarted` events of a replay, as (call_id, summary, kind, locations).
+fn started(r: &Replay) -> Vec<StartedFields> {
+    r.events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolCallStarted {
+                call_id,
+                summary,
+                kind,
+                locations,
+                ..
+            } => Some((call_id.clone(), summary.clone(), *kind, locations.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn command_item_is_execute_with_command_summary() {
+    let r = run("gates");
+    let got = started(&r);
+    for (id, cmd) in [
+        ("call_7", "/bin/bash -lc 'touch codex_gate_a.txt'"),
+        ("call_9", "/bin/bash -lc 'touch codex_gate_b.txt'"),
+    ] {
+        let (_, summary, kind, locations) = got
+            .iter()
+            .find(|(call_id, ..)| call_id == id)
+            .unwrap_or_else(|| panic!("no ToolCallStarted for {id}: {got:?}"));
+        assert_eq!(*kind, Some(ToolKind::Execute), "{id}");
+        assert_eq!(summary.as_deref(), Some(cmd), "{id}");
+        assert!(locations.is_empty(), "{id}");
+    }
+}
+
+#[test]
+fn approval_gate_carries_kind() {
+    let r = run("gates");
+    let gates: Vec<&GateRequest> = r
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::GateRequested { gate } => Some(gate),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(gates.len(), 2, "{gates:?}");
+    for gate in gates {
+        match gate {
+            GateRequest::Permission { kind, .. } => {
+                assert_eq!(*kind, Some(ToolKind::Execute), "{gate:?}")
+            }
+            other => panic!("expected a Permission gate, got {other:?}"),
+        }
+    }
 }

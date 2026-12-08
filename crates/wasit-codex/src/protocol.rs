@@ -54,7 +54,7 @@ use wasit_core::{
     AgentEvent, Attachment, Command, CompactionInfo, ContentPart, DriverError, Encoded, EndReason,
     GateChoice, GateChoiceKind, GateOwner, GateRequest, InputDropReason, InputId, MediaSource,
     ModelInfo, OutLine, PlanEntry, Protocol, QuestionAnswer, QuestionOption, QuestionPrompt,
-    ResumeMode, SessionMode, SlashCommandInfo, SpawnSpec, Step, Usage,
+    ResumeMode, SessionMode, SlashCommandInfo, SpawnSpec, Step, ToolKind, Usage,
 };
 
 /// `protocol_options` key holding skill roots (a JSON array of absolute
@@ -1147,11 +1147,85 @@ fn slash_supported(name: &str) -> bool {
     matches!(name, "compact" | "review")
 }
 
+fn command_line(item: &Value) -> String {
+    match item.get("command") {
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        Some(Value::String(cmd)) => cmd.clone(),
+        _ => String::new(),
+    }
+}
+
+fn file_change_locations(changes: &[Value]) -> Vec<String> {
+    let mut locations = Vec::new();
+    let mut push = |path: String| {
+        if !path.is_empty() && !locations.contains(&path) {
+            locations.push(path);
+        }
+    };
+    for change in changes {
+        if let Some(path) = opt_s(change, "path") {
+            push(path);
+        }
+        if let Some(path) = change
+            .get("kind")
+            .and_then(|k| opt_s(k, "move_path"))
+            .filter(|p| !p.is_empty())
+        {
+            push(path);
+        }
+    }
+    locations
+}
+
+fn file_change_summary(locations: &[String]) -> Option<String> {
+    let first = locations.first()?.clone();
+    Some(if locations.len() > 1 {
+        format!("{first} (+{} more)", locations.len() - 1)
+    } else {
+        first
+    })
+}
+
+fn file_change_kind(changes: &[Value]) -> Option<ToolKind> {
+    if changes.is_empty() {
+        return Some(ToolKind::Edit);
+    }
+    if changes.len() > 1 {
+        return Some(ToolKind::Edit);
+    }
+    let change = &changes[0];
+    let move_path = change
+        .get("kind")
+        .and_then(|k| opt_s(k, "move_path"))
+        .filter(|p| !p.is_empty())
+        .is_some();
+    let kind = change
+        .get("kind")
+        .and_then(|k| opt_s(k, "type"))
+        .unwrap_or_default();
+    Some(match kind.as_str() {
+        "add" => ToolKind::Write,
+        "delete" => ToolKind::Delete,
+        "move" => ToolKind::Move,
+        _ if move_path => ToolKind::Move,
+        _ => ToolKind::Edit,
+    })
+}
+
 /// The tool call an item starts (`None` for the item types that are not tool calls: messages,
 /// reasoning, plans, compactions). Pure: the live protocol and the replay of a resumed thread's
 /// history map items with this one function.
 fn tool_started(item: &Value, id: &str) -> Option<AgentEvent> {
     let ty = s(item, "type");
+    let mut summary = None;
+    let mut kind = None;
+    let mut locations = Vec::new();
+    let mut subagent_type = None;
+    let mut description = None;
     let (name, input) = match ty {
         "userMessage" | "agentMessage" | "reasoning" | "plan" | "contextCompaction" => return None,
         "commandExecution" => {
@@ -1162,16 +1236,61 @@ fn tool_started(item: &Value, id: &str) -> Option<AgentEvent> {
             } else {
                 Value::Null
             };
-            (s(item, "command").to_string(), input)
+            let cmd = command_line(item);
+            summary = (!cmd.is_empty()).then_some(cmd.clone());
+            kind = Some(ToolKind::Execute);
+            (cmd, input)
         }
-        "fileChange" => (
-            "apply_patch".to_string(),
-            item.get("changes").cloned().unwrap_or(Value::Null),
-        ),
-        "mcpToolCall" => (
-            format!("{}.{}", s(item, "server"), s(item, "tool")),
-            item.get("arguments").cloned().unwrap_or(Value::Null),
-        ),
+        "fileChange" => {
+            let changes = item
+                .get("changes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            locations = file_change_locations(&changes);
+            summary = file_change_summary(&locations);
+            kind = file_change_kind(&changes);
+            (
+                "apply_patch".to_string(),
+                item.get("changes").cloned().unwrap_or(Value::Null),
+            )
+        }
+        "mcpToolCall" => {
+            let server = s(item, "server");
+            let tool = s(item, "tool");
+            let server_tool = format!("{server}/{tool}");
+            summary = (!server_tool.trim_matches('/').is_empty()).then_some(server_tool);
+            kind = Some(ToolKind::Other);
+            (
+                format!("{server}.{tool}"),
+                item.get("arguments").cloned().unwrap_or(Value::Null),
+            )
+        }
+        "webSearch" => {
+            summary = opt_s(item, "query");
+            kind = Some(ToolKind::Fetch);
+            (
+                ty.to_string(),
+                item.get("arguments").cloned().unwrap_or(Value::Null),
+            )
+        }
+        "collabAgentToolCall" => {
+            kind = Some(ToolKind::Subagent);
+            subagent_type = opt_s(item, "agentType");
+            description = opt_s(item, "description");
+            if summary.is_none() {
+                summary = description.clone();
+            }
+            let tool = s(item, "tool");
+            (
+                if tool.is_empty() {
+                    ty.to_string()
+                } else {
+                    tool.to_string()
+                },
+                item.get("arguments").cloned().unwrap_or(Value::Null),
+            )
+        }
         "dynamicToolCall" => (
             s(item, "tool").to_string(),
             item.get("arguments").cloned().unwrap_or(Value::Null),
@@ -1181,9 +1300,14 @@ fn tool_started(item: &Value, id: &str) -> Option<AgentEvent> {
     Some(AgentEvent::ToolCallStarted {
         name,
         call_id: id.to_string(),
+        summary,
+        kind,
+        locations,
         input,
         is_subagent: ty == "collabAgentToolCall",
         subagent_model: None,
+        subagent_type,
+        description,
     })
 }
 
@@ -1220,7 +1344,7 @@ fn tool_finished(item: &Value, id: String, name: String) -> AgentEvent {
 /// Item types that are tool calls in the history of a resumed thread. (Live, any other type is
 /// shown as a tool call named after it; for history only the types the driver knows are shown,
 /// the rest is counted and said.)
-const HISTORY_TOOL_ITEMS: [&str; 7] = [
+const HISTORY_TOOL_ITEMS: [&str; 8] = [
     "commandExecution",
     "fileChange",
     "mcpToolCall",
@@ -1228,6 +1352,7 @@ const HISTORY_TOOL_ITEMS: [&str; 7] = [
     "collabAgentToolCall",
     "imageView",
     "imageGeneration",
+    "webSearch",
 ];
 
 /// The earlier history a `thread/resume` result carries (`thread.turns[].items[]`) as
@@ -1628,6 +1753,7 @@ fn build_gate(
                     tool_name: opt_s(params, "serverName")
                         .or_else(|| opt_s(params, "server"))
                         .unwrap_or_else(|| "mcp".into()),
+                    kind: permission_kind(method),
                     command: message.clone(),
                     cwd: String::new(),
                     explanation: message,
@@ -1673,6 +1799,7 @@ fn build_gate(
                 GateRequest::Permission {
                     request_id: routing_id.to_string(),
                     tool_name: tool.to_string(),
+                    kind: permission_kind(method),
                     command,
                     cwd: s(params, "cwd").to_string(),
                     explanation: s(params, "reason").to_string(),
@@ -1708,6 +1835,14 @@ fn user_input_question(q: &Value) -> QuestionPrompt {
         allow_other: flag("isOther") || options.is_empty(),
         secret: flag("isSecret"),
         options,
+    }
+}
+
+fn permission_kind(method: &str) -> Option<ToolKind> {
+    match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => Some(ToolKind::Execute),
+        "item/fileChange/requestApproval" | "applyPatchApproval" => Some(ToolKind::Edit),
+        _ => None,
     }
 }
 
