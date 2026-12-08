@@ -547,9 +547,15 @@ pub fn exchange_for(cmd: &Command) -> Result<Exchange, String> {
             if command.trim().is_empty() {
                 return Err("shell command is empty".into());
             }
+            if agent.trim().is_empty() {
+                return Err("shell agent is empty".into());
+            }
             let mut body = json!({"agent": agent, "command": command});
-            if let Some(m) = model {
-                body["model"] = json!(m);
+            // Kilo's ShellInput takes `model` as {providerID, modelID}; the control line carries
+            // "provider/model". An id without a provider part cannot be expressed, so it is
+            // omitted and Kilo applies its own default rather than receiving a malformed model.
+            if let Some(model_ref) = model.as_deref().and_then(kilo_model_ref) {
+                body["model"] = model_ref;
             }
             if let Some(msg) = message {
                 body["messageID"] = json!(msg);
@@ -561,6 +567,16 @@ pub fn exchange_for(cmd: &Command) -> Result<Exchange, String> {
             })
         }
     }
+}
+
+/// Split a "provider/model" id into Kilo's `ModelRef` shape. The provider is the part before the
+/// first `/`; model ids may themselves contain slashes. Returns `None` if either part is missing.
+fn kilo_model_ref(id: &str) -> Option<Value> {
+    let (provider, model) = id.split_once('/')?;
+    if provider.trim().is_empty() || model.trim().is_empty() {
+        return None;
+    }
+    Some(json!({"providerID": provider, "modelID": model}))
 }
 
 fn check_id(id: &str) -> Result<(), String> {

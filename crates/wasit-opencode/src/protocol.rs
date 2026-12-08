@@ -475,12 +475,18 @@ impl AcpProtocol {
                         detail: "run_shell timeout is not supported by kilo".into(),
                     });
                 }
+                // Kilo's `!` runs as the session's current agent, so the agent must be the
+                // mode the session actually reports. Guessing one would run the command under
+                // an agent that may not exist, so refuse instead.
                 let agent = self
                     .mode
                     .clone()
-                    .filter(|m| !m.is_empty())
-                    .unwrap_or_else(|| "assistant".to_string());
-                let model = self.model.clone();
+                    .filter(|m| !m.trim().is_empty())
+                    .ok_or_else(|| DriverError::Invalid {
+                        detail: "run_shell needs the session's current mode, but kilo has not reported one"
+                            .into(),
+                    })?;
+                let model = self.model.clone().filter(|m| !m.trim().is_empty());
                 let cmd = subagents::Command::RunShell {
                     session: self.sid(),
                     agent,

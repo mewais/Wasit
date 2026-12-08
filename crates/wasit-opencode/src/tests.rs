@@ -1457,6 +1457,29 @@ fn compact_is_unsupported_and_run_shell_needs_bridge() {
 }
 
 #[test]
+fn no_mode_known_refuses_shell() {
+    // A session whose configOptions carry no `mode` group: no agent is known, so no shell
+    // request may be sent under a guessed agent.
+    let mut p = AcpProtocol::with_bridge("wasit-kilo");
+    p.start(&SpawnSpec::default());
+    p.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}}}"#);
+    p.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_1","configOptions":[{"id":"model","currentValue":"opencode/big-pickle","options":[{"value":"opencode/big-pickle","name":"Big Pickle"}]}]}}"#);
+    let err = p
+        .encode(
+            InputId(140),
+            Command::RunShell {
+                line: "pwd".into(),
+                timeout_ms: None,
+            },
+        )
+        .expect_err("shell must be refused without a known mode");
+    match err {
+        DriverError::Invalid { detail } => assert!(detail.contains("mode"), "{detail}"),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+#[test]
 fn run_shell_timeout_is_rejected() {
     let mut p = ready_with_bridge();
     assert!(matches!(

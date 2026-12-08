@@ -707,8 +707,57 @@ fn exchange_for_shell_builds_the_route_and_body() {
     let body = ex.body.expect("body");
     assert_eq!(body["agent"], "assistant");
     assert_eq!(body["command"], "echo hi");
-    assert_eq!(body["model"], "opencode/big");
+    assert_eq!(
+        body["model"],
+        json!({"providerID": "opencode", "modelID": "big"})
+    );
     assert_eq!(body["messageID"], "msg_1");
+}
+
+#[test]
+fn model_is_sent_in_kilo_shape() {
+    // Kilo's ShellInput.model is {providerID, modelID}; the split is at the first slash so a
+    // model id that itself contains slashes stays intact.
+    let cmd = |model: Option<&str>| Command::RunShell {
+        session: "ses_9".into(),
+        agent: "code".into(),
+        model: model.map(str::to_string),
+        message: None,
+        command: "echo hi".into(),
+    };
+    let body = exchange_for(&cmd(Some("kilo/google/gemini-3-pro-image")))
+        .unwrap()
+        .body
+        .unwrap();
+    assert_eq!(
+        body["model"],
+        json!({"providerID": "kilo", "modelID": "google/gemini-3-pro-image"})
+    );
+    assert_eq!(body["agent"], "code");
+
+    // A model with no provider part cannot be expressed in that shape: omitted, not malformed.
+    let body = exchange_for(&cmd(Some("bare-model")))
+        .unwrap()
+        .body
+        .unwrap();
+    assert!(body.get("model").is_none());
+    let body = exchange_for(&cmd(None)).unwrap().body.unwrap();
+    assert!(body.get("model").is_none());
+}
+
+#[test]
+fn empty_agent_is_refused() {
+    let cmd = Command::RunShell {
+        session: "ses_9".into(),
+        agent: "  ".into(),
+        model: None,
+        message: None,
+        command: "echo hi".into(),
+    };
+    assert_eq!(
+        exchange_for(&cmd).unwrap_err(),
+        "shell agent is empty".to_string()
+    );
 }
 
 #[test]
