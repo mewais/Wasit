@@ -2,8 +2,8 @@ use super::*;
 use serde_json::json;
 use wasit_core::{
     AgentEvent, Command, CompactionInfo, ContentPart, DriverError, Encoded, EndReason,
-    GateDecision, GateRequest, InputDropReason, InputId, QuestionAnswer, ResumeMode, SkillRef,
-    SlashCommandInfo, Step, Usage,
+    GateDecision, GateRequest, InputDropReason, InputId, QuestionAnswer, ResumeMode, RunShellMode,
+    SkillRef, SlashCommandInfo, Step, Usage,
 };
 
 fn w(step: &Step) -> Vec<Value> {
@@ -1555,7 +1555,7 @@ fn codex_reports_fork_compact_and_slash_capabilities() {
     assert!(caps.fork);
     assert!(caps.compact);
     assert!(caps.slash_commands);
-    assert!(caps.run_shell);
+    assert_eq!(caps.run_shell_mode, RunShellMode::Native);
 }
 
 #[test]

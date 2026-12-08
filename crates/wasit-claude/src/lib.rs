@@ -32,8 +32,8 @@ use wasit_core::{
     ConfigItemKind, ConfigRenderer, ConfigSource, Discovered, DiscoveryContext, DiscoveryKind,
     DiscoveryProbe, DriverCapabilities, DriverDescriptor, DriverId, FileInput, HistoryDelivery,
     HistoryLimits, HistoryParser, McpServerConfig, McpTransport, ProbeAction, ProbeOutput,
-    PromptInput, Protocol, ResumableSession, ResumeMode, SessionMode, SpawnSpec, SubagentSupport,
-    Unsupported,
+    PromptInput, Protocol, ResumableSession, ResumeMode, RunShellMode, SessionMode, SpawnSpec,
+    SubagentSupport, Unsupported,
 };
 
 pub use history::ClaudeHistory;
@@ -139,7 +139,7 @@ impl DriverDescriptor for ClaudeDescriptor {
             // protocol checks per session (capabilities are static per descriptor). See
             // `ClaudeProtocol::encode` for `Command::Compact`.
             compact: true,
-            run_shell: false,
+            run_shell_mode: RunShellMode::Runtime,
             // Claude reports each background task's progress and end live, and runs subagents and
             // shell commands in the background (its task support). It has no steering and no
             // per-task transcript or usage in this driver.

@@ -153,9 +153,10 @@ pub enum Command {
     /// [`DriverCapabilities::compact`](crate::DriverCapabilities::compact).
     Compact,
     /// Run a shell command in the session's working directory, as the user's own `!` command.
-    /// Needs [`DriverCapabilities::run_shell`](crate::DriverCapabilities::run_shell). The field
-    /// is `line` because `command` is the serde tag. `timeout_ms` `None` means the CLI's default.
-    /// The result is reported as [`AgentEvent::LocalShell`](crate::AgentEvent::LocalShell).
+    /// Needs [`DriverCapabilities::run_shell_mode`](crate::DriverCapabilities::run_shell_mode)
+    /// set to native. The field is `line` because `command` is the serde tag. `timeout_ms` `None`
+    /// means the CLI's default. The result is reported as
+    /// [`AgentEvent::LocalShell`](crate::AgentEvent::LocalShell).
     RunShell {
         line: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

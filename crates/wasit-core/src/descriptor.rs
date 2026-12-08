@@ -1,7 +1,7 @@
 //! [`DriverDescriptor`]: everything the runtime needs to know about one CLI,
 //! and [`DriverRegistry`]: the ordered list of descriptors.
 
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
 
 use crate::config::ConfigRenderer;
@@ -116,13 +116,76 @@ pub struct DriverCapabilities {
     /// `Command::Compact` compacts the conversation's context.
     #[serde(default)]
     pub compact: bool,
-    /// `Command::RunShell` runs a shell command in the session's working directory through the
-    /// agent CLI's own shell (its output is reported as [`AgentEvent::LocalShell`]).
-    #[serde(default)]
-    pub run_shell: bool,
+    /// How `Command::RunShell` is handled.
+    #[serde(default, alias = "run_shell")]
+    pub run_shell_mode: RunShellMode,
     /// What the driver can show and do about the subagents (tasks) the session owns.
     #[serde(default)]
     pub subagents: SubagentSupport,
+}
+
+/// Whether a driver runs `Command::RunShell` itself or the runtime runs it on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RunShellMode {
+    /// The driver runs the command natively.
+    #[default]
+    Native,
+    /// The runtime runs the command on the host and journals the output as
+    /// [`AgentEvent::LocalShell`](crate::AgentEvent::LocalShell) of origin `host`.
+    Runtime,
+}
+
+impl RunShellMode {
+    pub fn is_native(self) -> bool {
+        matches!(self, RunShellMode::Native)
+    }
+
+    pub fn is_runtime(self) -> bool {
+        matches!(self, RunShellMode::Runtime)
+    }
+}
+
+impl<'de> Deserialize<'de> for RunShellMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = RunShellMode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("run shell mode (native/runtime or a legacy boolean)")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match v {
+                    "native" => Ok(RunShellMode::Native),
+                    "runtime" => Ok(RunShellMode::Runtime),
+                    other => Err(E::unknown_variant(other, &["native", "runtime"])),
+                }
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(if v {
+                    RunShellMode::Native
+                } else {
+                    RunShellMode::Runtime
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// What a driver can say about, and do with, the subagents of a session. Every field is an
@@ -363,7 +426,7 @@ mod tests {
                 earlier_history: HistoryDelivery::None,
                 fork: false,
                 compact: false,
-                run_shell: false,
+                run_shell_mode: RunShellMode::Native,
                 subagents: SubagentSupport::default(),
             }
         }
@@ -398,7 +461,7 @@ mod capability_tests {
     use super::*;
 
     #[test]
-    fn old_capability_json_without_the_new_fields_reads_them_as_false() {
+    fn old_capability_json_without_the_new_fields_reads_them_as_defaults() {
         let caps = DriverCapabilities {
             interrupt: true,
             set_model: true,
@@ -417,7 +480,7 @@ mod capability_tests {
             earlier_history: HistoryDelivery::Wire,
             fork: true,
             compact: true,
-            run_shell: true,
+            run_shell_mode: RunShellMode::Runtime,
             subagents: SubagentSupport {
                 transcript: true,
                 live_state: true,
@@ -429,7 +492,7 @@ mod capability_tests {
         let mut json = serde_json::to_value(caps).unwrap();
         assert_eq!(json["fork"], true);
         assert_eq!(json["compact"], true);
-        assert_eq!(json["run_shell"], true);
+        assert_eq!(json["run_shell_mode"], "runtime");
         assert_eq!(
             serde_json::from_value::<DriverCapabilities>(json.clone()).unwrap(),
             caps
@@ -437,12 +500,31 @@ mod capability_tests {
         let obj = json.as_object_mut().unwrap();
         obj.remove("fork");
         obj.remove("compact");
-        obj.remove("run_shell");
+        obj.remove("run_shell_mode");
         obj.remove("subagents");
         let old: DriverCapabilities = serde_json::from_value(json).unwrap();
-        assert!(!old.fork && !old.compact && !old.run_shell);
+        assert!(!old.fork && !old.compact);
+        assert_eq!(old.run_shell_mode, RunShellMode::Native);
         assert!(old.interrupt && old.stop_task);
         assert_eq!(old.subagents, SubagentSupport::default());
+
+        // Legacy boolean `run_shell` is mapped to the new enum.
+        let mut legacy = serde_json::to_value(DriverCapabilities {
+            run_shell_mode: RunShellMode::Native,
+            ..caps
+        })
+        .unwrap();
+        let map = legacy.as_object_mut().unwrap();
+        map.insert("run_shell".into(), serde_json::Value::Bool(true));
+        map.remove("run_shell_mode");
+
+        let native: DriverCapabilities = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(native.run_shell_mode, RunShellMode::Native);
+
+        let map = legacy.as_object_mut().unwrap();
+        map.insert("run_shell".into(), serde_json::Value::Bool(false));
+        let runtime: DriverCapabilities = serde_json::from_value(legacy).unwrap();
+        assert_eq!(runtime.run_shell_mode, RunShellMode::Runtime);
     }
 
     /// Subagent support is a set of independent claims, each false unless a driver says so; a

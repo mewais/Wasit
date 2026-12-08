@@ -1342,7 +1342,7 @@ impl Actor {
             Command::StopTask { .. } => !caps.stop_task,
             Command::SteerSubagent { .. } => !caps.subagents.steer,
             Command::Compact => !caps.compact,
-            Command::RunShell { .. } => !caps.run_shell,
+            Command::RunShell { .. } => !caps.run_shell_mode.is_native(),
             _ => false,
         };
         if unsupported {

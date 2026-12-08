@@ -24,8 +24,8 @@ use wasit_core::{
     ConfigItem, ConfigItemKind, ConfigRenderer, ConfigSource, Discovered, DiscoveryContext,
     DiscoveryKind, DiscoveryProbe, DriverCapabilities, DriverDescriptor, DriverId, FileInput,
     GeneratedFile, HistoryDelivery, McpServerConfig, McpTransport, ModelInfo, ProbeAction,
-    ProbeOutput, PromptInput, Protocol, ResumableSession, SpawnSpec, SubagentSupport, Unsupported,
-    Wrapper,
+    ProbeOutput, PromptInput, Protocol, ResumableSession, RunShellMode, SpawnSpec, SubagentSupport,
+    Unsupported, Wrapper,
 };
 
 pub use protocol::{config_models, config_modes, AcpProtocol};
@@ -172,7 +172,7 @@ impl DriverDescriptor for AcpDescriptor {
             earlier_history: HistoryDelivery::Wire,
             fork: false,
             compact: false,
-            run_shell: false,
+            run_shell_mode: RunShellMode::Runtime,
             subagents: self.subagent_support(),
         }
     }

@@ -22,7 +22,8 @@ use wasit_core::{
     ConfigItem, ConfigItemKind, ConfigRenderer, ConfigSource, Discovered, DiscoveryContext,
     DiscoveryKind, DiscoveryProbe, DriverCapabilities, DriverDescriptor, DriverId, FileInput,
     HistoryDelivery, McpServerConfig, McpTransport, ProbeAction, ProbeOutput, PromptInput,
-    Protocol, ResumableSession, SavesConversation, SpawnSpec, SubagentSupport, Unsupported,
+    Protocol, ResumableSession, RunShellMode, SavesConversation, SpawnSpec, SubagentSupport,
+    Unsupported,
 };
 
 pub use protocol::{CodexProtocol, SKILL_ROOTS_OPTION};
@@ -85,7 +86,7 @@ impl DriverDescriptor for CodexDescriptor {
             earlier_history: HistoryDelivery::Wire,
             fork: true,
             compact: true,
-            run_shell: true,
+            run_shell_mode: RunShellMode::Native,
             subagents: SubagentSupport::default(),
         }
     }
