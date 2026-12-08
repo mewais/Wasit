@@ -490,6 +490,7 @@ impl Tasks {
         let gate = GateRequest::Permission {
             request_id: id,
             tool_name: permission.to_string(),
+            kind: None,
             command: String::new(),
             cwd: String::new(),
             explanation: format!("{}: {permission}", self.who(session)),
@@ -804,9 +805,14 @@ mod tests {
                 AgentEvent::ToolCallStarted {
                     name: "glob".into(),
                     call_id: "tool_1".into(),
+                    summary: None,
+                    kind: None,
+                    locations: Vec::new(),
                     input: Value::Null,
                     is_subagent: false,
                     subagent_model: None,
+                    subagent_type: None,
+                    description: None,
                 },
                 AgentEvent::ToolCallFinished {
                     call_id: "tool_1".into(),
@@ -828,9 +834,14 @@ mod tests {
                 AgentEvent::ToolCallStarted {
                     name: "glob".into(),
                     call_id: "tool_1".into(),
+                    summary: None,
+                    kind: None,
+                    locations: Vec::new(),
                     input: Value::Null,
                     is_subagent: false,
                     subagent_model: None,
+                    subagent_type: None,
+                    description: None,
                 },
                 AgentEvent::ToolCallFinished {
                     call_id: "tool_1".into(),

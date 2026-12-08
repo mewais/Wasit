@@ -2299,3 +2299,295 @@ fn recorded_process_turns_sum_to_its_last_cumulative_usage() {
     assert_usage_eq(&total, &last);
     assert!(turns.iter().all(|t| t.cost_usd >= 0.0));
 }
+
+// ── Tool call fields: kind, summary, locations, subagent fields ─────────────
+
+/// An assistant record carrying one `tool_use` block.
+fn tool_use_line(id: &str, name: &str, input: Value) -> String {
+    json!({"type":"assistant","message":{"id":format!("m-{id}"),"role":"assistant",
+        "content":[{"type":"tool_use","id":id,"name":name,"input":input}]}})
+    .to_string()
+}
+
+/// The `ToolCallStarted` the live stream reports for one `tool_use` line.
+fn live_started(p: &mut ClaudeProtocol, line: &str) -> AgentEvent {
+    p.on_line(line)
+        .events
+        .into_iter()
+        .find(|e| matches!(e, AgentEvent::ToolCallStarted { .. }))
+        .expect("a ToolCallStarted for the tool_use")
+}
+
+#[test]
+fn bash_call_has_execute_kind_and_command_summary() {
+    let (mut p, _) = ready();
+    let ev = live_started(
+        &mut p,
+        &tool_use_line(
+            "b1",
+            "Bash",
+            json!({"command":"cargo test -p wasit-core","description":"Run core tests"}),
+        ),
+    );
+    match ev {
+        AgentEvent::ToolCallStarted {
+            kind,
+            summary,
+            locations,
+            ..
+        } => {
+            assert_eq!(kind, Some(wasit_core::ToolKind::Execute));
+            assert_eq!(summary.as_deref(), Some("cargo test -p wasit-core"));
+            assert!(locations.is_empty());
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn edit_call_has_location() {
+    let (mut p, _) = ready();
+    let ev = live_started(
+        &mut p,
+        &tool_use_line(
+            "e1",
+            "Edit",
+            json!({"file_path":"/w/src/a.rs","old_string":"x","new_string":"y"}),
+        ),
+    );
+    match ev {
+        AgentEvent::ToolCallStarted {
+            kind,
+            summary,
+            locations,
+            ..
+        } => {
+            assert_eq!(kind, Some(wasit_core::ToolKind::Edit));
+            assert_eq!(locations, vec!["/w/src/a.rs".to_string()]);
+            assert_eq!(summary.as_deref(), Some("/w/src/a.rs"));
+        }
+        e => panic!("{e:?}"),
+    }
+    // NotebookEdit names its file by notebook_path.
+    let ev = live_started(
+        &mut p,
+        &tool_use_line(
+            "e2",
+            "NotebookEdit",
+            json!({"notebook_path":"/w/nb.ipynb","new_source":"print(1)"}),
+        ),
+    );
+    match ev {
+        AgentEvent::ToolCallStarted {
+            kind, locations, ..
+        } => {
+            assert_eq!(kind, Some(wasit_core::ToolKind::Edit));
+            assert_eq!(locations, vec!["/w/nb.ipynb".to_string()]);
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+/// Glob/Grep are `search`. The summary is the pattern alone, or `"<pattern> @ <path>"` when the
+/// call also narrows the search to a path.
+#[test]
+fn grep_call_is_search_with_pattern() {
+    let (mut p, _) = ready();
+    let ev = live_started(
+        &mut p,
+        &tool_use_line("g1", "Grep", json!({"pattern":"fn main"})),
+    );
+    match ev {
+        AgentEvent::ToolCallStarted { kind, summary, .. } => {
+            assert_eq!(kind, Some(wasit_core::ToolKind::Search));
+            assert_eq!(summary.as_deref(), Some("fn main"));
+        }
+        e => panic!("{e:?}"),
+    }
+    // A path narrows the search: the summary is "<pattern> @ <path>".
+    let ev = live_started(
+        &mut p,
+        &tool_use_line("g2", "Grep", json!({"pattern":"fn main","path":"src"})),
+    );
+    match ev {
+        AgentEvent::ToolCallStarted { kind, summary, .. } => {
+            assert_eq!(kind, Some(wasit_core::ToolKind::Search));
+            assert_eq!(summary.as_deref(), Some("fn main @ src"));
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn task_call_has_subagent_fields() {
+    let (mut p, _) = ready();
+    let ev = live_started(
+        &mut p,
+        &tool_use_line(
+            "t1",
+            "Task",
+            json!({"subagent_type":"Explore","description":"Find routes","prompt":"look"}),
+        ),
+    );
+    match ev {
+        AgentEvent::ToolCallStarted {
+            kind,
+            is_subagent,
+            subagent_type,
+            description,
+            ..
+        } => {
+            assert_eq!(kind, Some(wasit_core::ToolKind::Subagent));
+            assert!(is_subagent);
+            assert_eq!(subagent_type.as_deref(), Some("Explore"));
+            assert_eq!(description.as_deref(), Some("Find routes"));
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn unknown_tool_is_other_without_summary() {
+    let (mut p, _) = ready();
+    let ev = live_started(
+        &mut p,
+        &tool_use_line(
+            "u1",
+            "mcp__files__frobnicate",
+            json!({"path":"/w/x","level":3}),
+        ),
+    );
+    match ev {
+        AgentEvent::ToolCallStarted {
+            kind,
+            summary,
+            locations,
+            is_subagent,
+            ..
+        } => {
+            assert_eq!(kind, Some(wasit_core::ToolKind::Other));
+            assert_eq!(summary, None);
+            assert!(locations.is_empty());
+            assert!(!is_subagent);
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+/// The fields the spec gives a tool call, as the live stream and the history report them.
+type CallFields = (
+    Option<wasit_core::ToolKind>,
+    Option<String>,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+);
+
+fn call_fields(ev: &AgentEvent) -> CallFields {
+    match ev {
+        AgentEvent::ToolCallStarted {
+            kind,
+            summary,
+            locations,
+            subagent_type,
+            description,
+            is_subagent,
+            ..
+        } => (
+            *kind,
+            summary.clone(),
+            locations.clone(),
+            subagent_type.clone(),
+            description.clone(),
+            *is_subagent,
+        ),
+        e => panic!("not a ToolCallStarted: {e:?}"),
+    }
+}
+
+/// The `ToolCallStarted` the history parser reports for one transcript record.
+fn history_started(record: &str) -> AgentEvent {
+    use wasit_core::HistoryParser;
+    let mut p = crate::history::ClaudeHistory::new(wasit_core::HistoryLimits::default());
+    p.begin("/x/main.jsonl", record.len() as u64 + 1);
+    p.push(record, true);
+    p.end();
+    let parsed = Box::new(p).finish().expect("understood");
+    parsed
+        .events
+        .into_iter()
+        .find_map(|e| match e {
+            AgentEvent::History { event, .. }
+                if matches!(*event, AgentEvent::ToolCallStarted { .. }) =>
+            {
+                Some(*event)
+            }
+            _ => None,
+        })
+        .expect("a ToolCallStarted in the history")
+}
+
+#[test]
+fn live_and_history_fields_agree() {
+    let calls = [
+        ("Bash", json!({"command":"ls -la","description":"List"})),
+        (
+            "Edit",
+            json!({"file_path":"/w/a.rs","old_string":"x","new_string":"y"}),
+        ),
+        ("Grep", json!({"pattern":"fn main","path":"src"})),
+        (
+            "Task",
+            json!({"subagent_type":"Explore","description":"Find routes"}),
+        ),
+        ("WebFetch", json!({"url":"https://example.com/docs"})),
+        ("Mystery", json!({"x":1})),
+    ];
+    for (i, (name, input)) in calls.into_iter().enumerate() {
+        let id = format!("agree{i}");
+        let (mut p, _) = ready();
+        let live = live_started(&mut p, &tool_use_line(&id, name, input.clone()));
+        let record = json!({"type":"assistant","uuid":format!("a-{id}"),"parentUuid":null,
+            "isSidechain":false,"timestamp":"2026-11-22T10:00:01.000Z",
+            "message":{"id":format!("m-{id}"),"role":"assistant","content":[
+                {"type":"tool_use","id":id,"name":name,"input":input}]}})
+        .to_string();
+        let hist = history_started(&record);
+        assert_eq!(
+            call_fields(&live),
+            call_fields(&hist),
+            "{name}: live and history disagree"
+        );
+    }
+}
+
+#[test]
+fn permission_gate_carries_kind() {
+    let (mut p, _) = ready();
+    let cases = [
+        (
+            "Bash",
+            json!({"command":"touch a","description":"Create a"}),
+            wasit_core::ToolKind::Execute,
+        ),
+        (
+            "Edit",
+            json!({"file_path":"/w/a.rs","old_string":"x","new_string":"y"}),
+            wasit_core::ToolKind::Edit,
+        ),
+        ("Mystery", json!({"x":1}), wasit_core::ToolKind::Other),
+    ];
+    for (i, (name, input, want)) in cases.into_iter().enumerate() {
+        let line = json!({"type":"control_request","request_id":format!("g{i}"),
+            "request":{"subtype":"can_use_tool","tool_name":name,"input":input}})
+        .to_string();
+        let ev = p.on_line(&line).events;
+        match &ev[0] {
+            AgentEvent::GateRequested {
+                gate: GateRequest::Permission { kind, .. },
+            } => assert_eq!(*kind, Some(want), "{name}"),
+            e => panic!("{name}: {e:?}"),
+        }
+    }
+}

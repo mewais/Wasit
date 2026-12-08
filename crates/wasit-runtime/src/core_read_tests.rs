@@ -89,9 +89,14 @@ fn replayed_unfinished_turn_leaves_session_idle() {
             AgentEvent::ToolCallStarted {
                 name: "read".into(),
                 call_id: "tool-1".into(),
+                summary: None,
+                kind: None,
+                locations: Vec::new(),
                 input: json!({"path": "/tmp"}),
                 is_subagent: false,
                 subagent_model: None,
+                subagent_type: None,
+                description: None,
             }
             .earlier(Some(32)),
         ],

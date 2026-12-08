@@ -516,6 +516,9 @@ pub enum GateRequest {
         request_id: String,
         /// Tool name (claude `Bash`, codex `shell`/`apply_patch`, ACP kind).
         tool_name: String,
+        /// Kind of tool.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ToolKind>,
         /// One-line summary of the action.
         command: String,
         /// Working directory of the action, when known.
@@ -817,6 +820,27 @@ pub struct TurnOrigin {
     /// [`AgentEvent::TaskStarted`] that began it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+}
+
+// ── Tools ─────────────────────────────────────────────────────────────────────
+
+/// What a tool call does. Optional on the wire to keep older journals valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ToolKind {
+    Read,
+    Edit,
+    Write,
+    Delete,
+    Move,
+    Search,
+    Execute,
+    Fetch,
+    Think,
+    Question,
+    Subagent,
+    Other,
 }
 
 // ── Subagent scope and background tasks ───────────────────────────────────────
@@ -1128,6 +1152,15 @@ pub enum AgentEvent {
     ToolCallStarted {
         name: String,
         call_id: String,
+        /// One-line account of what the tool is about to do (a command line, a path, …).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        /// Kind of tool.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ToolKind>,
+        /// Paths the call touches.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locations: Vec<String>,
         #[serde(default)]
         input: serde_json::Value,
         /// The call starts a subagent (claude `Task`/`Agent`, ACP `task`).
@@ -1135,12 +1168,27 @@ pub enum AgentEvent {
         is_subagent: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent_model: Option<String>,
+        /// The kind of subagent (when the agent names it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_type: Option<String>,
+        /// Human-facing description of the subagent's work.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
     },
 
     /// Intermediate progress of a tool call.
     ToolCallUpdated {
         call_id: String,
         name: String,
+        /// One-line account of what the tool is doing now (a command line, a path, …).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        /// Kind of tool.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ToolKind>,
+        /// Paths the call touches.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        locations: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         content: Vec<serde_json::Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

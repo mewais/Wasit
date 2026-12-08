@@ -942,6 +942,7 @@ impl AcpProtocol {
                 .get(&routing_id)
                 .cloned()
                 .unwrap_or_else(|| if kind.is_empty() { "tool" } else { kind }.to_string()),
+            kind: None,
             command: title.to_string(),
             cwd: tool
                 .get("rawInput")
@@ -1402,9 +1403,14 @@ impl AcpProtocol {
         vec![AgentEvent::ToolCallStarted {
             name,
             call_id: id,
+            summary: None,
+            kind: None,
+            locations: Vec::new(),
             input: update.get("rawInput").cloned().unwrap_or(Value::Null),
             is_subagent: false,
             subagent_model: None,
+            subagent_type: None,
+            description: None,
         }]
     }
 
@@ -1448,6 +1454,9 @@ impl AcpProtocol {
         vec![AgentEvent::ToolCallUpdated {
             call_id: id,
             name,
+            summary: None,
+            kind: None,
+            locations: Vec::new(),
             content,
             status: (!status.is_empty()).then(|| status.to_string()),
             input,
@@ -1471,9 +1480,14 @@ impl AcpProtocol {
             out.push(AgentEvent::ToolCallStarted {
                 name: name.clone().unwrap_or_else(|| "subagent".into()),
                 call_id: id.to_string(),
+                summary: None,
+                kind: None,
+                locations: Vec::new(),
                 input: raw_input.clone(),
                 is_subagent: true,
                 subagent_model: None,
+                subagent_type: None,
+                description: None,
             });
         }
         if self.bridged {

@@ -34,7 +34,7 @@ use wasit_core::{
 };
 
 use crate::edit::edit_diffs;
-use crate::protocol::claude_part;
+use crate::protocol::{claude_part, tool_fields};
 
 /// Record types that are bookkeeping, not conversation.
 const BOOKKEEPING: &[&str] = &[
@@ -609,6 +609,7 @@ fn convert(
                     "tool_use" => {
                         let name = s(b, "name").to_string();
                         let mut input = b.get("input").cloned().unwrap_or(Value::Null);
+                        let tool = tool_fields(&name, &input);
                         c.shortened += bound_value(&mut input, item, 0);
                         let is_subagent = name == "Task" || name == "Agent";
                         let subagent_model = if is_subagent {
@@ -619,9 +620,14 @@ fn convert(
                         AgentEvent::ToolCallStarted {
                             name,
                             call_id: s(b, "id").to_string(),
+                            summary: tool.summary,
+                            kind: tool.kind,
+                            locations: tool.locations,
                             input,
                             is_subagent,
                             subagent_model,
+                            subagent_type: tool.subagent_type,
+                            description: tool.description,
                         }
                     }
                     _ => continue,

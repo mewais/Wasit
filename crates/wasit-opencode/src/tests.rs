@@ -1755,9 +1755,14 @@ fn a_tool_call_carries_its_tool_call_id_live_and_replayed() {
     let started = AgentEvent::ToolCallStarted {
         name: "glob".into(),
         call_id: "call_bc9d4c995b294f52".into(),
+        summary: None,
+        kind: None,
+        locations: Vec::new(),
         input: json!({}),
         is_subagent: false,
         subagent_model: None,
+        subagent_type: None,
+        description: None,
     };
     assert_eq!(ev, vec![started.clone()]);
     let mut p = loading(SpawnSpec::default());

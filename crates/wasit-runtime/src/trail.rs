@@ -1433,6 +1433,11 @@ mod tests {
                     input: serde_json::json!({"command": M}),
                     is_subagent: false,
                     subagent_model: None,
+                    summary: None,
+                    kind: None,
+                    locations: Vec::new(),
+                    subagent_type: None,
+                    description: None,
                 },
             }),
             ev(SessionEventKind::Agent {
@@ -1442,6 +1447,11 @@ mod tests {
                     input: serde_json::Value::Null,
                     is_subagent: false,
                     subagent_model: None,
+                    summary: None,
+                    kind: None,
+                    locations: Vec::new(),
+                    subagent_type: None,
+                    description: None,
                 },
             }),
             ev(SessionEventKind::Agent {
@@ -1466,6 +1476,7 @@ mod tests {
                         request_id: "r1".into(),
                         owner: Default::default(),
                         tool_name: "Bash".into(),
+                        kind: None,
                         command: format!("rm -rf {M}"),
                         cwd: format!("/home/{M}"),
                         explanation: M.into(),
@@ -1529,6 +1540,11 @@ mod tests {
                     input: serde_json::json!({"command": M}),
                     is_subagent: false,
                     subagent_model: None,
+                    summary: None,
+                    kind: None,
+                    locations: Vec::new(),
+                    subagent_type: None,
+                    description: None,
                 }
                 .scoped(Some(wasit_core::Scope {
                     call_id: "toolu_1".into(),
@@ -1609,6 +1625,9 @@ mod tests {
             AgentEvent::ToolCallUpdated {
                 call_id: "c".into(),
                 name: "n".into(),
+                summary: None,
+                kind: None,
+                locations: Vec::new(),
                 content: vec![],
                 status: None,
                 input: None,

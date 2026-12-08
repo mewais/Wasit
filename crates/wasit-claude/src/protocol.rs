@@ -64,7 +64,7 @@ use wasit_core::{
     DriverError, Encoded, EndReason, GateChoice, GateChoiceKind, GateOwner, GateRequest,
     InputDropReason, InputId, McpServerInfo, MediaSource, ModelInfo, ModelUsage, OutLine, Protocol,
     QuestionAnswer, QuestionOption, QuestionPrompt, RateLimitInfo, Scope, SlashCommandInfo,
-    SpawnSpec, Step, TaskInfo, TaskUsage, TurnOrigin, TurnTrigger, Usage,
+    SpawnSpec, Step, TaskInfo, TaskUsage, ToolKind, TurnOrigin, TurnTrigger, Usage,
 };
 
 /// What a pending gate needs to encode its answer.
@@ -933,6 +933,7 @@ impl ClaudeProtocol {
                     let call_id = s(block, "id").to_string();
                     let name = s(block, "name").to_string();
                     let input = block.get("input").cloned().unwrap_or(Value::Null);
+                    let tool = tool_fields(&name, &input);
                     let diffs = edit_diffs(&name, &input);
                     if !diffs.is_empty() {
                         self.tool_diffs.insert(call_id.clone(), diffs);
@@ -948,9 +949,14 @@ impl ClaudeProtocol {
                         AgentEvent::ToolCallStarted {
                             name,
                             call_id,
+                            summary: tool.summary,
+                            kind: tool.kind,
+                            locations: tool.locations,
                             input,
                             is_subagent,
                             subagent_model,
+                            subagent_type: tool.subagent_type,
+                            description: tool.description,
                         }
                         .scoped(scope.clone()),
                     );
@@ -1391,9 +1397,11 @@ fn tool_gate(id: &str, req: &Value) -> (GateRequest, GateKind) {
                 .or_else(|| opt_s(req, "description"))
                 .unwrap_or_default();
             let (choices, answers) = tool_choices(&suggestions, false);
+            let tool = tool_fields(&tool_name, &input);
             let gate = GateRequest::Permission {
                 request_id: id.to_string(),
                 tool_name,
+                kind: tool.kind,
                 command,
                 cwd: s(&input, "cwd").to_string(),
                 explanation: opt_s(&input, "description")
@@ -1543,6 +1551,102 @@ fn question_prompt(q: &Value) -> QuestionPrompt {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ToolFields {
+    pub summary: Option<String>,
+    pub kind: Option<ToolKind>,
+    pub locations: Vec<String>,
+    pub subagent_type: Option<String>,
+    pub description: Option<String>,
+}
+
+/// Records a path the tool touches: appended to `locations`, and used as the
+/// summary when none was set. Empty paths are ignored.
+fn push_path(fields: &mut ToolFields, path: Option<String>) {
+    if let Some(p) = path {
+        if !p.is_empty() {
+            fields.locations.push(p.clone());
+            fields.summary = fields.summary.take().or(Some(p));
+        }
+    }
+}
+
+pub(crate) fn tool_fields(name: &str, input: &Value) -> ToolFields {
+    let mut fields = ToolFields {
+        kind: Some(ToolKind::Other),
+        ..ToolFields::default()
+    };
+
+    match name {
+        "Bash" => {
+            fields.kind = Some(ToolKind::Execute);
+            fields.summary = opt_s(input, "command");
+        }
+        "Read" => {
+            fields.kind = Some(ToolKind::Read);
+            let path = opt_s(input, "file_path");
+            fields.summary = path.clone();
+            push_path(&mut fields, path);
+        }
+        "Write" => {
+            fields.kind = Some(ToolKind::Write);
+            let path = opt_s(input, "file_path");
+            fields.summary = path.clone();
+            push_path(&mut fields, path);
+        }
+        "Edit" | "MultiEdit" => {
+            fields.kind = Some(ToolKind::Edit);
+            let path = opt_s(input, "file_path");
+            fields.summary = path.clone();
+            push_path(&mut fields, path);
+        }
+        "NotebookEdit" => {
+            fields.kind = Some(ToolKind::Edit);
+            let path = opt_s(input, "notebook_path").or_else(|| opt_s(input, "file_path"));
+            fields.summary = path.clone();
+            push_path(&mut fields, path);
+        }
+        "Glob" | "Grep" => {
+            fields.kind = Some(ToolKind::Search);
+            let pattern = opt_s(input, "pattern");
+            let path = opt_s(input, "path");
+            fields.summary = match (pattern, path.clone()) {
+                (Some(p), Some(path)) => Some(format!("{p} @ {path}")),
+                (Some(p), None) => Some(p),
+                (None, Some(path)) => Some(path.clone()),
+                (None, None) => None,
+            };
+            push_path(&mut fields, path);
+        }
+        "WebFetch" => {
+            fields.kind = Some(ToolKind::Fetch);
+            fields.summary = opt_s(input, "url").or_else(|| opt_s(input, "uri"));
+        }
+        "WebSearch" => {
+            fields.kind = Some(ToolKind::Fetch);
+            fields.summary = opt_s(input, "query");
+        }
+        "Task" | "Agent" => {
+            fields.kind = Some(ToolKind::Subagent);
+            fields.subagent_type = opt_s(input, "subagent_type")
+                .or_else(|| opt_s(input, "task_type"))
+                .or_else(|| opt_s(input, "agent_type"));
+            fields.description = opt_s(input, "description");
+            fields.summary = fields.description.clone();
+        }
+        "TodoWrite" => {
+            fields.kind = Some(ToolKind::Think);
+            fields.summary = opt_s(input, "content").or_else(|| opt_s(input, "description"));
+        }
+        "AskUserQuestion" => {
+            fields.kind = Some(ToolKind::Question);
+        }
+        _ => {}
+    }
+
+    fields
+}
+
 fn elicitation_gate(id: &str, req: &Value) -> (GateRequest, GateKind) {
     let message = s(req, "message").to_string();
     let pairs = wasit_core::wire::elicitation_choices(req.get("requested_schema"));
@@ -1551,6 +1655,7 @@ fn elicitation_gate(id: &str, req: &Value) -> (GateRequest, GateKind) {
         tool_name: opt_s(req, "mcp_server_name")
             .or_else(|| opt_s(req, "server_name"))
             .unwrap_or_default(),
+        kind: None,
         command: message.clone(),
         cwd: String::new(),
         explanation: message,

@@ -2141,6 +2141,7 @@ impl Core {
                 input,
                 is_subagent,
                 subagent_model,
+                ..
             } => {
                 if let Some(i) = known(&mut s.subagents) {
                     s.subagents[i].tool_calls += 1;
@@ -2296,6 +2297,7 @@ impl Core {
                 input,
                 is_subagent,
                 subagent_model,
+                ..
             } => {
                 if let Some(turn) = s.turn.as_mut() {
                     turn.tool_calls += 1;
@@ -4101,6 +4103,7 @@ mod tests {
             gate: wasit_core::GateRequest::Permission {
                 request_id: id.into(),
                 tool_name: "Bash".into(),
+                kind: None,
                 command: "echo".into(),
                 cwd: String::new(),
                 explanation: String::new(),

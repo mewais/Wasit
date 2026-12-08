@@ -55,7 +55,7 @@ pub use event::{
     GateDecision, GateOwner, GateReason, GateRequest, InputDropReason, LocalShellOrigin,
     McpServerInfo, ModelInfo, ModelUsage, PlanEntry, QuestionAnswer, QuestionOption,
     QuestionPrompt, RateLimitInfo, Scope, SessionMode, SlashCommandInfo, SpawnGate, TaskOutcome,
-    TaskUsage, TurnBinding, TurnOrigin, TurnTrigger, Usage,
+    TaskUsage, ToolKind, TurnBinding, TurnOrigin, TurnTrigger, Usage,
 };
 pub use history::{
     FileProblem, HistoryDelivery, HistoryFailure, HistoryLimits, HistoryParse, HistoryParser,
