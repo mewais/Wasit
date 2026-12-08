@@ -135,11 +135,9 @@ fn questions_of(v: Option<&Value>) -> Option<Vec<QuestionPrompt>> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let id = if question.is_empty() {
-            i.to_string()
-        } else {
-            question.clone()
-        };
+        // Kilo answers questions by position, so the position is the id: two questions with the
+        // same text stay two answers.
+        let id = i.to_string();
         let header = q
             .get("header")
             .and_then(Value::as_str)
@@ -553,7 +551,6 @@ pub enum Command {
         session: String,
         agent: String,
         model: Option<String>,
-        message: Option<String>,
         command: String,
     },
 }
@@ -590,7 +587,6 @@ impl Command {
                 session,
                 agent,
                 model,
-                message,
                 command,
             } => {
                 let mut params = json!({
@@ -601,9 +597,6 @@ impl Command {
                 });
                 if let Some(m) = model {
                     params["model"] = json!(m);
-                }
-                if let Some(msg) = message {
-                    params["message_id"] = json!(msg);
                 }
                 params
             }
@@ -696,7 +689,6 @@ pub fn exchange_for(cmd: &Command) -> Result<Exchange, String> {
             session,
             agent,
             model,
-            message,
             command,
         } => {
             check_id(session)?;
@@ -712,9 +704,6 @@ pub fn exchange_for(cmd: &Command) -> Result<Exchange, String> {
             // omitted and Kilo applies its own default rather than receiving a malformed model.
             if let Some(model_ref) = model.as_deref().and_then(kilo_model_ref) {
                 body["model"] = model_ref;
-            }
-            if let Some(msg) = message {
-                body["messageID"] = json!(msg);
             }
             Ok(Exchange {
                 method: "POST",
@@ -811,7 +800,6 @@ fn command_from_params(p: &Value) -> Option<Command> {
             session: field("session")?,
             agent: field("agent")?,
             model: field("model"),
-            message: field("message_id"),
             command: field("shell")?,
         }),
         _ => None,

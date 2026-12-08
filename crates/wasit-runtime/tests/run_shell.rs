@@ -222,3 +222,43 @@ async fn blank_shell_line_is_refused() {
     }
     assert!(local_shells(&events(&mgr, &id).await).is_empty());
 }
+
+/// A driver that runs `!` natively (codex, through the fake CLI) receives the command: codex
+/// reports it as its own `userShell` tool call, and the runtime runs nothing on the host.
+#[tokio::test]
+async fn native_shell_goes_to_the_driver() {
+    let d = TempDir::new();
+    let mgr = manager(d.path()).await;
+    let id = mgr
+        .create(create(d.path(), "codex", &Scenario::default()))
+        .await
+        .unwrap()
+        .id;
+    wait_phase(&mgr, &id, "idle").await;
+    let mut s = mgr.subscribe(&id, None).await.unwrap();
+
+    // Run on the host, this would create the marker; the fake codex does not run it.
+    let marker = d.path().join("host-ran-it");
+    let line = format!("touch {}", marker.display());
+    run_shell(&mgr, &id, &line).await;
+
+    until(&mut s, |e| {
+        is_agent(e, |a| {
+            matches!(a, AgentEvent::ToolCallStarted { name, input, .. }
+                if *name == line && input["source"] == "userShell")
+        })
+    })
+    .await;
+    assert!(!marker.exists(), "the runtime ran the command on the host");
+    let evs = events(&mgr, &id).await;
+    assert!(
+        !evs.iter().any(|e| is_agent(e, |a| matches!(
+            a,
+            AgentEvent::LocalShell {
+                origin: LocalShellOrigin::Host,
+                ..
+            }
+        ))),
+        "a host-origin local shell was journaled"
+    );
+}

@@ -1377,17 +1377,21 @@ impl Actor {
             self.refuse(&intent, reply, CommandError::Busy);
             return;
         }
-        if let Command::RunShell { line, timeout_ms } = command {
-            if line.trim().is_empty() {
-                self.refuse(
-                    &intent,
-                    reply,
-                    CommandError::Invalid {
-                        reason: "the command is empty".into(),
-                    },
-                );
-                return;
-            }
+        if matches!(&command, Command::RunShell { line, .. } if line.trim().is_empty()) {
+            self.refuse(
+                &intent,
+                reply,
+                CommandError::Invalid {
+                    reason: "the command is empty".into(),
+                },
+            );
+            return;
+        }
+        // A native-shell driver runs `!` through its own CLI: it goes down the normal dispatch.
+        if let (Command::RunShell { line, timeout_ms }, true) =
+            (&command, caps.run_shell_mode.is_runtime())
+        {
+            let (line, timeout_ms) = (line.clone(), *timeout_ms);
             if self.shell.is_some() {
                 self.refuse(&intent, reply, CommandError::Busy);
                 return;

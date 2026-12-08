@@ -840,6 +840,9 @@ pub enum ToolKind {
     Think,
     Question,
     Subagent,
+    /// Also what a kind this build does not know reads as, so a newer peer's kind cannot fail
+    /// the whole event.
+    #[serde(other)]
     Other,
 }
 
@@ -1438,6 +1441,20 @@ impl AgentEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tool kind this build does not know reads as `Other`; known kinds keep their names.
+    #[test]
+    fn unknown_tool_kind_reads_as_other() {
+        assert_eq!(
+            serde_json::from_value::<ToolKind>(serde_json::json!("teleport")).unwrap(),
+            ToolKind::Other
+        );
+        assert_eq!(
+            serde_json::from_value::<ToolKind>(serde_json::json!("execute")).unwrap(),
+            ToolKind::Execute
+        );
+        assert_eq!(serde_json::to_value(ToolKind::Other).unwrap(), "other");
+    }
 
     /// A gate without an owner (journals written before owners existed) is the session's, and
     /// the session's own gates keep that old shape on the wire; a sub-agent's names it.

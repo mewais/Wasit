@@ -557,7 +557,6 @@ impl AcpProtocol {
                     session: self.sid(),
                     agent,
                     model,
-                    message: None,
                     command: line.clone(),
                 };
                 step.write.push(subagents::control_line(&cmd));
@@ -942,7 +941,7 @@ impl AcpProtocol {
                 .get(&routing_id)
                 .cloned()
                 .unwrap_or_else(|| if kind.is_empty() { "tool" } else { kind }.to_string()),
-            kind: Self::map_tool_kind(kind, title, false),
+            kind: Self::map_tool_kind(kind, self.tools.get(&routing_id).map(String::as_str)),
             command: title.to_string(),
             cwd: tool
                 .get("rawInput")
@@ -1401,7 +1400,7 @@ impl AcpProtocol {
         }
         self.tools.insert(id.clone(), name.clone());
         let summary = Self::tool_summary(title, &name);
-        let kind = Self::map_tool_kind(s(update, "kind"), title, false);
+        let kind = Self::map_tool_kind(s(update, "kind"), Some(&name));
         let locations = Self::tool_locations(update);
         vec![AgentEvent::ToolCallStarted {
             name,
@@ -1456,7 +1455,7 @@ impl AcpProtocol {
             .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
             .cloned();
         let summary = Self::tool_summary(title, &name);
-        let kind = Self::map_tool_kind(s(update, "kind"), title, false);
+        let kind = Self::map_tool_kind(s(update, "kind"), Some(&name));
         let locations = Self::tool_locations(update);
         vec![AgentEvent::ToolCallUpdated {
             call_id: id,
@@ -1548,12 +1547,15 @@ impl AcpProtocol {
             .unwrap_or_default()
     }
 
-    fn map_tool_kind(kind: &str, title: &str, is_subagent: bool) -> Option<ToolKind> {
-        if is_subagent || kind == "task" || title == "task" {
-            return Some(ToolKind::Subagent);
-        }
-        if title == "question" {
-            return Some(ToolKind::Question);
+    /// The [`ToolKind`] of a call. `tool` is the call's identity: the tool name OpenCode/Kilo
+    /// give as the title of the call's first `tool_call` (recorded in `self.tools`), never a
+    /// later title, which is display text. ACP's `kind` cannot tell a question or a task apart
+    /// (both are `other`), so those two come from the identity.
+    fn map_tool_kind(kind: &str, tool: Option<&str>) -> Option<ToolKind> {
+        match tool {
+            Some("task") => return Some(ToolKind::Subagent),
+            Some("question") => return Some(ToolKind::Question),
+            _ => {}
         }
         match kind {
             "read" => Some(ToolKind::Read),

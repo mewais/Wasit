@@ -1015,9 +1015,7 @@ fn a_subagents_items_carry_the_native_ids_kilo_stores() {
 fn question_reply_round_trip() {
     let mut opts = prompt_only();
     let mut answer = QuestionAnswer::default();
-    answer
-        .answers
-        .insert("Which color should we use?".into(), vec!["Blue".into()]);
+    answer.answers.insert("0".into(), vec!["Blue".into()]);
     opts.commands.push((
         4740,
         Command::AnswerQuestion {

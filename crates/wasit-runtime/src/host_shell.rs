@@ -101,11 +101,12 @@ impl HostShell {
         let deadline = timeout.map(|t| Instant::now() + t);
         let mut timed_out = false;
         let mut status = None;
+        let (mut out_buf, mut err_buf) = ([0u8; DRAIN_CHUNK], [0u8; DRAIN_CHUNK]);
 
         loop {
             tokio::select! {
-                r = read_some(&mut stdout) => out.take(&mut stdout, r),
-                r = read_some(&mut stderr) => out.take(&mut stderr, r),
+                r = read_some(&mut stdout, &mut out_buf) => out.take(&mut stdout, &out_buf, r),
+                r = read_some(&mut stderr, &mut err_buf) => out.take(&mut stderr, &err_buf, r),
                 s = self.child.wait() => {
                     status = s.ok();
                     break;
@@ -124,8 +125,16 @@ impl HostShell {
             // Reaps the killed shell (its exit status is not used).
             status = self.child.wait().await.ok();
         }
-        drain_buffered(&mut stdout, &mut out).await;
-        drain_buffered(&mut stderr, &mut out).await;
+        #[cfg(unix)]
+        {
+            drain_buffered(&mut stdout, &mut out);
+            drain_buffered(&mut stderr, &mut out);
+        }
+        #[cfg(not(unix))]
+        {
+            drain_buffered(&mut stdout, &mut out).await;
+            drain_buffered(&mut stderr, &mut out).await;
+        }
 
         let (mut output, truncated) = out.finish();
         if timed_out {
@@ -165,13 +174,10 @@ fn record(
 /// still open with nothing buffered is dropped too: the writer may live on, but nothing more is
 /// waited for.
 #[cfg(unix)]
-async fn drain_buffered<R: std::os::fd::AsRawFd + Unpin>(
-    pipe: &mut Option<R>,
-    out: &mut CappedOutput,
-) {
+fn drain_buffered<R: std::os::fd::AsRawFd>(pipe: &mut Option<R>, out: &mut CappedOutput) {
     if let Some(p) = pipe.as_ref() {
         let fd = p.as_raw_fd();
-        let mut buf = vec![0u8; DRAIN_CHUNK];
+        let mut buf = [0u8; DRAIN_CHUNK];
         let mut taken = 0;
         loop {
             if taken >= DRAIN_LIMIT {
@@ -219,16 +225,14 @@ async fn drain_buffered<R: AsyncRead + Unpin>(pipe: &mut Option<R>, out: &mut Ca
     *pipe = None;
 }
 
-/// Read a chunk from a pipe that is still open; pends forever once it is closed (`None`), so
-/// a closed pipe drops out of the select.
-async fn read_some<R: AsyncRead + Unpin>(pipe: &mut Option<R>) -> std::io::Result<Vec<u8>> {
+/// Read a chunk from a pipe that is still open into `buf`, returning its length; pends forever
+/// once the pipe is closed (`None`), so a closed pipe drops out of the select.
+async fn read_some<R: AsyncRead + Unpin>(
+    pipe: &mut Option<R>,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
     match pipe {
-        Some(p) => {
-            let mut buf = vec![0u8; 8192];
-            let n = p.read(&mut buf).await?;
-            buf.truncate(n);
-            Ok(buf)
-        }
+        Some(p) => p.read(buf).await,
         None => std::future::pending().await,
     }
 }
@@ -248,10 +252,10 @@ struct CappedOutput {
 }
 
 impl CappedOutput {
-    /// Record one read from `pipe`; EOF or a read error closes the pipe.
-    fn take<R>(&mut self, pipe: &mut Option<R>, r: std::io::Result<Vec<u8>>) {
+    /// Record one read of `r` bytes into `buf` from `pipe`; EOF or a read error closes the pipe.
+    fn take<R>(&mut self, pipe: &mut Option<R>, buf: &[u8], r: std::io::Result<usize>) {
         match r {
-            Ok(chunk) if !chunk.is_empty() => self.push(&chunk),
+            Ok(n) if n > 0 => self.push(&buf[..n]),
             _ => *pipe = None,
         }
     }

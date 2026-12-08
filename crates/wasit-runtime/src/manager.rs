@@ -154,6 +154,29 @@ fn lock_recoveries(
 
 /// One replay of session `dir`'s journal: every blob it meets is stored (if it is not yet) and
 /// reported in `tx` as soon as it is, so the waiters for it resolve before the replay ends.
+/// Ends a blob recovery: marks it ended (with `error`) and removes it from the map. It runs on
+/// drop, so a recovery task that panics still releases its waiters and lets the next request
+/// start a fresh pass instead of joining a dead one.
+struct RecoveryDone {
+    inner: Arc<Inner>,
+    id: SessionId,
+    tx: watch::Sender<Recovery>,
+    /// The outcome; until the pass finishes it is the error a panic reports.
+    error: Option<RuntimeError>,
+}
+
+impl Drop for RecoveryDone {
+    fn drop(&mut self) {
+        let mut map = lock_recoveries(&self.inner.recoveries);
+        let error = self.error.take();
+        self.tx.send_modify(|st| {
+            st.ended = true;
+            st.error = error;
+        });
+        map.remove(&self.id);
+    }
+}
+
 async fn run_recovery(
     inner: &Inner,
     dir: &Path,
@@ -991,13 +1014,15 @@ impl SessionManager {
         let id = id.clone();
         // Not tied to the request that started it: the other requests wait for it too.
         tokio::spawn(async move {
-            let outcome = run_recovery(&inner, &dir, desc, &meta, &tx).await;
-            let mut map = lock_recoveries(&inner.recoveries);
-            tx.send_modify(|st| {
-                st.ended = true;
-                st.error = outcome.err();
-            });
-            map.remove(&id);
+            let mut done = RecoveryDone {
+                inner: inner.clone(),
+                id,
+                tx,
+                error: Some(RuntimeError::Io("the blob recovery stopped".into())),
+            };
+            done.error = run_recovery(&inner, &dir, desc, &meta, &done.tx)
+                .await
+                .err();
         });
         Ok(rx)
     }

@@ -698,7 +698,6 @@ fn exchange_for_shell_builds_the_route_and_body() {
         session: "ses_9".into(),
         agent: "assistant".into(),
         model: Some("opencode/big".into()),
-        message: Some("msg_1".into()),
         command: "echo hi".into(),
     };
     let ex = exchange_for(&cmd).expect("valid shell exchange");
@@ -711,7 +710,7 @@ fn exchange_for_shell_builds_the_route_and_body() {
         body["model"],
         json!({"providerID": "opencode", "modelID": "big"})
     );
-    assert_eq!(body["messageID"], "msg_1");
+    assert!(body.get("messageID").is_none());
 }
 
 #[test]
@@ -722,7 +721,6 @@ fn model_is_sent_in_kilo_shape() {
         session: "ses_9".into(),
         agent: "code".into(),
         model: model.map(str::to_string),
-        message: None,
         command: "echo hi".into(),
     };
     let body = exchange_for(&cmd(Some("kilo/google/gemini-3-pro-image")))
@@ -751,7 +749,6 @@ fn empty_agent_is_refused() {
         session: "ses_9".into(),
         agent: "  ".into(),
         model: None,
-        message: None,
         command: "echo hi".into(),
     };
     assert_eq!(
@@ -776,7 +773,6 @@ fn shell_success_reports_output_and_exit() {
             session: "ses_shell".into(),
             agent: "assistant".into(),
             model: None,
-            message: None,
             command: "echo hi".into(),
         },
         &out,
@@ -801,7 +797,6 @@ fn shell_http_error_is_reported() {
             session: "ses_shell".into(),
             agent: "assistant".into(),
             model: None,
-            message: None,
             command: "echo hi".into(),
         },
         &out,

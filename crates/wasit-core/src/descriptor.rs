@@ -72,7 +72,11 @@ pub enum SavesConversation {
 }
 
 /// Honest capability report. A `false` is honest; a rounded-up `true` is a bug.
+///
+/// `Deserialize` is written by hand (around the derived `DriverCapabilities::deserialize`) to
+/// read the legacy `run_shell` flag; see [`RunShellMode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct DriverCapabilities {
     /// `Command::Interrupt` stops the running turn.
@@ -117,7 +121,6 @@ pub struct DriverCapabilities {
     #[serde(default)]
     pub compact: bool,
     /// How `Command::RunShell` is handled.
-    #[serde(default, alias = "run_shell")]
     pub run_shell_mode: RunShellMode,
     /// What the driver can show and do about the subagents (tasks) the session owns.
     #[serde(default)]
@@ -125,12 +128,15 @@ pub struct DriverCapabilities {
 }
 
 /// Whether a driver runs `Command::RunShell` itself or the runtime runs it on the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+///
+/// Older payloads carry the boolean `run_shell` instead: `true` (the CLI ran `!` itself) reads as
+/// `Native`, and `false` or no field at all (the CLI could not, which is what the runtime now
+/// covers) as `Runtime`. When both are present, `run_shell_mode` wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum RunShellMode {
     /// The driver runs the command natively.
-    #[default]
     Native,
     /// The runtime runs the command on the host and journals the output as
     /// [`AgentEvent::LocalShell`](crate::AgentEvent::LocalShell) of origin `host`.
@@ -147,44 +153,37 @@ impl RunShellMode {
     }
 }
 
-impl<'de> Deserialize<'de> for RunShellMode {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct Visitor;
+impl Serialize for DriverCapabilities {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        DriverCapabilities::serialize(self, s)
+    }
+}
 
-        impl<'de> de::Visitor<'de> for Visitor {
-            type Value = RunShellMode;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("run shell mode (native/runtime or a legacy boolean)")
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                match v {
-                    "native" => Ok(RunShellMode::Native),
-                    "runtime" => Ok(RunShellMode::Runtime),
-                    other => Err(E::unknown_variant(other, &["native", "runtime"])),
+impl<'de> Deserialize<'de> for DriverCapabilities {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use de::Error;
+        let mut value = serde_json::Value::deserialize(d)?;
+        let map = value
+            .as_object_mut()
+            .ok_or_else(|| D::Error::custom("driver capabilities must be an object"))?;
+        let legacy = map.remove("run_shell");
+        let mode = match map.remove("run_shell_mode") {
+            Some(v) => RunShellMode::deserialize(v).map_err(D::Error::custom)?,
+            None => match legacy {
+                Some(serde_json::Value::Bool(true)) => RunShellMode::Native,
+                Some(serde_json::Value::Bool(false)) | None => RunShellMode::Runtime,
+                Some(other) => {
+                    return Err(D::Error::custom(format!(
+                        "run_shell must be a boolean, got {other}"
+                    )))
                 }
-            }
-
-            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Ok(if v {
-                    RunShellMode::Native
-                } else {
-                    RunShellMode::Runtime
-                })
-            }
-        }
-
-        deserializer.deserialize_any(Visitor)
+            },
+        };
+        map.insert(
+            "run_shell_mode".into(),
+            serde_json::to_value(mode).map_err(D::Error::custom)?,
+        );
+        DriverCapabilities::deserialize(value).map_err(D::Error::custom)
     }
 }
 
@@ -504,7 +503,7 @@ mod capability_tests {
         obj.remove("subagents");
         let old: DriverCapabilities = serde_json::from_value(json).unwrap();
         assert!(!old.fork && !old.compact);
-        assert_eq!(old.run_shell_mode, RunShellMode::Native);
+        assert_eq!(old.run_shell_mode, RunShellMode::Runtime);
         assert!(old.interrupt && old.stop_task);
         assert_eq!(old.subagents, SubagentSupport::default());
 
@@ -523,8 +522,26 @@ mod capability_tests {
 
         let map = legacy.as_object_mut().unwrap();
         map.insert("run_shell".into(), serde_json::Value::Bool(false));
-        let runtime: DriverCapabilities = serde_json::from_value(legacy).unwrap();
+        let runtime: DriverCapabilities = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(runtime.run_shell_mode, RunShellMode::Runtime);
+
+        // Both present (a payload written while both were sent): tolerated, the new field wins.
+        let map = legacy.as_object_mut().unwrap();
+        map.insert("run_shell".into(), serde_json::Value::Bool(false));
+        map.insert("run_shell_mode".into(), "native".into());
+        let both: DriverCapabilities = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(both.run_shell_mode, RunShellMode::Native);
+
+        // The legacy flag is read, never written.
+        let out = serde_json::to_value(both).unwrap();
+        assert!(out.get("run_shell").is_none());
+        assert_eq!(out["run_shell_mode"], "native");
+
+        // A malformed legacy flag is an error, not a silent default.
+        let map = legacy.as_object_mut().unwrap();
+        map.remove("run_shell_mode");
+        map.insert("run_shell".into(), "yes".into());
+        assert!(serde_json::from_value::<DriverCapabilities>(legacy).is_err());
     }
 
     /// Subagent support is a set of independent claims, each false unless a driver says so; a

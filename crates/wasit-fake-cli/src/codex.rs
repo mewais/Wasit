@@ -753,6 +753,25 @@ impl Codex {
                 io.send(&n);
                 Incoming::Handled
             }
+            "thread/shellCommand" => {
+                // The user's `!`: codex runs it in the thread and reports it as a
+                // `commandExecution` item of source `userShell`. The fake does not run it.
+                let command = params["command"].as_str().unwrap_or("").to_string();
+                self.reply(io, &id, json!({}));
+                let call_id = self.next_item_id();
+                let mut item = self.item("item/started", "commandExecution");
+                set(&mut item, "id", json!(call_id));
+                set(&mut item, "command", json!(command));
+                set(&mut item, "source", json!("userShell"));
+                set(&mut item, "commandActions", json!([]));
+                self.item_note(io, "item/started", &item);
+                set(&mut item, "status", json!("completed"));
+                set(&mut item, "exitCode", json!(0));
+                set(&mut item, "aggregatedOutput", json!(""));
+                set(&mut item, "completedAtMs", json!(now_ms()));
+                self.item_note(io, "item/completed", &item);
+                Incoming::Handled
+            }
             "turn/interrupt" => {
                 if in_turn {
                     self.reply(io, &id, json!({}));
