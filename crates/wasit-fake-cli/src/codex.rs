@@ -1159,9 +1159,9 @@ impl Codex {
             return;
         };
         let mut item = self.items[pos].clone();
+        let mut image = None;
         let text = if allow {
-            // The image has no codex shape here; the file write still happens.
-            let _ = tool.run();
+            image = tool.run();
             tool.result_if_allowed
                 .clone()
                 .unwrap_or_else(|| "ok".into())
@@ -1200,5 +1200,28 @@ impl Codex {
         }
         self.item_note(io, "item/completed", &item);
         self.items[pos] = item;
+        if let Some((mime, data)) = image {
+            self.image_item(io, &mime, &data);
+        }
+    }
+
+    /// A command has no image output in codex; the image a step shows comes as the item of the
+    /// tool that views it (`dynamicToolCall` with an `inputImage` content item), started and
+    /// completed, and kept in the turn like every other item.
+    fn image_item(&mut self, io: &mut Io, mime: &str, data: &str) {
+        let mut item = json!({"type":"dynamicToolCall","id":format!("call_{}", alnum(12)),
+            "tool":"view_image","arguments":{},"status":"inProgress",
+            "contentItems":null,"success":null,"durationMs":null});
+        self.item_note(io, "item/started", &item);
+        set(&mut item, "status", json!("completed"));
+        set(
+            &mut item,
+            "contentItems",
+            json!([{"type":"inputImage","imageUrl":format!("data:{mime};base64,{data}")}]),
+        );
+        set(&mut item, "success", json!(true));
+        set(&mut item, "durationMs", json!(0));
+        self.item_note(io, "item/completed", &item);
+        self.items.push(item);
     }
 }
