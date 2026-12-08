@@ -214,6 +214,18 @@ pub enum DriverError {
     Shutdown,
 }
 
+/// A shell command the user ran outside the agent (the runtime's `!`), with its result. The
+/// runtime hands these to an agent as context with the user's next prompt
+/// (see [`Protocol::shell_context`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellContext {
+    pub command: String,
+    /// `None` when the command did not exit normally (killed, or no code reported).
+    pub exit_code: Option<i32>,
+    pub output: String,
+    pub output_truncated: bool,
+}
+
 /// A pure, deterministic driver state machine. See the module docs.
 pub trait Protocol: Send {
     /// Lines to write right after the process starts (the handshake opener).
@@ -241,6 +253,35 @@ pub trait Protocol: Send {
     /// should fall back to its own view of the turn/background state.
     fn can_interrupt(&self) -> Option<bool> {
         None
+    }
+
+    /// The context block put ahead of the user's next prompt, describing the shell commands run
+    /// since the last accepted prompt (oldest first). `None` when there are none. The text ends
+    /// with a newline; the runtime adds a blank line before the prompt. The default is plain text
+    /// any agent reads; a driver may override it.
+    fn shell_context(&self, runs: &[ShellContext]) -> Option<String> {
+        if runs.is_empty() {
+            return None;
+        }
+        let mut block = String::from("The user ran these shell commands before this message:\n");
+        for run in runs {
+            block.push_str("$ ");
+            block.push_str(&run.command);
+            block.push('\n');
+            block.push_str(&run.output);
+            if !run.output.is_empty() && !run.output.ends_with('\n') {
+                block.push('\n');
+            }
+            let mut status = match run.exit_code {
+                Some(code) => format!("exit {code}"),
+                None => "no exit code".to_string(),
+            };
+            if run.output_truncated {
+                status.push_str(" | output truncated");
+            }
+            block.push_str(&format!("[{status}]\n"));
+        }
+        Some(block)
     }
 }
 

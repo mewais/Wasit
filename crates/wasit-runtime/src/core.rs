@@ -53,7 +53,7 @@ use wasit_core::tasks::{self, BackgroundChange};
 use wasit_core::{
     AgentEvent, Command, DriverCapabilities, DriverDescriptor, DriverError, Encoded, GateReason,
     GateRequest, InputDropReason, InputId, LocalShellOrigin, Protocol, ResumeMode,
-    SavesConversation, Scope, SpawnSpec, Step, TaskOutcome, TurnBinding,
+    SavesConversation, Scope, ShellContext, SpawnSpec, Step, TaskOutcome, TurnBinding,
 };
 use wasit_shim::{Kind, Record};
 
@@ -79,6 +79,8 @@ const MAX_OWED: usize = 4096;
 const MAX_OPEN_INPUTS: usize = 4096;
 /// Cap on prompt texts kept for the turn that will run them (`TurnInfo::prompt`).
 const MAX_PROMPT_TEXTS: usize = 64;
+/// Host-run shell commands kept for the next prompt; the oldest go first.
+const MAX_UNATTACHED_SHELL: usize = 16;
 /// Cap on native ids remembered for deduplicating conversation reads. Evicting the oldest is
 /// safe: reads that reach further back anchor at the first known item and split earlier vs later
 /// around it, with a low-water mark (`native_id_floor`) so the evicted prefix is skipped on
@@ -641,6 +643,10 @@ pub(crate) struct Core {
     exit_phase: Option<Phase>,
     /// Texts of accepted prompts / slash commands, by input, until a turn starts for them.
     prompt_texts: VecDeque<(InputId, String)>,
+    /// Shell commands the host ran for the user (`!`) in a runtime-run driver, not yet handed to
+    /// the agent. They ride along with the next accepted prompt, once (see
+    /// [`Protocol::shell_context`]). Built only from journaled notes, so replay rebuilds it.
+    unattached_shell: Vec<ShellContext>,
     /// Facts of the record being applied that can change the phase (see [`Core::cause_for`]).
     causes: Vec<PhaseCause>,
     /// An `activity_while_idle` anomaly was reported since the last phase change.
@@ -920,6 +926,7 @@ impl Core {
             lost: None,
             exit_phase: None,
             prompt_texts: VecDeque::new(),
+            unattached_shell: Vec::new(),
             causes: Vec::new(),
             anomaly_reported: false,
             stderr_tail: VecDeque::new(),
@@ -1417,6 +1424,16 @@ impl Core {
             }) => {
                 // The host ran it outside the agent: the journal record is the only place its
                 // output lives, so it is an event here, in journal order, like any other.
+                // A native-shell driver runs `!` through its own CLI, so its output reaches the
+                // agent already; only runtime-run drivers need the context handed over.
+                if self.desc.capabilities().run_shell_mode.is_runtime() {
+                    self.push_unattached_shell(ShellContext {
+                        command: command.clone(),
+                        exit_code,
+                        output: output.clone(),
+                        output_truncated,
+                    });
+                }
                 let event = AgentEvent::LocalShell {
                     command,
                     cwd,
@@ -1566,7 +1583,21 @@ impl Core {
         let Gen::Running(p) = &mut self.gen else {
             return;
         };
-        let (status, step) = match p.encode(input, command.clone()) {
+        // The agent sees the shell context ahead of the prompt text; the transcript keeps `command`
+        // as the user typed it (see `note_prompt` below).
+        let sent = match &command {
+            Command::Prompt { text, attachments } => {
+                match p.shell_context(&self.unattached_shell) {
+                    Some(context) => Command::Prompt {
+                        text: format!("{context}\n{text}"),
+                        attachments: attachments.clone(),
+                    },
+                    None => command.clone(),
+                }
+            }
+            _ => command.clone(),
+        };
+        let (status, step) = match p.encode(input, sent) {
             Ok(Encoded::Sent(step)) => (CommandStatus::Sent, Some(step)),
             Ok(Encoded::Queued) => (CommandStatus::Queued, None),
             Err(DriverError::Unsupported { operation }) => {
@@ -1590,7 +1621,10 @@ impl Core {
         let accepted = matches!(status, CommandStatus::Sent | CommandStatus::Queued);
         if accepted {
             match &command {
-                Command::Prompt { text, .. } => self.note_prompt(input, text.clone()),
+                Command::Prompt { text, .. } => {
+                    self.note_prompt(input, text.clone());
+                    self.unattached_shell.clear();
+                }
                 Command::RunSlash { name, args } => {
                     let text = if args.is_empty() {
                         format!("/{name}")
@@ -1909,6 +1943,13 @@ impl Core {
                 }
             }
         }
+    }
+
+    fn push_unattached_shell(&mut self, run: ShellContext) {
+        if self.unattached_shell.len() == MAX_UNATTACHED_SHELL {
+            self.unattached_shell.remove(0);
+        }
+        self.unattached_shell.push(run);
     }
 
     fn note_prompt(&mut self, input: InputId, text: String) {
@@ -3539,6 +3580,435 @@ mod tests {
             revents.extend(replay.apply(r).events);
         }
         assert_eq!(revents, sim.events);
+    }
+
+    #[derive(Clone)]
+    struct RefuserDescriptor {
+        inner: Arc<dyn DriverDescriptor>,
+    }
+
+    impl RefuserDescriptor {
+        fn new() -> Self {
+            RefuserDescriptor {
+                inner: wasit_claude::descriptor(),
+            }
+        }
+    }
+
+    impl wasit_core::ConfigRenderer for RefuserDescriptor {
+        fn render_config(
+            &self,
+            config: &wasit_core::AgentConfig,
+            spec: &mut wasit_core::SpawnSpec,
+        ) -> Vec<wasit_core::Unsupported> {
+            self.inner.render_config(config, spec)
+        }
+    }
+
+    impl DriverDescriptor for RefuserDescriptor {
+        fn id(&self) -> wasit_core::DriverId {
+            self.inner.id()
+        }
+
+        fn display_name(&self) -> &str {
+            self.inner.display_name()
+        }
+
+        fn default_binary(&self) -> &str {
+            self.inner.default_binary()
+        }
+
+        fn argv(&self, spec: &SpawnSpec) -> Vec<String> {
+            self.inner.argv(spec)
+        }
+
+        fn env(&self, spec: &SpawnSpec) -> Vec<(String, String)> {
+            self.inner.env(spec)
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            let mut caps = self.inner.capabilities();
+            caps.run_shell_mode = wasit_core::RunShellMode::Runtime;
+            caps
+        }
+
+        fn prompt_input(&self) -> wasit_core::PromptInput {
+            self.inner.prompt_input()
+        }
+
+        fn chosen_session_id(&self, entropy: [u8; 16]) -> Option<String> {
+            self.inner.chosen_session_id(entropy)
+        }
+
+        fn saves_conversation(&self) -> SavesConversation {
+            self.inner.saves_conversation()
+        }
+
+        fn wrapper(&self) -> Option<wasit_core::Wrapper> {
+            self.inner.wrapper()
+        }
+
+        fn user_resume_argv(&self, native_session_id: &str) -> Option<Vec<String>> {
+            self.inner.user_resume_argv(native_session_id)
+        }
+
+        fn new_protocol(&self) -> Box<dyn Protocol> {
+            Box::new(RefuserProtocol { allow: false })
+        }
+
+        fn discovery(&self, ctx: &wasit_core::DiscoveryContext) -> Vec<wasit_core::DiscoveryProbe> {
+            self.inner.discovery(ctx)
+        }
+    }
+
+    struct RefuserProtocol {
+        allow: bool,
+    }
+
+    impl Protocol for RefuserProtocol {
+        fn start(&mut self, _spec: &SpawnSpec) -> wasit_core::Step {
+            wasit_core::Step::default()
+        }
+
+        fn on_line(&mut self, _line: &str) -> wasit_core::Step {
+            wasit_core::Step::default()
+        }
+
+        fn encode(&mut self, _input: InputId, cmd: Command) -> Result<Encoded, DriverError> {
+            if let Command::Prompt { text, .. } = cmd {
+                if !self.allow {
+                    self.allow = true;
+                    return Err(DriverError::NotRunning {
+                        reason: "not running".into(),
+                    });
+                }
+                return Ok(Encoded::Sent(wasit_core::Step {
+                    write: vec![wasit_core::OutLine::json(&json!({"text": text}))],
+                    ..wasit_core::Step::default()
+                }));
+            }
+            Err(DriverError::Unsupported {
+                operation: "unsupported".into(),
+            })
+        }
+
+        fn is_ready(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Clone)]
+    struct NativePromptDescriptor {
+        inner: Arc<dyn DriverDescriptor>,
+    }
+
+    impl NativePromptDescriptor {
+        fn new() -> Self {
+            NativePromptDescriptor {
+                inner: wasit_claude::descriptor(),
+            }
+        }
+    }
+
+    impl wasit_core::ConfigRenderer for NativePromptDescriptor {
+        fn render_config(
+            &self,
+            config: &wasit_core::AgentConfig,
+            spec: &mut wasit_core::SpawnSpec,
+        ) -> Vec<wasit_core::Unsupported> {
+            self.inner.render_config(config, spec)
+        }
+    }
+
+    impl DriverDescriptor for NativePromptDescriptor {
+        fn id(&self) -> wasit_core::DriverId {
+            self.inner.id()
+        }
+
+        fn display_name(&self) -> &str {
+            self.inner.display_name()
+        }
+
+        fn default_binary(&self) -> &str {
+            self.inner.default_binary()
+        }
+
+        fn argv(&self, spec: &SpawnSpec) -> Vec<String> {
+            self.inner.argv(spec)
+        }
+
+        fn env(&self, spec: &SpawnSpec) -> Vec<(String, String)> {
+            self.inner.env(spec)
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            let mut caps = self.inner.capabilities();
+            caps.run_shell_mode = wasit_core::RunShellMode::Native;
+            caps
+        }
+
+        fn prompt_input(&self) -> wasit_core::PromptInput {
+            self.inner.prompt_input()
+        }
+
+        fn chosen_session_id(&self, entropy: [u8; 16]) -> Option<String> {
+            self.inner.chosen_session_id(entropy)
+        }
+
+        fn saves_conversation(&self) -> SavesConversation {
+            self.inner.saves_conversation()
+        }
+
+        fn wrapper(&self) -> Option<wasit_core::Wrapper> {
+            self.inner.wrapper()
+        }
+
+        fn user_resume_argv(&self, native_session_id: &str) -> Option<Vec<String>> {
+            self.inner.user_resume_argv(native_session_id)
+        }
+
+        fn new_protocol(&self) -> Box<dyn Protocol> {
+            Box::new(NativePromptProtocol {})
+        }
+
+        fn discovery(&self, ctx: &wasit_core::DiscoveryContext) -> Vec<wasit_core::DiscoveryProbe> {
+            self.inner.discovery(ctx)
+        }
+    }
+
+    struct NativePromptProtocol {}
+
+    impl Protocol for NativePromptProtocol {
+        fn start(&mut self, _spec: &SpawnSpec) -> wasit_core::Step {
+            wasit_core::Step::default()
+        }
+
+        fn on_line(&mut self, _line: &str) -> wasit_core::Step {
+            wasit_core::Step::default()
+        }
+
+        fn encode(&mut self, _input: InputId, cmd: Command) -> Result<Encoded, DriverError> {
+            if let Command::Prompt { text, .. } = cmd {
+                return Ok(Encoded::Sent(wasit_core::Step {
+                    write: vec![wasit_core::OutLine::json(&json!({"text": text}))],
+                    ..wasit_core::Step::default()
+                }));
+            }
+            Err(DriverError::Unsupported {
+                operation: "unsupported".into(),
+            })
+        }
+
+        fn is_ready(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Clone)]
+    struct AcceptingRuntimeDescriptor {
+        inner: Arc<dyn DriverDescriptor>,
+    }
+
+    impl AcceptingRuntimeDescriptor {
+        fn new() -> Self {
+            AcceptingRuntimeDescriptor {
+                inner: wasit_claude::descriptor(),
+            }
+        }
+    }
+
+    impl wasit_core::ConfigRenderer for AcceptingRuntimeDescriptor {
+        fn render_config(
+            &self,
+            config: &wasit_core::AgentConfig,
+            spec: &mut wasit_core::SpawnSpec,
+        ) -> Vec<wasit_core::Unsupported> {
+            self.inner.render_config(config, spec)
+        }
+    }
+
+    impl DriverDescriptor for AcceptingRuntimeDescriptor {
+        fn id(&self) -> wasit_core::DriverId {
+            self.inner.id()
+        }
+
+        fn display_name(&self) -> &str {
+            self.inner.display_name()
+        }
+
+        fn default_binary(&self) -> &str {
+            self.inner.default_binary()
+        }
+
+        fn argv(&self, spec: &SpawnSpec) -> Vec<String> {
+            self.inner.argv(spec)
+        }
+
+        fn env(&self, spec: &SpawnSpec) -> Vec<(String, String)> {
+            self.inner.env(spec)
+        }
+
+        fn capabilities(&self) -> DriverCapabilities {
+            let mut caps = self.inner.capabilities();
+            caps.run_shell_mode = wasit_core::RunShellMode::Runtime;
+            caps
+        }
+
+        fn prompt_input(&self) -> wasit_core::PromptInput {
+            self.inner.prompt_input()
+        }
+
+        fn chosen_session_id(&self, entropy: [u8; 16]) -> Option<String> {
+            self.inner.chosen_session_id(entropy)
+        }
+
+        fn saves_conversation(&self) -> SavesConversation {
+            self.inner.saves_conversation()
+        }
+
+        fn wrapper(&self) -> Option<wasit_core::Wrapper> {
+            self.inner.wrapper()
+        }
+
+        fn user_resume_argv(&self, native_session_id: &str) -> Option<Vec<String>> {
+            self.inner.user_resume_argv(native_session_id)
+        }
+
+        fn new_protocol(&self) -> Box<dyn Protocol> {
+            Box::new(AcceptingRuntimeProtocol {})
+        }
+
+        fn discovery(&self, ctx: &wasit_core::DiscoveryContext) -> Vec<wasit_core::DiscoveryProbe> {
+            self.inner.discovery(ctx)
+        }
+    }
+
+    struct AcceptingRuntimeProtocol {}
+
+    impl Protocol for AcceptingRuntimeProtocol {
+        fn start(&mut self, _spec: &SpawnSpec) -> wasit_core::Step {
+            wasit_core::Step::default()
+        }
+
+        fn on_line(&mut self, _line: &str) -> wasit_core::Step {
+            wasit_core::Step::default()
+        }
+
+        fn encode(&mut self, _input: InputId, cmd: Command) -> Result<Encoded, DriverError> {
+            if let Command::Prompt { text, .. } = cmd {
+                return Ok(Encoded::Sent(wasit_core::Step {
+                    write: vec![wasit_core::OutLine::json(&json!({"text": text}))],
+                    ..wasit_core::Step::default()
+                }));
+            }
+            Err(DriverError::Unsupported {
+                operation: "unsupported".into(),
+            })
+        }
+
+        fn is_ready(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn shell_output_is_attached_to_next_prompt_once() {
+        let mut sim = Sim::of(Arc::new(AcceptingRuntimeDescriptor::new()), meta());
+        sim.start(None);
+        sim.feed(Kind::Out, json!(INIT_OK));
+        sim.note(RuntimeNote::LocalShell {
+            token: "sh1".into(),
+            command: "ls".into(),
+            cwd: Some("/w".into()),
+            exit_code: Some(0),
+            output: "out1".into(),
+            output_truncated: false,
+        });
+        let (_, out1) = sim.command(Command::prompt("go"));
+        let first = &out1.writes[0];
+        assert!(first.contains("The user ran these shell commands before this message:"));
+        assert!(first.contains("$ ls"));
+        assert!(first.contains("go"));
+
+        let (_, out2) = sim.command(Command::prompt("again"));
+        let second = &out2.writes[0];
+        assert!(
+            !second.contains("The user ran these shell commands before this message:"),
+            "context should be consumed: {second}"
+        );
+        sim.assert_replay_exact();
+    }
+
+    #[test]
+    fn refused_prompt_keeps_the_context_for_the_next() {
+        let mut sim = Sim::of(Arc::new(RefuserDescriptor::new()), meta());
+        sim.start(None);
+        sim.feed(Kind::Out, json!(INIT_OK));
+        sim.note(RuntimeNote::LocalShell {
+            token: "sh1".into(),
+            command: "pwd".into(),
+            cwd: None,
+            exit_code: Some(1),
+            output: "nope".into(),
+            output_truncated: false,
+        });
+        let (_, out1) = sim.command(Command::prompt("first"));
+        assert!(matches!(
+            out1.resolved.as_slice(),
+            [(.., CommandStatus::NotRunning { .. })]
+        ));
+        assert!(out1.writes.is_empty());
+
+        let (_, out2) = sim.command(Command::prompt("second"));
+        let line = &out2.writes[0];
+        assert!(line.contains("The user ran these shell commands before this message:"));
+        assert!(line.contains("$ pwd"));
+        assert!(line.contains("second"));
+    }
+
+    #[test]
+    fn native_shell_driver_never_attaches() {
+        let mut sim = Sim::of(Arc::new(NativePromptDescriptor::new()), meta());
+        sim.start(None);
+        sim.feed(Kind::Out, json!(INIT_OK));
+        sim.note(RuntimeNote::LocalShell {
+            token: "sh1".into(),
+            command: "ls".into(),
+            cwd: None,
+            exit_code: Some(0),
+            output: "ignored".into(),
+            output_truncated: false,
+        });
+        let (_, out) = sim.command(Command::prompt("go"));
+        let line = &out.writes[0];
+        assert!(line.contains("go"));
+        assert!(
+            !line.contains("The user ran these shell commands before this message:"),
+            "native driver should not attach shell context"
+        );
+    }
+
+    #[test]
+    fn only_the_newest_16_runs_are_kept() {
+        let mut sim = Sim::of(Arc::new(AcceptingRuntimeDescriptor::new()), meta());
+        sim.start(None);
+        sim.feed(Kind::Out, json!(INIT_OK));
+        for i in 0..17 {
+            sim.note(RuntimeNote::LocalShell {
+                token: format!("sh{i}"),
+                command: format!("cmd{i}"),
+                cwd: None,
+                exit_code: Some(0),
+                output: format!("out{i}"),
+                output_truncated: false,
+            });
+        }
+        let (_, out) = sim.command(Command::prompt("go"));
+        let line = &out.writes[0];
+        assert_eq!(line.matches("$ cmd").count(), 16);
+        assert!(!line.contains("$ cmd0"));
+        assert!(line.contains("$ cmd1"));
+        assert!(line.contains("$ cmd16"));
     }
 
     // ── external gates bound to a turn ──────────────────────────────────────

@@ -60,6 +60,6 @@ pub use history::{
     FileProblem, HistoryDelivery, HistoryFailure, HistoryLimits, HistoryParse, HistoryParser,
     HistoryReport,
 };
-pub use protocol::{Command, DriverError, Encoded, InputId, OutLine, Protocol, Step};
+pub use protocol::{Command, DriverError, Encoded, InputId, OutLine, Protocol, ShellContext, Step};
 pub use spec::{GeneratedFile, ResumeMode, SpawnSpec};
 pub use tasks::TaskInfo;
