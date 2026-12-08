@@ -2,7 +2,8 @@ use super::*;
 use serde_json::json;
 use wasit_core::{
     AgentEvent, Command, ContentPart, DriverError, Encoded, EndReason, GateDecision, GateRequest,
-    InputDropReason, InputId, QuestionAnswer, ResumeMode, SkillRef, Step, Usage,
+    InputDropReason, InputId, LocalShellOrigin, QuestionAnswer, ResumeMode, RunShellMode, SkillRef,
+    Step, Usage,
 };
 
 fn w(step: &Step) -> Vec<Value> {
@@ -1416,7 +1417,7 @@ fn a_huge_session_title_is_bounded() {
 }
 
 #[test]
-fn compact_and_run_shell_are_unsupported() {
+fn compact_is_unsupported_and_run_shell_needs_bridge() {
     let mut p = ready();
     assert_eq!(
         p.encode(InputId(130), Command::Compact),
@@ -1436,6 +1437,80 @@ fn compact_and_run_shell_are_unsupported() {
             operation: "run_shell".into()
         })
     );
+
+    let mut bridged = ready_with_bridge();
+    let step = sent(bridged.encode(
+        InputId(132),
+        Command::RunShell {
+            line: "pwd".into(),
+            timeout_ms: None,
+        },
+    ));
+    let params = &w(&step)[0]["params"];
+    assert_eq!(params["command"], "run_shell");
+    assert_eq!(params["session"], "ses_1");
+    assert_eq!(params["shell"], "pwd");
+    assert_eq!(params["agent"], "build");
+    assert_eq!(params["model"], "opencode/big-pickle");
+    assert!(params.get("message_id").is_none());
+    assert!(step.events.is_empty());
+}
+
+#[test]
+fn run_shell_timeout_is_rejected() {
+    let mut p = ready_with_bridge();
+    assert!(matches!(
+        p.encode(
+            InputId(133),
+            Command::RunShell {
+                line: "ls".into(),
+                timeout_ms: Some(1)
+            }
+        ),
+        Err(DriverError::Invalid { .. })
+    ));
+}
+
+#[test]
+fn shell_result_note_becomes_local_shell_event() {
+    let mut p = ready_with_bridge();
+    let ev = p
+        .on_line(r#"{"jsonrpc":"2.0","method":"_wasit/kilo","params":{"kind":"shell","command":"echo hi","exit":0,"output":"hi\n","truncated":false}}"#)
+        .events;
+    assert_eq!(
+        ev,
+        vec![AgentEvent::LocalShell {
+            command: "echo hi".into(),
+            cwd: None,
+            exit_code: Some(0),
+            output: "hi\n".into(),
+            output_truncated: false,
+            origin: LocalShellOrigin::Driver,
+        }]
+    );
+}
+
+#[test]
+fn shell_error_note_is_reported() {
+    let mut p = ready_with_bridge();
+    let ev = p
+        .on_line(r#"{"jsonrpc":"2.0","method":"_wasit/kilo","params":{"kind":"shell_error","command":"run_shell","message":"http 500"}}"#)
+        .events;
+    assert!(matches!(&ev[0], AgentEvent::Notice { message } if message.contains("http 500")));
+}
+
+#[test]
+fn opencode_flavor_still_runtime_mode() {
+    let caps_open = AcpDescriptor {
+        flavor: Flavor::OpenCode,
+    }
+    .capabilities();
+    assert_eq!(caps_open.run_shell_mode, RunShellMode::Runtime);
+    let caps_kilo = AcpDescriptor {
+        flavor: Flavor::Kilo,
+    }
+    .capabilities();
+    assert_eq!(caps_kilo.run_shell_mode, RunShellMode::Native);
 }
 
 /// An ACP `diff` content block is a diff part of the call's result; a failed call keeps none.

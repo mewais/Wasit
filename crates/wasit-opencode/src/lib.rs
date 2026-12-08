@@ -172,7 +172,10 @@ impl DriverDescriptor for AcpDescriptor {
             earlier_history: HistoryDelivery::Wire,
             fork: false,
             compact: false,
-            run_shell_mode: RunShellMode::Runtime,
+            run_shell_mode: match self.flavor {
+                Flavor::Kilo => RunShellMode::Native,
+                Flavor::OpenCode => RunShellMode::Runtime,
+            },
             subagents: self.subagent_support(),
         }
     }

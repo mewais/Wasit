@@ -693,6 +693,77 @@ fn command_with_no_listener_reports_io_failure() {
 }
 
 #[test]
+fn exchange_for_shell_builds_the_route_and_body() {
+    let cmd = Command::RunShell {
+        session: "ses_9".into(),
+        agent: "assistant".into(),
+        model: Some("opencode/big".into()),
+        message: Some("msg_1".into()),
+        command: "echo hi".into(),
+    };
+    let ex = exchange_for(&cmd).expect("valid shell exchange");
+    assert_eq!(ex.method, "POST");
+    assert_eq!(ex.path, "/session/ses_9/shell");
+    let body = ex.body.expect("body");
+    assert_eq!(body["agent"], "assistant");
+    assert_eq!(body["command"], "echo hi");
+    assert_eq!(body["model"], "opencode/big");
+    assert_eq!(body["messageID"], "msg_1");
+}
+
+#[test]
+fn shell_success_reports_output_and_exit() {
+    let body = json!({
+        "parts": [
+            {"state": {"metadata": {"output": "hi\n"}, "exitCode": 0}}
+        ]
+    })
+    .to_string();
+    let (ep, server) = serve(vec![Served::Json(200, body)]);
+    let out = Out::new(Vec::new());
+    execute(
+        &ep,
+        &Command::RunShell {
+            session: "ses_shell".into(),
+            agent: "assistant".into(),
+            model: None,
+            message: None,
+            command: "echo hi".into(),
+        },
+        &out,
+    );
+    let seen = server.join().unwrap();
+    assert_eq!(seen[0].path, "/session/ses_shell/shell");
+    let notes = read_out(&out);
+    assert_eq!(notes[0]["kind"], "shell");
+    assert_eq!(notes[0]["command"], "echo hi");
+    assert_eq!(notes[0]["exit"], 0);
+    assert_eq!(notes[0]["output"], "hi\n");
+    assert_eq!(notes[0]["truncated"], false);
+}
+
+#[test]
+fn shell_http_error_is_reported() {
+    let (ep, server) = serve(vec![Served::Json(500, "{}".into())]);
+    let out = Out::new(Vec::new());
+    execute(
+        &ep,
+        &Command::RunShell {
+            session: "ses_shell".into(),
+            agent: "assistant".into(),
+            model: None,
+            message: None,
+            command: "echo hi".into(),
+        },
+        &out,
+    );
+    server.join().unwrap();
+    let notes = read_out(&out);
+    assert_eq!(notes[0]["kind"], "shell_error");
+    assert_eq!(notes[0]["command"], "run_shell");
+}
+
+#[test]
 fn http_reader_decodes_length_and_chunked_bodies() {
     let (ep, server) = serve(vec![Served::Json(200, r#"{"a":1}"#.into())]);
     let r = http::request(&ep, "GET", "/x", None, std::time::Duration::from_secs(5)).unwrap();

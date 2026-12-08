@@ -54,8 +54,8 @@ use wasit_core::wire::{
 use wasit_core::{
     AgentEvent, Attachment, Command, CompactionInfo, ContentPart, DriverError, Encoded, EndReason,
     GateChoice, GateChoiceKind, GateDecision, GateOwner, GateReason, GateRequest, InputDropReason,
-    InputId, MediaSource, ModelInfo, OutLine, PlanEntry, Protocol, ResumeMode, SessionMode,
-    SlashCommandInfo, SpawnSpec, Step, TurnTrigger, Usage,
+    InputId, LocalShellOrigin, MediaSource, ModelInfo, OutLine, PlanEntry, Protocol, ResumeMode,
+    SessionMode, SlashCommandInfo, SpawnSpec, Step, TurnTrigger, Usage,
 };
 
 use crate::subagents::track::{Effects, Tasks};
@@ -464,10 +464,31 @@ impl AcpProtocol {
                     operation: "compact".into(),
                 })
             }
-            Command::RunShell { .. } => {
-                return Err(DriverError::Unsupported {
-                    operation: "run_shell".into(),
-                })
+            Command::RunShell { line, timeout_ms } => {
+                if !self.bridged {
+                    return Err(DriverError::Unsupported {
+                        operation: "run_shell".into(),
+                    });
+                }
+                if timeout_ms.is_some() {
+                    return Err(DriverError::Invalid {
+                        detail: "run_shell timeout is not supported by kilo".into(),
+                    });
+                }
+                let agent = self
+                    .mode
+                    .clone()
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| "assistant".to_string());
+                let model = self.model.clone();
+                let cmd = subagents::Command::RunShell {
+                    session: self.sid(),
+                    agent,
+                    model,
+                    message: None,
+                    command: line.clone(),
+                };
+                step.write.push(subagents::control_line(&cmd));
             }
             Command::Shutdown => {
                 self.phase = Phase::Closed;
@@ -996,6 +1017,22 @@ impl AcpProtocol {
                     message: format!("{} failed ({reason}{status})", control_name(&command)),
                 }])
             }
+            Note::ShellResult {
+                command,
+                exit,
+                output,
+                truncated,
+            } => events(vec![AgentEvent::LocalShell {
+                command,
+                cwd: None,
+                exit_code: exit,
+                output,
+                output_truncated: truncated,
+                origin: LocalShellOrigin::Driver,
+            }]),
+            Note::ShellError { command, message } => events(vec![AgentEvent::Notice {
+                message: format!("run_shell ({command}) failed: {message}"),
+            }]),
             Note::CommandResult { .. } => Step::default(),
             Note::StateLost { .. } if self.phase == Phase::Closed => Step::default(),
             note => {

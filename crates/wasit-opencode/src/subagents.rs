@@ -32,7 +32,8 @@
 //!   bridge's stdin is a normal shutdown: no `state_lost`.
 //! - **Content-free.** Notifications carry ids, statuses, counts and token numbers. Prompts,
 //!   message text, tool input, permission patterns, job titles and metadata never leave the
-//!   bridge.
+//!   bridge. The only exception is shell output: `_wasit/kilo` may carry the user's own
+//!   `!` command result (stdout/stderr) so the transcript can show it.
 //! - **Background jobs** are fetched when a session event shows that a child of a session is
 //!   changing, not on a timer.
 //!
@@ -297,6 +298,15 @@ pub enum Note {
         reason: String,
         status: Option<u64>,
     },
+    /// Result of a native shell (`POST /session/{session}/shell`). Output is already capped.
+    ShellResult {
+        command: String,
+        exit: Option<i32>,
+        output: String,
+        truncated: bool,
+    },
+    /// The shell request failed (HTTP / IO / refusal).
+    ShellError { command: String, message: String },
 }
 
 /// Read one bridge notification's params. `None` for an unknown kind or a malformed one.
@@ -362,6 +372,22 @@ pub fn parse_note(params: &Value) -> Option<Note> {
             reason: text("reason").unwrap_or_default(),
             status: params.get("status").and_then(Value::as_u64),
         },
+        "shell" => Note::ShellResult {
+            command: text("command")?,
+            exit: params
+                .get("exit")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok()),
+            output: text("output").unwrap_or_default(),
+            truncated: params
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        },
+        "shell_error" => Note::ShellError {
+            command: text("command")?,
+            message: text("message").unwrap_or_default(),
+        },
         _ => return None,
     })
 }
@@ -390,6 +416,14 @@ pub enum Command {
     Abort { session: String, scope: Scope },
     /// `POST /permission/{id}/reply`.
     ReplyPermission { id: String, reply: Reply },
+    /// `POST /session/{session}/shell`.
+    RunShell {
+        session: String,
+        agent: String,
+        model: Option<String>,
+        message: Option<String>,
+        command: String,
+    },
 }
 
 impl Command {
@@ -414,6 +448,27 @@ impl Command {
                 };
                 json!({"command": "reply_permission", "id": id, "reply": reply})
             }
+            Command::RunShell {
+                session,
+                agent,
+                model,
+                message,
+                command,
+            } => {
+                let mut params = json!({
+                    "command": "run_shell",
+                    "session": session,
+                    "agent": agent,
+                    "shell": command,
+                });
+                if let Some(m) = model {
+                    params["model"] = json!(m);
+                }
+                if let Some(msg) = message {
+                    params["message_id"] = json!(msg);
+                }
+                params
+            }
         }
     }
 
@@ -423,6 +478,7 @@ impl Command {
             Command::Steer { .. } => "steer",
             Command::Abort { .. } => "abort",
             Command::ReplyPermission { .. } => "reply_permission",
+            Command::RunShell { .. } => "run_shell",
         }
     }
 }
@@ -478,6 +534,30 @@ pub fn exchange_for(cmd: &Command) -> Result<Exchange, String> {
                 method: "POST",
                 path: format!("/permission/{id}/reply"),
                 body: Some(json!({"reply": reply})),
+            })
+        }
+        Command::RunShell {
+            session,
+            agent,
+            model,
+            message,
+            command,
+        } => {
+            check_id(session)?;
+            if command.trim().is_empty() {
+                return Err("shell command is empty".into());
+            }
+            let mut body = json!({"agent": agent, "command": command});
+            if let Some(m) = model {
+                body["model"] = json!(m);
+            }
+            if let Some(msg) = message {
+                body["messageID"] = json!(msg);
+            }
+            Ok(Exchange {
+                method: "POST",
+                path: format!("/session/{session}/shell"),
+                body: Some(body),
             })
         }
     }
@@ -536,6 +616,13 @@ fn command_from_params(p: &Value) -> Option<Command> {
                 _ => return None,
             },
         }),
+        "run_shell" => Some(Command::RunShell {
+            session: field("session")?,
+            agent: field("agent")?,
+            model: field("model"),
+            message: field("message_id"),
+            command: field("shell")?,
+        }),
         _ => None,
     }
 }
@@ -546,7 +633,13 @@ pub fn execute<W: Write>(ep: &Endpoint, cmd: &Command, out: &Out<W>) {
     let exchange = match exchange_for(cmd) {
         Ok(x) => x,
         Err(_) => {
-            out.notify(&json!({"kind": "command_failed", "command": name, "reason": "invalid"}));
+            if matches!(cmd, Command::RunShell { .. }) {
+                out.notify(&json!({"kind": "shell_error", "command": name, "message": "invalid"}));
+            } else {
+                out.notify(
+                    &json!({"kind": "command_failed", "command": name, "reason": "invalid"}),
+                );
+            }
             return;
         }
     };
@@ -557,14 +650,96 @@ pub fn execute<W: Write>(ep: &Endpoint, cmd: &Command, out: &Out<W>) {
         exchange.body.as_ref(),
         COMMAND_TIMEOUT,
     ) {
-        Ok(r) if r.is_success() => out.notify(&json!({
-            "kind": "command_result", "command": name, "status": r.status,
-        })),
-        Ok(r) => out.notify(&json!({
-            "kind": "command_failed", "command": name, "reason": "http", "status": r.status,
-        })),
-        Err(_) => out.notify(&json!({"kind": "command_failed", "command": name, "reason": "io"})),
+        Ok(r) if r.is_success() => {
+            if let Command::RunShell { command, .. } = cmd {
+                let parsed = r.json().unwrap_or(Value::Null);
+                let (output, truncated) = cap_output(extract_output(&parsed));
+                let exit = extract_exit(&parsed);
+                out.notify(&json!({
+                    "kind": "shell",
+                    "command": command,
+                    "exit": exit,
+                    "output": output,
+                    "truncated": truncated,
+                }));
+            } else {
+                out.notify(&json!({
+                    "kind": "command_result", "command": name, "status": r.status,
+                }));
+            }
+        }
+        Ok(r) => {
+            if matches!(cmd, Command::RunShell { .. }) {
+                out.notify(&json!({
+                    "kind": "shell_error",
+                    "command": name,
+                    "message": format!("http {status}", status = r.status),
+                }));
+            } else {
+                out.notify(&json!({
+                    "kind": "command_failed", "command": name, "reason": "http", "status": r.status,
+                }));
+            }
+        }
+        Err(_) => {
+            if matches!(cmd, Command::RunShell { .. }) {
+                out.notify(&json!({"kind": "shell_error", "command": name, "message": "io"}));
+            } else {
+                out.notify(&json!({"kind": "command_failed", "command": name, "reason": "io"}));
+            }
+        }
     }
+}
+
+const SHELL_OUTPUT_MAX: usize = 1024 * 1024;
+
+fn cap_output(mut output: String) -> (String, bool) {
+    if output.len() <= SHELL_OUTPUT_MAX {
+        return (output, false);
+    }
+    let cut = (0..=SHELL_OUTPUT_MAX)
+        .rev()
+        .find(|&i| output.is_char_boundary(i))
+        .unwrap_or(SHELL_OUTPUT_MAX);
+    output.truncate(cut);
+    (output, true)
+}
+
+fn extract_output(v: &Value) -> String {
+    if let Some(s) = v.get("output").and_then(Value::as_str) {
+        return s.to_string();
+    }
+    if let Some(parts) = v.get("parts").and_then(Value::as_array) {
+        for p in parts {
+            if let Some(state) = p.get("state") {
+                if let Some(o) = state.get("output").and_then(Value::as_str) {
+                    return o.to_string();
+                }
+                if let Some(meta) = state.get("metadata") {
+                    if let Some(o) = meta.get("output").and_then(Value::as_str) {
+                        return o.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_exit(v: &Value) -> Option<i32> {
+    v.get("exit")
+        .and_then(Value::as_i64)
+        .and_then(|x| i32::try_from(x).ok())
+        .or_else(|| {
+            v.get("parts").and_then(Value::as_array).and_then(|parts| {
+                parts.iter().find_map(|p| {
+                    p.get("state")
+                        .and_then(|s| s.get("exitCode"))
+                        .and_then(Value::as_i64)
+                        .and_then(|x| i32::try_from(x).ok())
+                })
+            })
+        })
 }
 
 /// Read the server's event stream until it ends, reporting every mapped event. Background jobs

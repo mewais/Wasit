@@ -213,7 +213,9 @@ impl Tasks {
             Note::SessionStatus { .. }
             | Note::SessionIdle { .. }
             | Note::CommandResult { .. }
-            | Note::CommandFailed { .. } => Effects::default(),
+            | Note::CommandFailed { .. }
+            | Note::ShellResult { .. }
+            | Note::ShellError { .. } => Effects::default(),
         }
     }
 
