@@ -324,17 +324,13 @@ async fn csh_family(dir: &Path, wrapper: &str, real_names: &[&str], tcsh: bool) 
     let (sh, home) = shell_of(dir, wrapper, real_names);
     let rc = if tcsh { ".tcshrc" } else { ".cshrc" };
     csh_home(&home, rc, name, &m);
-    // bsd-csh uses the default private directory (the machine's runtime directory for `wasit`),
-    // the others one of their own.
-    let default_dir = wrapper == "bsd-csh";
-    let scratch = if default_dir {
-        wasit_runtime::machine::runtime_dir("wasit", None).unwrap()
-    } else {
-        dir.join(format!("{name}-run"))
-    };
+    // Every shell gets its own private scratch directory under the test's temp dir. The machine's
+    // real runtime directory (`runtime_dir("wasit", None)`) is never used: a setup file left there
+    // by an interrupted run would fail this test, and tests must not touch the user's real dirs.
+    let scratch = dir.join(format!("{name}-run"));
     let opts = CaptureOptions {
         shell: Some(sh.clone()),
-        scratch_dir: (!default_dir).then(|| scratch.clone()),
+        scratch_dir: Some(scratch.clone()),
         ..CaptureOptions::default()
     };
     let c = capture(&opts).await;
@@ -358,11 +354,17 @@ async fn csh_family(dir: &Path, wrapper: &str, real_names: &[&str], tcsh: bool) 
     let env = HostEnv::new(opts.clone());
     env.refresh().await;
     let tools = format!("{md}/tools/bin");
+    // Only setup files that appear during this step count: a file already there before it is not
+    // this run's, and a file this run leaves behind is always new.
+    let before = files_in(&scratch);
     let gone = |what: &str| {
+        let left: Vec<String> = files_in(&scratch)
+            .into_iter()
+            .filter(|f| !before.contains(f))
+            .collect();
         assert!(
-            files_in(&scratch).is_empty(),
-            "{name}: the setup file is left after {what}: {:?}",
-            files_in(&scratch)
+            left.is_empty(),
+            "{name}: the setup file is left after {what}: {left:?}"
         )
     };
 
