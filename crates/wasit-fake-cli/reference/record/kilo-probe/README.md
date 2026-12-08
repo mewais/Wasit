@@ -70,3 +70,35 @@ hostd by design).
   because of it.
 * The `fg` (foreground) sub-agent path is not scripted here.
 * `drive.py wait` polls the snapshot; it does not use the event topic.
+
+## Question tool recording (`question_probe.py`)
+
+Records Kilo's built-in `question` tool with the real `kilo` binary, without `wasit-hostd` or `drive.py`
+(the driver disables `question` via `tools.question=false`; this probe does not). Outputs:
+`reference/kilo/question_reply.{acp,sse,http}.jsonl` and `question_reject.{acp,sse,http}.jsonl`, same
+envelope as the `subagent_*` fixtures (`dir`: `proc`/`in`/`out`/`sse`/`http`, `t` in ms, `proc` = scenario).
+The `proc` start line carries `kilo_version`.
+
+Re-record (isolated HOME/XDG under `$E2E`; never the real home):
+
+```
+cd crates/wasit-fake-cli/reference/record/kilo-probe
+E2E=/tmp/kilo/qprobe ./run.sh env                 # writes config (question tool left enabled)
+E2E=/tmp/kilo/qprobe ./run.sh fake &              # scripted provider on 127.0.0.1:18090, ready on "listening"
+E2E=/tmp/kilo/qprobe python3 question_probe.py reply  --port 4111   # answers "Blue"
+E2E=/tmp/kilo/qprobe python3 question_probe.py reject --port 4111   # POST .../reject
+```
+
+The fake provider answers any prompt containing `[[QUESTION]]` with one `question` tool call
+(one question, options Red/Blue), then `QUESTION_DONE` once the tool result arrives. The recorder starts
+`kilo acp --port 4111 --hostname 127.0.0.1 --cwd $E2E/work`, subscribes to `GET /global/event`, drives ACP
+(initialize, session/new, session/prompt), waits for `question.asked`, calls `GET /question`, then
+`POST /question/{id}/reply` (body `{"answers":[["Blue"]]}`) or `POST /question/{id}/reject` (no body), waits for
+`question.replied` / `question.rejected`, and the ACP prompt response. Then it terminates only the `kilo acp`
+PID it started. Stop the fake provider by its PID. Paths under `$E2E` are written as `$PROBE` (work dir as
+`$PROBE/fixture`). The summary JSON goes to stdout; stderr of kilo goes to `$E2E/kilo_<scenario>.stderr.log`.
+
+Observed with Kilo 7.8.8 (2026-12-08): see the fixture files. In both runs the ACP prompt was silent
+between the prompt and the answer/dismissal, and the question's `tool_call` (pending, then in_progress with
+`rawInput`) plus the SSE tool-part updates appeared only after the reply/reject; the turn stayed open
+until then.

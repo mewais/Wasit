@@ -129,6 +129,29 @@ def child_script(messages):
     return text("CHILD_DONE")
 
 
+def question_script(messages):
+    # Used by the question-tool recording (question_reply / question_reject). Step 0: call the
+    # built-in `question` tool. After its tool result (answered, or dismissed): plain text.
+    if tool_call_count(messages) == 0:
+        return tool_call(
+            "question",
+            {
+                "questions": [
+                    {
+                        "question": "Which color should we use?",
+                        "header": "Color",
+                        "options": [
+                            {"label": "Red", "description": "Warm color"},
+                            {"label": "Blue", "description": "Cool color"},
+                        ],
+                        "multiple": False,
+                    }
+                ]
+            },
+        )
+    return text("QUESTION_DONE")
+
+
 def decide(body):
     messages = body.get("messages") or []
     first = first_user_text(messages)
@@ -152,6 +175,10 @@ def decide(body):
         step = tool_call_count(messages)
         info["step"] = step
         return info, child_script(messages)
+    if "[[QUESTION]]" in first:
+        info["conv"] = "question"
+        info["step"] = tool_call_count(messages)
+        return info, question_script(messages)
     info["conv"] = "unknown"
     return info, text("UNKNOWN_CONVERSATION")
 
