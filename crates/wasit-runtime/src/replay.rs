@@ -11,6 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tokio::fs::{self, OpenOptions};
+use tokio::sync::mpsc;
 use wasit_core::{DriverDescriptor, SessionMode};
 use wasit_shim::{journal::sorted_ndjson, ShimState};
 
@@ -118,33 +119,34 @@ pub(crate) async fn last_cursor(paths: &crate::eventlog::Paths) -> io::Result<u6
     Ok(a.max(b))
 }
 
-/// The bytes of blob `id`, rebuilt from the journal (the blob store is a cache of what the
-/// journal holds; a missing blob is found again by replaying it).
-pub(crate) async fn find_blob(
+/// Replays the whole journal and sends every blob it applies down `out`, in journal order, as it
+/// meets them: the consumer can store and serve the first blobs while the replay goes on. A
+/// consumer that drops `out` ends the replay with an error (nothing more is needed by it).
+pub(crate) async fn replay_blobs(
     dir: &Path,
     desc: Arc<dyn DriverDescriptor>,
     meta: &SessionMeta,
-    id: &str,
-) -> Result<Option<Vec<u8>>, String> {
+    out: mpsc::Sender<(String, Vec<u8>)>,
+) -> Result<(), String> {
     let mut core = Core::for_session(desc, meta, None);
     let mut stream = match wasit_shim::read_journal(dir, 1).await {
         Ok(s) => s,
-        Err(wasit_shim::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None)
-        }
+        Err(wasit_shim::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("read journal: {e}")),
     };
     let mut n = 0u32;
     while let Some(item) = stream.next().await {
         let rec = item.map_err(|e| format!("read journal: {e}"))?;
         crate::stats::journal_record_replayed();
-        if let Some((_, bytes)) = core.apply(&rec).blobs.into_iter().find(|(b, _)| b == id) {
-            return Ok(Some(bytes));
+        for blob in core.apply(&rec).blobs {
+            if out.send(blob).await.is_err() {
+                return Err("blob recovery stopped".into());
+            }
         }
         n = n.wrapping_add(1);
         if n.is_multiple_of(256) {
             tokio::task::yield_now().await;
         }
     }
-    Ok(None)
+    Ok(())
 }

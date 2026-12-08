@@ -11,7 +11,7 @@
 //! Dropping the manager stops its actors (not the sessions: shims keep running and a new
 //! manager re-adopts them).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -104,6 +104,8 @@ struct Inner {
     feed: Arc<HostFeed>,
     feed_task: JoinHandle<()>,
     replays: Arc<Semaphore>,
+    /// The blob recoveries in flight, by session (see [`SessionManager::recover_blob`]).
+    recoveries: Mutex<BTreeMap<SessionId, watch::Sender<Recovery>>>,
     /// Serializes restarting a session's actor (which awaits its loader and opens its event
     /// log with the entry left in the map) against other restarts and against `delete`: two
     /// writers must never own one log, and a directory is never removed under a restart.
@@ -131,6 +133,56 @@ impl Drop for Inner {
 #[derive(Clone)]
 pub struct SessionManager {
     inner: Arc<Inner>,
+}
+
+/// What a blob recovery has done so far; waiters watch it.
+#[derive(Clone, Default)]
+struct Recovery {
+    /// Blobs the replay has met (each is stored by now).
+    found: HashSet<String>,
+    /// The replay is over: a blob not in `found` is not in the journal.
+    ended: bool,
+    /// The replay failed: blobs not in `found` cannot be served.
+    error: Option<RuntimeError>,
+}
+
+fn lock_recoveries(
+    m: &Mutex<BTreeMap<SessionId, watch::Sender<Recovery>>>,
+) -> MutexGuard<'_, BTreeMap<SessionId, watch::Sender<Recovery>>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One replay of session `dir`'s journal: every blob it meets is stored (if it is not yet) and
+/// reported in `tx` as soon as it is, so the waiters for it resolve before the replay ends.
+async fn run_recovery(
+    inner: &Inner,
+    dir: &Path,
+    desc: Arc<dyn DriverDescriptor>,
+    meta: &SessionMeta,
+    tx: &watch::Sender<Recovery>,
+) -> Result<(), RuntimeError> {
+    let _permit = inner
+        .replays
+        .acquire()
+        .await
+        .map_err(|_| RuntimeError::Busy("the runtime is shutting down".into()))?;
+    let (out, mut found) = mpsc::channel::<(String, Vec<u8>)>(1);
+    let replay = replay::replay_blobs(dir, desc, meta, out);
+    let store = async move {
+        while let Some((id, bytes)) = found.recv().await {
+            if crate::media::stored_blob(dir, &id).await?.is_none() {
+                crate::media::restore_blob(dir, &id, &bytes).await?;
+            }
+            tx.send_modify(|st| {
+                st.found.insert(id);
+            });
+        }
+        Ok::<(), RuntimeError>(())
+    };
+    // A failed store drops the receiver, which ends the replay with an error of its own.
+    let (replayed, stored) = tokio::join!(replay, store);
+    stored?;
+    replayed.map_err(RuntimeError::Io)
 }
 
 fn lock(m: &Mutex<BTreeMap<SessionId, Entry>>) -> MutexGuard<'_, BTreeMap<SessionId, Entry>> {
@@ -320,6 +372,7 @@ impl SessionManager {
                 feed,
                 feed_task,
                 replays: Arc::new(Semaphore::new(REPLAY_CONCURRENCY)),
+                recoveries: Mutex::new(BTreeMap::new()),
                 restarts: tokio::sync::Mutex::new(()),
                 exports: Exports::default(),
             }),
@@ -883,30 +936,70 @@ impl SessionManager {
                 .await?
                 .is_none()
             {
-                // Not stored (yet): the journal has it; replay to find it.
-                let (dir, desc, meta) = {
-                    let map = lock(&self.inner.sessions);
-                    let e = map
-                        .get(&r.id)
-                        .ok_or_else(|| RuntimeError::SessionNotFound(r.id.to_string()))?;
-                    (e.dir.clone(), e.desc.clone(), e.file.meta())
-                };
-                let _permit = self
-                    .inner
-                    .replays
-                    .acquire()
-                    .await
-                    .map_err(|_| RuntimeError::Busy("the runtime is shutting down".into()))?;
-                match replay::find_blob(&dir, desc, &meta, b).await {
-                    Ok(Some(bytes)) => crate::media::restore_blob(&dir, b, &bytes).await?,
-                    Ok(None) => {
-                        return Err(RuntimeError::InvalidRequest(format!("no such blob: {b}")))
-                    }
-                    Err(e) => return Err(RuntimeError::Io(e)),
-                }
+                // Not stored (yet): the journal has it, found by the session's recovery.
+                self.recover_blob(&r.id, b).await?;
             }
         }
         crate::media::read(&roots, r).await
+    }
+
+    /// Waits until blob `blob` of session `id` is stored, by joining the session's recovery in
+    /// flight or starting one. The wait ends as soon as this blob is found, not when the replay
+    /// that finds it ends.
+    async fn recover_blob(&self, id: &SessionId, blob: &str) -> Result<(), RuntimeError> {
+        let mut rx = self.join_recovery(id)?;
+        loop {
+            {
+                let st = rx.borrow_and_update();
+                if st.found.contains(blob) {
+                    return Ok(());
+                }
+                if let Some(e) = &st.error {
+                    return Err(e.clone());
+                }
+                if st.ended {
+                    return Err(RuntimeError::InvalidRequest(format!(
+                        "no such blob: {blob}"
+                    )));
+                }
+            }
+            // The recovery task sends its final state before it drops the sender.
+            rx.changed()
+                .await
+                .map_err(|_| RuntimeError::Io("the blob recovery stopped".into()))?;
+        }
+    }
+
+    /// The session's recovery in flight, subscribed to; a new one is started if there is none.
+    /// Both happen under the registry lock, which the finishing recovery also takes to end and
+    /// unregister itself, so a subscriber never sees an ended recovery.
+    fn join_recovery(&self, id: &SessionId) -> Result<watch::Receiver<Recovery>, RuntimeError> {
+        let mut map = lock_recoveries(&self.inner.recoveries);
+        if let Some(tx) = map.get(id) {
+            return Ok(tx.subscribe());
+        }
+        let (dir, desc, meta) = {
+            let sessions = lock(&self.inner.sessions);
+            let e = sessions
+                .get(id)
+                .ok_or_else(|| RuntimeError::SessionNotFound(id.to_string()))?;
+            (e.dir.clone(), e.desc.clone(), e.file.meta())
+        };
+        let (tx, rx) = watch::channel(Recovery::default());
+        map.insert(id.clone(), tx.clone());
+        let inner = self.inner.clone();
+        let id = id.clone();
+        // Not tied to the request that started it: the other requests wait for it too.
+        tokio::spawn(async move {
+            let outcome = run_recovery(&inner, &dir, desc, &meta, &tx).await;
+            let mut map = lock_recoveries(&inner.recoveries);
+            tx.send_modify(|st| {
+                st.ended = true;
+                st.error = outcome.err();
+            });
+            map.remove(&id);
+        });
+        Ok(rx)
     }
 
     /// `session.files.stat`: which paths exist inside the session's roots.
