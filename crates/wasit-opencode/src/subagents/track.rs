@@ -24,8 +24,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::Value;
 use wasit_core::{
-    AgentEvent, DriverError, GateChoice, GateChoiceKind, GateDecision, GateReason, GateRequest,
-    Scope as EventScope, TaskOutcome, TaskUsage,
+    AgentEvent, DriverError, GateChoice, GateChoiceKind, GateDecision, GateOwner, GateReason,
+    GateRequest, Scope as EventScope, TaskOutcome, TaskUsage,
 };
 
 use super::{Command, Job, Note, Reply, Scope};
@@ -159,6 +159,16 @@ impl Tasks {
             Some(d) if !d.is_empty() => format!("subagent \"{d}\""),
             _ => "subagent".to_string(),
         }
+    }
+
+    /// The owner identity of a child's gate: its session id, and the spawning call when known.
+    pub fn gate_owner(&self, session: &str) -> Option<GateOwner> {
+        let i = self.index(session)?;
+        let child = &self.children[i];
+        Some(GateOwner::session(
+            child.id.clone(),
+            child.call.as_ref().map(|c| c.id.clone()),
+        ))
     }
 
     /// Whether a background subagent is still running (the turn that started it may be over).
@@ -471,6 +481,7 @@ impl Tasks {
             return Effects::default();
         }
         self.open_gates.push((id.clone(), session.to_string()));
+        let owner = self.gate_owner(session).unwrap_or_default();
         let gate = GateRequest::Permission {
             request_id: id,
             tool_name: permission.to_string(),
@@ -479,6 +490,7 @@ impl Tasks {
             explanation: format!("{}: {permission}", self.who(session)),
             choices: unloaded_choices(),
             raw_input: Value::Null,
+            owner,
         };
         Effects::events(vec![AgentEvent::GateRequested { gate }])
     }

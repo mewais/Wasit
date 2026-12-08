@@ -196,6 +196,7 @@ async fn question(driver: &str) {
         GateRequest::Question {
             request_id,
             questions,
+            ..
         } => Command::AnswerQuestion {
             request_id: request_id.clone(),
             answer: QuestionAnswer {

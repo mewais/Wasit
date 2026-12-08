@@ -805,6 +805,39 @@ fn a_background_subagent_the_cli_cancels_ends_stopped() {
     assert_eq!(task_ends(&r.events), [(child, "stopped".into(), false)]);
 }
 
+/// A subagent's ACP request is its own: it names the subagent, outlives nothing of the owner's,
+/// and when the subagent ends unanswered it is withdrawn right behind that end (before the
+/// owner's turn closes), not left pending.
+#[test]
+fn an_unanswered_subagent_request_is_owned_by_it_and_withdrawn_when_it_ends() {
+    let child = child_ids("permission_loaded")[0].clone();
+    let r = run("permission_loaded", prompt_only());
+    let gate = r
+        .events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::GateRequested { gate } => Some(gate),
+            _ => None,
+        })
+        .expect("the subagent's request");
+    assert_eq!(gate.owner().session.as_deref(), Some(child.as_str()));
+    assert!(gate.owner().call_id.is_some(), "the spawning call is known");
+    let s = story(&r.events);
+    let ended = s
+        .iter()
+        .position(|l| *l == format!("task_ended {child} completed"))
+        .expect("the subagent ends in the recording");
+    assert_eq!(
+        s.get(ended + 1).map(String::as_str),
+        Some(format!("gate_resolved {}", gate.request_id()).as_str()),
+        "withdrawn with its subagent: {s:#?}"
+    );
+    assert_eq!(
+        s.iter().filter(|l| l.starts_with("gate_resolved")).count(),
+        1
+    );
+}
+
 #[test]
 fn an_interrupt_with_no_turn_sends_nothing_and_the_background_child_runs_on() {
     // In the recording the owner's turn is over and its background child is running. With no

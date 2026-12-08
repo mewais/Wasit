@@ -229,6 +229,7 @@ mod tests {
             token: "t".into(),
             gate: Box::new(GateRequest::Question {
                 request_id: "r".into(),
+                owner: Default::default(),
                 questions: vec![],
             }),
             binding,

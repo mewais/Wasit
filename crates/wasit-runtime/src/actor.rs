@@ -96,7 +96,10 @@ pub(crate) enum Msg {
 
 /// An external gate operation.
 pub(crate) enum GateOp {
-    Raise(wasit_core::GateRequest, Option<wasit_core::TurnBinding>),
+    Raise(
+        Box<wasit_core::GateRequest>,
+        Option<wasit_core::TurnBinding>,
+    ),
     Resolve {
         request_id: String,
         reason: wasit_core::GateReason,
@@ -1606,7 +1609,7 @@ impl Actor {
         let data = match op {
             GateOp::Raise(gate, binding) => RuntimeNote::RaiseGate {
                 token: tok.clone(),
-                gate: Box::new(gate),
+                gate,
                 binding,
             },
             GateOp::Resolve { request_id, reason } => RuntimeNote::ResolveGate {

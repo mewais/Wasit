@@ -1111,7 +1111,7 @@ impl SessionManager {
         id: &SessionId,
         gate: wasit_core::GateRequest,
     ) -> Result<(), CommandError> {
-        self.gate_op(id, GateOp::Raise(gate, None)).await
+        self.gate_op(id, GateOp::Raise(Box::new(gate), None)).await
     }
 
     /// [`SessionManager::raise_gate`] for a request that belongs to the turn open when the
@@ -1131,7 +1131,8 @@ impl SessionManager {
         if let Err(reason) = binding.check() {
             return Err(CommandError::Rejected { reason });
         }
-        self.gate_op(id, GateOp::Raise(gate, Some(binding))).await
+        self.gate_op(id, GateOp::Raise(Box::new(gate), Some(binding)))
+            .await
     }
 
     /// Take down a pending external gate without an answer (emits `gate_resolved`). `reason`

@@ -6,7 +6,8 @@ mod common;
 
 use common::*;
 use wasit_core::{
-    AgentEvent, Command, GateChoiceKind, GateDecision, GateReason, GateRequest, TurnBinding,
+    AgentEvent, Command, GateChoiceKind, GateDecision, GateOwner, GateReason, GateRequest,
+    TurnBinding,
 };
 use wasit_fake_cli::scenario::{Scenario, Turn};
 use wasit_runtime::wire::{CommandError, SessionEvent, SessionEventKind};
@@ -25,6 +26,7 @@ fn handoff(rid: &str) -> GateRequest {
             "Allow once",
             wasit_core::GateChoiceKind::AllowOnce,
         )],
+        owner: GateOwner::default(),
     }
 }
 

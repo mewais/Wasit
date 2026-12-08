@@ -1464,6 +1464,7 @@ mod tests {
                 event: AgentEvent::GateRequested {
                     gate: GateRequest::Permission {
                         request_id: "r1".into(),
+                        owner: Default::default(),
                         tool_name: "Bash".into(),
                         command: format!("rm -rf {M}"),
                         cwd: format!("/home/{M}"),

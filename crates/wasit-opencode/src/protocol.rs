@@ -53,9 +53,9 @@ use wasit_core::wire::{
 };
 use wasit_core::{
     AgentEvent, Attachment, Command, CompactionInfo, ContentPart, DriverError, Encoded, EndReason,
-    GateChoice, GateChoiceKind, GateDecision, GateRequest, InputDropReason, InputId, MediaSource,
-    ModelInfo, OutLine, PlanEntry, Protocol, ResumeMode, SessionMode, SlashCommandInfo, SpawnSpec,
-    Step, TurnTrigger, Usage,
+    GateChoice, GateChoiceKind, GateDecision, GateOwner, GateReason, GateRequest, InputDropReason,
+    InputId, MediaSource, ModelInfo, OutLine, PlanEntry, Protocol, ResumeMode, SessionMode,
+    SlashCommandInfo, SpawnSpec, Step, TurnTrigger, Usage,
 };
 
 use crate::subagents::track::{Effects, Tasks};
@@ -101,6 +101,7 @@ struct PendingGate {
     routing_id: String,
     raw_id: Value,
     choices: Vec<GateChoice>,
+    owner: GateOwner,
 }
 
 /// The ACP protocol state machine.
@@ -206,6 +207,50 @@ impl AcpProtocol {
 
     fn sid(&self) -> String {
         self.session_id.clone().unwrap_or_default()
+    }
+
+    /// Take the owner session's own ACP gates, leaving the subagents' gates pending: a subagent's
+    /// request outlives the owner's turn and its interrupt, and ends with the subagent.
+    fn take_session_gates(&mut self) -> Vec<PendingGate> {
+        let (ours, children) = std::mem::take(&mut self.gates)
+            .into_iter()
+            .partition(|g| g.owner.is_main());
+        self.gates = children;
+        ours
+    }
+
+    /// A subagent `step` ends takes its unanswered ACP requests with it: each is withdrawn
+    /// right behind the subagent's end, as the bridge's own requests are.
+    fn withdraw_ended_child_gates(&mut self, step: &mut Step) {
+        let ended: Vec<String> = step
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TaskEnded { task_id, .. } => Some(task_id.clone()),
+                _ => None,
+            })
+            .collect();
+        for task_id in ended {
+            let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gates)
+                .into_iter()
+                .partition(|g| g.owner.session.as_deref() == Some(task_id.as_str()));
+            self.gates = kept;
+            let at = step
+                .events
+                .iter()
+                .position(
+                    |e| matches!(e, AgentEvent::TaskEnded { task_id: t, .. } if *t == task_id),
+                )
+                .map_or(step.events.len(), |i| i + 1);
+            let resolved = gone.into_iter().map(|g| AgentEvent::GateResolved {
+                request_id: g.routing_id,
+                reason: Some(
+                    GateReason::new(GateReason::WITHDRAWN)
+                        .with_detail("the subagent ended without the request being answered"),
+                ),
+            });
+            step.events.splice(at..at, resolved);
+        }
     }
 
     // ── handshake ───────────────────────────────────────────────────────────
@@ -488,7 +533,7 @@ impl AcpProtocol {
             return Step::default();
         }
         let mut step = events(self.drop_queued_prompts(InputDropReason::Interrupted));
-        for g in std::mem::take(&mut self.gates) {
+        for g in self.take_session_gates() {
             step.write.push(cancelled(&g.raw_id));
             step.events.push(AgentEvent::GateResolved {
                 request_id: g.routing_id,
@@ -659,7 +704,7 @@ impl AcpProtocol {
         let mut step = Step::default();
         // A result is the CLI's own answer to the prompt, even for a turn that produced nothing.
         step.events.extend(self.acknowledge(input));
-        for g in std::mem::take(&mut self.gates) {
+        for g in self.take_session_gates() {
             step.events.push(AgentEvent::GateResolved {
                 request_id: g.routing_id,
                 reason: None,
@@ -771,12 +816,14 @@ impl AcpProtocol {
             .unwrap_or_default();
         let kind = s(&tool, "kind");
         let title = s(&tool, "title");
+        let session_id = params.get("sessionId").and_then(Value::as_str);
         // A subagent's request is named by the subagent, since a gate cannot be scoped to it.
-        let owner = params
-            .get("sessionId")
-            .and_then(Value::as_str)
+        let owner_name = session_id
             .filter(|sid| self.tasks.is_child(sid))
             .map(|sid| self.tasks.who(sid));
+        let gate_owner = session_id
+            .and_then(|sid| self.tasks.gate_owner(sid))
+            .unwrap_or_default();
         let base = if kind.is_empty() {
             title.to_string()
         } else {
@@ -794,17 +841,19 @@ impl AcpProtocol {
                 .get("rawInput")
                 .map(|r| s(r, "cwd").to_string())
                 .unwrap_or_default(),
-            explanation: match owner {
+            explanation: match owner_name {
                 Some(who) => format!("{who}: {base}"),
                 None => base,
             },
             choices: choices.clone(),
             raw_input: tool.get("rawInput").cloned().unwrap_or(Value::Null),
+            owner: gate_owner.clone(),
         };
         self.gates.push(PendingGate {
             routing_id,
             raw_id: id,
             choices,
+            owner: gate_owner,
         });
         events(vec![AgentEvent::GateRequested { gate }])
     }
@@ -1318,7 +1367,7 @@ impl Protocol for AcpProtocol {
                 raw: Value::String(line.to_string()),
             }]);
         };
-        match RpcIn::classify(&v) {
+        let mut step = match RpcIn::classify(&v) {
             Some(RpcIn::Response { id, result }) => self.on_response(&id, result),
             Some(RpcIn::Error { id, message, .. }) => self.on_error(&id, message),
             Some(RpcIn::Request { id, method, params }) => self.on_request(id, method, params),
@@ -1336,7 +1385,9 @@ impl Protocol for AcpProtocol {
                 }
             }
             _ => events(vec![AgentEvent::Unknown { raw: v }]),
-        }
+        };
+        self.withdraw_ended_child_gates(&mut step);
+        step
     }
 
     fn is_ready(&self) -> bool {

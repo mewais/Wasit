@@ -50,6 +50,7 @@ fn replayed_gates_are_inert() {
     let gate = AgentEvent::GateRequested {
         gate: GateRequest::Question {
             request_id: "g1".into(),
+            owner: Default::default(),
             questions: vec![],
         },
     };

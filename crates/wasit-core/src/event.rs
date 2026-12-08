@@ -472,6 +472,36 @@ impl GateChoice {
     }
 }
 
+/// Who owns a gate.
+///
+/// The default (no session) is the session itself: the gate ends with its turn. A sub-agent's
+/// gate names the sub-agent's native session id, and the call that spawned it when known; it
+/// stays pending until the sub-agent answers or ends. The default is left off the wire, so
+/// gates read from journals written before owners existed are the session's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub struct GateOwner {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+}
+
+impl GateOwner {
+    pub fn session(session: impl Into<String>, call_id: Option<String>) -> Self {
+        GateOwner {
+            session: Some(session.into()),
+            call_id,
+        }
+    }
+
+    /// Whether this is the default owner (the session itself), which is left off the wire.
+    pub fn is_main(&self) -> bool {
+        *self == GateOwner::default()
+    }
+}
+
 /// A request for a human decision. The agent is blocked until it is answered
 /// with [`Command::AnswerGate`](crate::Command::AnswerGate) (permission, plan, handoff: pick
 /// one of `choices`) or [`Command::AnswerQuestion`](crate::Command::AnswerQuestion).
@@ -498,18 +528,25 @@ pub enum GateRequest {
         /// Raw tool input as the CLI reported it.
         #[serde(default)]
         raw_input: serde_json::Value,
+        /// Which session raised this gate (see [`GateOwner`]).
+        #[serde(default, skip_serializing_if = "GateOwner::is_main")]
+        owner: GateOwner,
     },
     /// The agent proposes a plan and waits for approval (claude `ExitPlanMode`).
     Plan {
         request_id: String,
         summary: String,
         choices: Vec<GateChoice>,
+        #[serde(default, skip_serializing_if = "GateOwner::is_main")]
+        owner: GateOwner,
     },
     /// The agent asks the human questions (claude `AskUserQuestion`, codex
     /// `item/tool/requestUserInput`).
     Question {
         request_id: String,
         questions: Vec<QuestionPrompt>,
+        #[serde(default, skip_serializing_if = "GateOwner::is_main")]
+        owner: GateOwner,
     },
     /// One agent wants to hand work to another (agent-to-agent orchestration). Raised on the
     /// *sending* session by the orchestration layer as an external gate (not by a CLI);
@@ -531,6 +568,8 @@ pub enum GateRequest {
         #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
         details: serde_json::Value,
         choices: Vec<GateChoice>,
+        #[serde(default, skip_serializing_if = "GateOwner::is_main")]
+        owner: GateOwner,
     },
     /// An agent wants to start another agent (a worker) on demand. Raised on the *calling*
     /// session by the orchestration layer as an external gate; answered with
@@ -542,6 +581,8 @@ pub enum GateRequest {
         #[serde(flatten)]
         spawn: Box<SpawnGate>,
         choices: Vec<GateChoice>,
+        #[serde(default, skip_serializing_if = "GateOwner::is_main")]
+        owner: GateOwner,
     },
 }
 
@@ -588,6 +629,17 @@ impl GateRequest {
             | GateRequest::Question { request_id, .. }
             | GateRequest::Handoff { request_id, .. }
             | GateRequest::Spawn { request_id, .. } => request_id,
+        }
+    }
+
+    /// Who raised this gate. Empty = the owner session.
+    pub fn owner(&self) -> &GateOwner {
+        match self {
+            GateRequest::Permission { owner, .. }
+            | GateRequest::Plan { owner, .. }
+            | GateRequest::Question { owner, .. }
+            | GateRequest::Handoff { owner, .. }
+            | GateRequest::Spawn { owner, .. } => owner,
         }
     }
 
@@ -1339,6 +1391,29 @@ impl AgentEvent {
 mod tests {
     use super::*;
 
+    /// A gate without an owner (journals written before owners existed) is the session's, and
+    /// the session's own gates keep that old shape on the wire; a sub-agent's names it.
+    #[test]
+    fn gate_owner_wire_shape_and_back_compat() {
+        let old = serde_json::json!({"gate_type": "question", "request_id": "q1", "questions": []});
+        let gate: GateRequest = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(gate.owner(), &GateOwner::default());
+        assert_eq!(serde_json::to_value(&gate).unwrap(), old);
+
+        let child = GateRequest::Question {
+            request_id: "q2".into(),
+            questions: vec![],
+            owner: GateOwner::session("ses_child", Some("call_1".into())),
+        };
+        let v = serde_json::to_value(&child).unwrap();
+        assert_eq!(
+            v["owner"],
+            serde_json::json!({"session": "ses_child", "call_id": "call_1"})
+        );
+        let back: GateRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(back, child);
+    }
+
     /// The serde shapes of what the agent says about turns, tasks and subagents are persisted
     /// and sent over the control protocol: pinned.
     #[test]
@@ -1555,6 +1630,7 @@ mod tests {
                 "Allow once",
                 GateChoiceKind::AllowOnce,
             )],
+            owner: GateOwner::default(),
         };
         let v = serde_json::to_value(&g).unwrap();
         assert_eq!(v["gate_type"], "spawn");

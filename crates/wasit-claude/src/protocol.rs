@@ -61,10 +61,10 @@ use wasit_core::content::{path_reference_text, COMMON_IMAGE_MIMES};
 use wasit_core::wire::{opt_s, s, u};
 use wasit_core::{
     AgentEvent, Attachment, BackgroundTask, ChoiceText, Command, CompactionInfo, ContentPart,
-    DriverError, Encoded, EndReason, GateChoice, GateChoiceKind, GateRequest, InputDropReason,
-    InputId, McpServerInfo, MediaSource, ModelInfo, ModelUsage, OutLine, Protocol, QuestionAnswer,
-    QuestionOption, QuestionPrompt, RateLimitInfo, Scope, SlashCommandInfo, SpawnSpec, Step,
-    TaskInfo, TaskUsage, TurnOrigin, TurnTrigger, Usage,
+    DriverError, Encoded, EndReason, GateChoice, GateChoiceKind, GateOwner, GateRequest,
+    InputDropReason, InputId, McpServerInfo, MediaSource, ModelInfo, ModelUsage, OutLine, Protocol,
+    QuestionAnswer, QuestionOption, QuestionPrompt, RateLimitInfo, Scope, SlashCommandInfo,
+    SpawnSpec, Step, TaskInfo, TaskUsage, TurnOrigin, TurnTrigger, Usage,
 };
 
 /// What a pending gate needs to encode its answer.
@@ -1365,6 +1365,7 @@ fn tool_gate(id: &str, req: &Value) -> (GateRequest, GateKind) {
                 GateRequest::Question {
                     request_id: id.to_string(),
                     questions,
+                    owner: GateOwner::default(),
                 },
                 GateKind::Question { input },
             )
@@ -1378,6 +1379,7 @@ fn tool_gate(id: &str, req: &Value) -> (GateRequest, GateKind) {
                         .or_else(|| opt_s(&input, "content"))
                         .unwrap_or_default(),
                     choices,
+                    owner: GateOwner::default(),
                 },
                 GateKind::Tool { input, answers },
             )
@@ -1399,6 +1401,7 @@ fn tool_gate(id: &str, req: &Value) -> (GateRequest, GateKind) {
                     .unwrap_or_default(),
                 choices,
                 raw_input: input.clone(),
+                owner: GateOwner::default(),
             };
             (gate, GateKind::Tool { input, answers })
         }
@@ -1553,6 +1556,7 @@ fn elicitation_gate(id: &str, req: &Value) -> (GateRequest, GateKind) {
         explanation: message,
         choices: pairs.iter().map(|(c, _)| c.clone()).collect(),
         raw_input: Value::Null,
+        owner: GateOwner::default(),
     };
     let answers = pairs.into_iter().map(|(c, v)| (c.id, v)).collect();
     (gate, GateKind::Elicitation { answers })

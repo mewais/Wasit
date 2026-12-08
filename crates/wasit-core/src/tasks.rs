@@ -238,7 +238,15 @@ pub fn apply(tasks: &mut Vec<TaskInfo>, event: &AgentEvent, t: u64) -> Backgroun
 
 /// The turn ended: tasks that do not run in the background end with it.
 pub fn end_foreground(tasks: &mut [TaskInfo], t: u64) {
-    for task in tasks.iter_mut().filter(|x| x.running && !x.background) {
+    end_foreground_except(tasks, t, |_| false);
+}
+
+/// [`end_foreground`], leaving running the foreground tasks `keep` picks.
+pub fn end_foreground_except(tasks: &mut [TaskInfo], t: u64, keep: impl Fn(&TaskInfo) -> bool) {
+    for task in tasks
+        .iter_mut()
+        .filter(|x| x.running && !x.background && !keep(x))
+    {
         task.running = false;
         task.status.get_or_insert_with(|| TURN_ENDED.to_string());
         task.ended_at_ms = Some(t);

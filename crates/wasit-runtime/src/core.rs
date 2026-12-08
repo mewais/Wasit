@@ -52,8 +52,8 @@ use wasit_control::TraceId;
 use wasit_core::tasks::{self, BackgroundChange};
 use wasit_core::{
     AgentEvent, Command, DriverCapabilities, DriverDescriptor, DriverError, Encoded, GateReason,
-    InputDropReason, InputId, LocalShellOrigin, Protocol, ResumeMode, SavesConversation, Scope,
-    SpawnSpec, Step, TaskOutcome, TurnBinding,
+    GateRequest, InputDropReason, InputId, LocalShellOrigin, Protocol, ResumeMode,
+    SavesConversation, Scope, SpawnSpec, Step, TaskOutcome, TurnBinding,
 };
 use wasit_shim::{Kind, Record};
 
@@ -486,6 +486,13 @@ fn binding_word(binding: Option<&TurnBinding>) -> &'static str {
     }
 }
 
+/// Whether a CLI gate belongs to the session's own turn (no owner named) rather than to one of
+/// its sub-agents, whose gates live until the sub-agent answers or ends (the driver resolves
+/// them then), not until the parent's turn does.
+fn owned_by_turn(gate: &GateRequest) -> bool {
+    gate.owner().session.is_none()
+}
+
 /// What the user is told when an answer arrives after its gate was withdrawn: the reason's
 /// detail for people, else its code.
 fn not_delivered_message(reason: &GateReason) -> String {
@@ -784,6 +791,15 @@ impl NativeIdKey {
 
 /// The tool call that started subagent `call_id` returned. For a subagent the agent reports a
 /// task for, that is not its end (a backgrounded one returns at once): the task's end is.
+/// Whether `task` is a sub-agent's: it names a sub-agent type, or a known sub-agent links to it.
+fn is_subagent_task(task: &wasit_core::TaskInfo, subagents: &[SubagentInfo]) -> bool {
+    task.subagent_type.is_some()
+        || subagents.iter().any(|a| {
+            task.call_id.as_deref() == Some(a.call_id.as_str())
+                || a.task_id.as_deref() == Some(task.task_id.as_str())
+        })
+}
+
 fn finish_subagent_call(subagents: &mut [SubagentInfo], call_id: &str, ok: bool, t: u64) {
     if let Some(a) = subagents.iter_mut().find(|a| a.call_id == call_id) {
         if a.task_id.is_none() {
@@ -1956,12 +1972,7 @@ impl Core {
     /// Whether a task outlives the turn that started it and so is lost with its process: a
     /// background task, or a sub-agent (one the tool call of a subagent spawned).
     fn outlives_its_turn(&self, task: &wasit_core::TaskInfo) -> bool {
-        task.background
-            || task.subagent_type.is_some()
-            || self.snap.subagents.iter().any(|a| {
-                task.call_id.as_deref() == Some(a.call_id.as_str())
-                    || a.task_id.as_deref() == Some(task.task_id.as_str())
-            })
+        task.background || is_subagent_task(task, &self.snap.subagents)
     }
 
     /// The `TaskEnded` events that close, as [`TaskOutcome::Lost`], the sub-agent and background
@@ -2179,10 +2190,11 @@ impl Core {
             } => {
                 s.turn = None;
                 self.interrupt_applied = false;
-                // CLI gates end with the turn; external gates are owned by someone else.
+                // CLI gates of the turn end with it; external and sub-agent gates stay.
                 let external = &self.external;
-                s.pending_gates
-                    .retain(|g| external.contains_key(g.gate.request_id()));
+                s.pending_gates.retain(|g| {
+                    external.contains_key(g.gate.request_id()) || !owned_by_turn(&g.gate)
+                });
                 s.turns_completed += 1;
                 if *usage != Default::default() {
                     s.usage = usage.clone();
@@ -2195,7 +2207,18 @@ impl Core {
                 }
                 // Work that is not in the background cannot outlive its turn; background tasks
                 // go on (that is what makes the session `working` without a turn).
-                tasks::end_foreground(&mut s.tasks, t);
+                if *was_interrupted {
+                    // An interrupt stops the session's own turn, not necessarily a foreground
+                    // sub-agent it was waiting on (Kilo aborts the owner session only), and no
+                    // recording shows the agent ending one: it runs until the agent says it
+                    // ended, or is lost with the process.
+                    let subagents = &s.subagents;
+                    tasks::end_foreground_except(&mut s.tasks, t, |x| {
+                        is_subagent_task(x, subagents)
+                    });
+                } else {
+                    tasks::end_foreground(&mut s.tasks, t);
+                }
                 for a in s.subagents.iter_mut().filter(|a| a.running) {
                     if a.task_id.is_none() {
                         // An agent that reports no task for it: the turn's end is the only end.
@@ -3191,6 +3214,7 @@ mod tests {
         assert_eq!(live.snapshot().phase, Phase::Starting);
         let gate = wasit_core::GateRequest::Handoff {
             request_id: "x1".into(),
+            owner: wasit_core::GateOwner::default(),
             task_id: "t1".into(),
             from: "h/a".into(),
             to: "h/b".into(),
@@ -3236,6 +3260,7 @@ mod tests {
         };
         let handoff = |rid: &str| wasit_core::GateRequest::Handoff {
             request_id: rid.into(),
+            owner: wasit_core::GateOwner::default(),
             task_id: "t1".into(),
             from: "h/a".into(),
             to: "h/b".into(),
@@ -3523,6 +3548,7 @@ mod tests {
                 "Allow",
                 wasit_core::GateChoiceKind::AllowOnce,
             )],
+            owner: wasit_core::GateOwner::default(),
         }
     }
 
@@ -3590,6 +3616,23 @@ mod tests {
 
     const RESULT_INTERRUPTED: &str =
         r#"{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1}"#;
+
+    fn pending_gate(id: &str, owner: wasit_core::GateOwner) -> PendingGate {
+        PendingGate {
+            gate: wasit_core::GateRequest::Permission {
+                request_id: id.into(),
+                tool_name: "Bash".into(),
+                command: "echo".into(),
+                cwd: String::new(),
+                explanation: String::new(),
+                choices: Vec::new(),
+                raw_input: serde_json::Value::Null,
+                owner,
+            },
+            raised_at_ms: 0,
+            cursor: 0,
+        }
+    }
 
     /// The interrupt resolves the turn's gate in its own step: right behind the `input` event
     /// of the interrupt, before anything the CLI says about it and before the turn completes.
@@ -3831,6 +3874,117 @@ mod tests {
         sim.feed(Kind::Out, json!(RESULT_OK));
         assert!(gate_trace(&sim).iter().all(|t| !t.starts_with("resolved")));
         sim.assert_replay_exact();
+    }
+
+    #[test]
+    fn parent_gates_cleared_at_parent_turn_end() {
+        let mut sim = sim_in_a_turn();
+        sim.core.snap.pending_gates.push(pending_gate(
+            "parent_gate",
+            wasit_core::GateOwner::default(),
+        ));
+        sim.feed(Kind::Out, json!(RESULT_OK));
+        assert!(
+            !sim.core
+                .snapshot()
+                .pending_gates
+                .iter()
+                .any(|g| g.gate.request_id() == "parent_gate"),
+            "parent gate should end with the parent turn"
+        );
+    }
+
+    #[test]
+    fn child_gate_survives_parent_turn_end() {
+        let mut sim = sim_in_a_turn();
+        sim.core.snap.pending_gates.push(pending_gate(
+            "child_gate",
+            wasit_core::GateOwner::session("ses_child", Some("call_child".into())),
+        ));
+        sim.feed(Kind::Out, json!(RESULT_OK));
+        assert!(
+            sim.core
+                .snapshot()
+                .pending_gates
+                .iter()
+                .any(|g| g.gate.request_id() == "child_gate"),
+            "child gate must stay pending after the parent's turn ends"
+        );
+    }
+
+    #[test]
+    fn child_gate_survives_parent_interrupt() {
+        let mut sim = sim_in_a_turn();
+        sim.core.snap.pending_gates.push(pending_gate(
+            "child_gate",
+            wasit_core::GateOwner::session("ses_child", Some("call_child".into())),
+        ));
+        sim.command(Command::Interrupt);
+        sim.feed(Kind::Out, json!(RESULT_INTERRUPTED));
+        let snap = sim.core.snapshot();
+        assert!(snap.last_turn.as_ref().is_some_and(|l| l.was_interrupted));
+        assert!(
+            snap.pending_gates
+                .iter()
+                .any(|g| g.gate.request_id() == "child_gate"),
+            "a sub-agent's gate is not the parent's to clear on interrupt"
+        );
+    }
+
+    /// A foreground sub-agent's task, as an agent reports it.
+    fn fg_subagent_started() -> AgentEvent {
+        AgentEvent::TaskStarted {
+            task_id: "ses_child".into(),
+            kind: "subagent".into(),
+            call_id: Some("call_child".into()),
+            description: "child".into(),
+            subagent_type: Some("general".into()),
+            background: false,
+            run_id: None,
+        }
+    }
+
+    fn task_running(sim: &Sim, id: &str) -> bool {
+        sim.core
+            .snapshot()
+            .tasks
+            .iter()
+            .any(|x| x.task_id == id && x.running)
+    }
+
+    /// Interrupting the parent does not invent the end of a foreground sub-agent (no recording
+    /// shows the agent ending one); the agent's own end does end it.
+    #[test]
+    fn a_parent_interrupt_leaves_a_foreground_subagent_running_until_it_ends() {
+        let mut sim = sim_in_a_turn();
+        sim.core.reduce(&fg_subagent_started(), 0, 1, false);
+        assert!(task_running(&sim, "ses_child"));
+        sim.command(Command::Interrupt);
+        sim.feed(Kind::Out, json!(RESULT_INTERRUPTED));
+        assert!(sim.core.snapshot().turn.is_none());
+        assert!(
+            task_running(&sim, "ses_child"),
+            "the interrupt did not end it"
+        );
+        let ended = AgentEvent::TaskEnded {
+            task_id: "ses_child".into(),
+            call_id: Some("call_child".into()),
+            status: "stopped".into(),
+            ok: false,
+            summary: None,
+            usage: None,
+        };
+        sim.core.reduce(&ended, 0, 2, false);
+        assert!(!task_running(&sim, "ses_child"));
+    }
+
+    /// A turn that ends normally still ends the foreground work it ran.
+    #[test]
+    fn a_normal_turn_end_still_ends_a_foreground_subagent() {
+        let mut sim = sim_in_a_turn();
+        sim.core.reduce(&fg_subagent_started(), 0, 1, false);
+        sim.feed(Kind::Out, json!(RESULT_OK));
+        assert!(!task_running(&sim, "ses_child"));
     }
 
     /// The process ending still resolves a bound gate with the runtime's process reasons.

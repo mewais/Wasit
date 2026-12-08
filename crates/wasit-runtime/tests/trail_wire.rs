@@ -716,6 +716,7 @@ async fn content_never_reaches_the_trail(driver: &str) {
         GateRequest::Question {
             request_id,
             questions,
+            ..
         } => Command::AnswerQuestion {
             request_id: request_id.clone(),
             answer: QuestionAnswer {

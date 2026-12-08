@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::Value;
 use wasit_core::{
-    Command, GateChoice, GateChoiceKind, GateDecision, GateReason, GateRequest, TurnBinding,
+    Command, GateChoice, GateChoiceKind, GateDecision, GateOwner, GateReason, GateRequest,
+    TurnBinding,
 };
 use wasit_diag::{Code, Ident, SinkConfig};
 use wasit_fake_cli::scenario::Scenario;
@@ -34,6 +35,7 @@ fn handoff(rid: &str) -> GateRequest {
             "Allow once",
             GateChoiceKind::AllowOnce,
         )],
+        owner: GateOwner::default(),
     }
 }
 

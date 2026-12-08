@@ -52,9 +52,9 @@ use wasit_core::wire::{
 };
 use wasit_core::{
     AgentEvent, Attachment, Command, CompactionInfo, ContentPart, DriverError, Encoded, EndReason,
-    GateChoice, GateChoiceKind, GateRequest, InputDropReason, InputId, MediaSource, ModelInfo,
-    OutLine, PlanEntry, Protocol, QuestionAnswer, QuestionOption, QuestionPrompt, ResumeMode,
-    SessionMode, SlashCommandInfo, SpawnSpec, Step, Usage,
+    GateChoice, GateChoiceKind, GateOwner, GateRequest, InputDropReason, InputId, MediaSource,
+    ModelInfo, OutLine, PlanEntry, Protocol, QuestionAnswer, QuestionOption, QuestionPrompt,
+    ResumeMode, SessionMode, SlashCommandInfo, SpawnSpec, Step, Usage,
 };
 
 /// `protocol_options` key holding skill roots (a JSON array of absolute
@@ -1605,6 +1605,7 @@ fn build_gate(
                     .and_then(Value::as_array)
                     .map(|a| a.iter().map(user_input_question).collect())
                     .unwrap_or_default(),
+                owner: GateOwner::default(),
             },
             vec![],
         ),
@@ -1632,6 +1633,7 @@ fn build_gate(
                     explanation: message,
                     choices: pairs.into_iter().map(|(c, _)| c).collect(),
                     raw_input: params.clone(),
+                    owner: GateOwner::default(),
                 },
                 answers,
             )
@@ -1676,6 +1678,7 @@ fn build_gate(
                     explanation: s(params, "reason").to_string(),
                     choices: pairs.iter().map(|(c, _)| c.clone()).collect(),
                     raw_input: params.clone(),
+                    owner: GateOwner::default(),
                 },
                 pairs.into_iter().map(|(c, r)| (c.id, r)).collect(),
             )

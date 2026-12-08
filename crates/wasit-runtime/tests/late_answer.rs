@@ -14,6 +14,7 @@ use wasit_runtime::wire::{CommandError, CommandStatus, NoticeCode, SessionEventK
 fn handoff(rid: &str) -> GateRequest {
     GateRequest::Handoff {
         request_id: rid.into(),
+        owner: wasit_core::GateOwner::default(),
         task_id: "task-1".into(),
         from: "h1/orchestrator".into(),
         to: "h2/worker".into(),

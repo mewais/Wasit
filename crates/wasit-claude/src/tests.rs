@@ -407,7 +407,8 @@ fn question_and_plan_and_elicitation_gates() {
                         wasit_core::GateChoiceKind::Cancel
                     )
                     .with_text(wasit_core::ChoiceText::Optional),
-                ]
+                ],
+                owner: wasit_core::GateOwner::default(),
             }
         }
     );
