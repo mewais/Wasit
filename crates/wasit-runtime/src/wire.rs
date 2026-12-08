@@ -1467,6 +1467,8 @@ pub enum CommandError {
     NotRunning { reason: String },
     #[error("rejected: {reason}")]
     Rejected { reason: String },
+    #[error("invalid: {reason}")]
+    Invalid { reason: String },
     #[error("the command was not applied in time")]
     Timeout,
     #[error("the session is busy; try again")]
@@ -1500,6 +1502,7 @@ impl CommandError {
             CommandError::Unsupported { .. } => codes::UNSUPPORTED,
             CommandError::NotRunning { .. } => codes::NOT_RUNNING,
             CommandError::Rejected { .. } => codes::REJECTED,
+            CommandError::Invalid { .. } => wasit_control::codes::INVALID_PARAMS,
             CommandError::Timeout => wasit_control::codes::TIMEOUT,
             CommandError::Busy => codes::BUSY,
             CommandError::SessionNotFound { .. } => codes::SESSION_NOT_FOUND,

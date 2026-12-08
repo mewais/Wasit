@@ -1378,6 +1378,16 @@ impl Actor {
             return;
         }
         if let Command::RunShell { line, timeout_ms } = command {
+            if line.trim().is_empty() {
+                self.refuse(
+                    &intent,
+                    reply,
+                    CommandError::Invalid {
+                        reason: "the command is empty".into(),
+                    },
+                );
+                return;
+            }
             if self.shell.is_some() {
                 self.refuse(&intent, reply, CommandError::Busy);
                 return;
