@@ -19,11 +19,11 @@ mod fixture_tests;
 #[cfg(test)]
 mod tests;
 
+pub use crate::{HostId, SessionId};
 pub use effective::{
     Contribution, EffectiveConfig, EffectiveItem, IgnoredOverride, ItemState, Provenance,
 };
 pub use layer::{
-    AutomaticItem, HostId, ItemOverride, ItemValue, LayerScope, OverrideAction, OverrideLayer,
-    SessionId,
+    AutomaticItem, ItemOverride, ItemValue, LayerScope, OverrideAction, OverrideLayer,
 };
 pub use merge::merge;

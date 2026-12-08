@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
+pub use wasit_core::{HostId, SessionId};
+
 /// The protocol version this crate speaks.
 pub const PROTOCOL: ProtocolVersion = ProtocolVersion { major: 1, minor: 0 };
 
@@ -27,39 +29,6 @@ pub struct ProtocolVersion {
 impl fmt::Display for ProtocolVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}", self.major, self.minor)
-    }
-}
-
-/// Identifies a machine that hosts sessions (and runs a daemon).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(transparent)]
-pub struct HostId(pub String);
-
-impl HostId {
-    pub fn new(s: impl Into<String>) -> Self {
-        HostId(s.into())
-    }
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for HostId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<&str> for HostId {
-    fn from(s: &str) -> Self {
-        HostId(s.to_owned())
-    }
-}
-
-impl From<String> for HostId {
-    fn from(s: String) -> Self {
-        HostId(s)
     }
 }
 

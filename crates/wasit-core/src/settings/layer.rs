@@ -5,25 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ConfigItemKind, McpTransport};
 use crate::descriptor::DriverId;
-
-/// Identifies a machine that hosts sessions. Serializes as the bare string, like the
-/// `HostId` the control plane uses, so `LayerScope` JSON is unchanged by the move.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(transparent)]
-pub struct HostId(pub String);
-
-impl HostId {
-    pub fn new(s: impl Into<String>) -> Self {
-        HostId(s.into())
-    }
-}
-
-/// A session id (bare string on the wire, like the runtime's `SessionId`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-#[serde(transparent)]
-pub struct SessionId(pub String);
+use crate::{HostId, SessionId};
 
 /// Where an override layer applies.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

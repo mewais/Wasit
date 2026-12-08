@@ -26,6 +26,7 @@ mod descriptor;
 mod discovery;
 mod event;
 mod history;
+pub mod ids;
 mod protocol;
 pub mod settings;
 mod spec;
@@ -60,6 +61,7 @@ pub use history::{
     FileProblem, HistoryDelivery, HistoryFailure, HistoryLimits, HistoryParse, HistoryParser,
     HistoryReport,
 };
+pub use ids::{HostId, SessionId};
 pub use protocol::{Command, DriverError, Encoded, InputId, OutLine, Protocol, ShellContext, Step};
 pub use spec::{GeneratedFile, ResumeMode, SpawnSpec};
 pub use tasks::TaskInfo;

@@ -7,11 +7,12 @@ description = "Wasit control protocol: wire types, framing, client, server, link
 
 [features]
 # TypeScript definitions of the wire types (ts-rs), for GUI clients.
-ts = ["dep:ts-rs"]
+ts = ["dep:ts-rs", "wasit-core/ts"]
 
 [dependencies]
 wasit-process = { path = "../wasit-process" }
 wasit-diag = { path = "../wasit-diag", default-features = false }
+wasit-core = { path = "../wasit-core" }
 ts-rs = { version = "12", optional = true, features = ["serde-json-impl", "no-serde-warnings"] }
 tokio = { workspace = true }
 serde = { workspace = true }
