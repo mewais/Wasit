@@ -1,8 +1,9 @@
 use super::*;
 use serde_json::json;
 use wasit_core::{
-    AgentEvent, Command, ContentPart, Encoded, EndReason, GateDecision, GateRequest, InputId,
-    McpServerConfig, McpTransport, PluginRef, QuestionAnswer, SkillRef, Step, TurnTrigger, Usage,
+    AgentEvent, Command, ContentPart, DriverError, Encoded, EndReason, GateDecision, GateRequest,
+    InputId, McpServerConfig, McpTransport, PluginRef, QuestionAnswer, SkillRef, Step, TurnTrigger,
+    Usage,
 };
 
 /// `system/init`, printed at the start of every turn.
@@ -477,7 +478,24 @@ fn interrupt_declines_gates_then_interrupts_and_marks_cancel() {
         }
     ));
     // Idle interrupt: nothing to do.
-    assert!(sent(p.encode(InputId(114), Command::Interrupt)).is_empty());
+    assert!(matches!(
+        p.encode(InputId(114), Command::Interrupt),
+        Err(DriverError::NotRunning { reason }) if reason.contains("nothing to interrupt")
+    ));
+}
+
+#[test]
+fn can_interrupt_tracks_driver_turn() {
+    let (mut p, _) = ready();
+    assert_eq!(p.can_interrupt(), Some(false));
+
+    p.on_line(TURN_INIT);
+    assert_eq!(p.can_interrupt(), Some(true));
+
+    p.on_line(
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","num_turns":1}"#,
+    );
+    assert_eq!(p.can_interrupt(), Some(false));
 }
 
 #[test]
@@ -1797,9 +1815,11 @@ fn interrupt_stops_the_turn_or_else_the_background_tasks_and_stop_task_one_task(
         ),
         Err(wasit_core::DriverError::NotFound { .. })
     ));
-    assert!(sent(p.encode(InputId(13), Command::Interrupt))
-        .write
-        .is_empty());
+    // Nothing left to stop: the interrupt is refused as not applicable, not reported sent.
+    assert!(matches!(
+        p.encode(InputId(13), Command::Interrupt),
+        Err(wasit_core::DriverError::NotRunning { .. })
+    ));
 }
 
 #[test]

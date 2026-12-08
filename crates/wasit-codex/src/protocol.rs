@@ -546,6 +546,13 @@ impl CodexProtocol {
             .collect()
     }
 
+    fn can_interrupt_now(&self) -> bool {
+        !self.queue.is_empty()
+            || !self.gates.is_empty()
+            || self.active_turn.is_some()
+            || self.turn_pending
+    }
+
     fn interrupt(&mut self) -> Step {
         let mut step = events(self.drop_queued_prompts(InputDropReason::Interrupted));
         for g in std::mem::take(&mut self.gates) {
@@ -1523,9 +1530,18 @@ impl Protocol for CodexProtocol {
         self.phase == Phase::Ready
     }
 
+    fn can_interrupt(&self) -> Option<bool> {
+        Some(self.can_interrupt_now())
+    }
+
     fn encode(&mut self, input: InputId, cmd: Command) -> Result<Encoded, DriverError> {
         if self.phase == Phase::Closed {
             return Err(DriverError::Shutdown);
+        }
+        if matches!(cmd, Command::Interrupt) && !self.can_interrupt_now() {
+            return Err(DriverError::NotRunning {
+                reason: "nothing to interrupt".into(),
+            });
         }
         if matches!(cmd, Command::Interrupt) && self.phase != Phase::Ready {
             // Nothing is running yet: what the interrupt clears is the queued prompts.

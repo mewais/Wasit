@@ -352,6 +352,7 @@ pub(crate) fn blank_snapshot(
         pending_gates: Vec::new(),
         turn: None,
         last_turn: None,
+        can_interrupt: false,
         turns_completed: 0,
         usage: Default::default(),
         usage_by_model: Default::default(),
@@ -1548,6 +1549,7 @@ impl Core {
             Err(DriverError::Unsupported { operation }) => {
                 (CommandStatus::Unsupported { operation }, None)
             }
+            Err(DriverError::NotRunning { reason }) => (CommandStatus::NotRunning { reason }, None),
             Err(DriverError::Shutdown) => (
                 CommandStatus::NotRunning {
                     reason: "the session is shutting down".into(),
@@ -2376,6 +2378,22 @@ impl Core {
             }
             None => {}
         }
+
+        self.refresh_can_interrupt();
+    }
+
+    fn refresh_can_interrupt(&mut self) {
+        let from_driver = match &self.gen {
+            Gen::Running(p) => p.can_interrupt(),
+            _ => None,
+        };
+        let fallback = self.default_can_interrupt();
+        self.snap.can_interrupt = from_driver.unwrap_or(fallback);
+    }
+
+    fn default_can_interrupt(&self) -> bool {
+        self.snap.capabilities.interrupt
+            && (self.snap.turn.is_some() || self.snap.background_running > 0)
     }
 
     fn clear_live_state(&mut self, t: u64) {
@@ -3092,6 +3110,60 @@ mod tests {
             live.owed().collect::<Vec<_>>()
         );
         assert!(events.windows(2).all(|w| w[0].cursor < w[1].cursor));
+    }
+
+    #[test]
+    fn interrupt_when_idle_is_refused_not_sent() {
+        let mut core = Core::new(wasit_claude::descriptor(), &meta());
+        let mut j = J::new();
+
+        let feed = |core: &mut Core, j: &mut J, kind, data: serde_json::Value| {
+            let rec = j.push(kind, data);
+            core.apply(&rec)
+        };
+
+        feed(
+            &mut core,
+            &mut j,
+            Kind::Spawned,
+            json!({"pid": 7, "argv": ["claude"]}),
+        );
+        feed(
+            &mut core,
+            &mut j,
+            Kind::Note,
+            RuntimeNote::Start {
+                spec: Box::new(SpawnSpec::default()),
+                trace: None,
+                earlier: None,
+            }
+            .to_value(),
+        );
+        feed(&mut core, &mut j, Kind::Out, json!(INIT_OK));
+
+        let out = feed(
+            &mut core,
+            &mut j,
+            Kind::Note,
+            RuntimeNote::Command {
+                token: "tok".into(),
+                command: Command::Interrupt,
+                trace: None,
+            }
+            .to_value(),
+        );
+
+        assert!(out.writes.is_empty());
+        assert!(matches!(
+            out.resolved.as_slice(),
+            [(t, CommandStatus::NotRunning { reason })]
+                if t == "tok" && reason.contains("nothing to interrupt")
+        ));
+        let last = out.events.last().unwrap();
+        let SessionEventKind::Input { status, .. } = &last.kind else {
+            panic!("unexpected event: {last:?}");
+        };
+        assert!(matches!(status, CommandStatus::NotRunning { .. }));
     }
 
     /// A gate raised from outside (a handoff) while the CLI is still starting needs the human

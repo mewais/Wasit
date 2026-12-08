@@ -29,6 +29,14 @@ fn ready() -> AcpProtocol {
     p
 }
 
+fn ready_with_bridge() -> AcpProtocol {
+    let mut p = AcpProtocol::with_bridge("wasit-kilo");
+    p.start(&SpawnSpec::default());
+    p.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}}}"#);
+    p.on_line(SESSION_NEW);
+    p
+}
+
 #[test]
 fn handshake_applies_launch_model_and_mode_then_first_prompt() {
     let mut p = AcpProtocol::new("wasit-kilo");
@@ -423,6 +431,48 @@ fn render_config_env_json_per_flavor() {
         &mut spec,
     );
     assert_eq!(u[0].item, "extra_instructions");
+}
+
+#[test]
+fn can_interrupt_tracks_driver_turn() {
+    let mut p = ready();
+    assert_eq!(p.can_interrupt(), Some(false));
+
+    sent(p.encode(InputId(150), Command::prompt("go")));
+    assert_eq!(p.can_interrupt(), Some(true));
+
+    p.on_line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"complete"}}"#);
+    assert_eq!(p.can_interrupt(), Some(false));
+}
+
+#[test]
+fn interrupted_flag_does_not_leak_into_next_turn() {
+    // An interrupt during a prompt turn marks it interrupted; that turn ends on the prompt's
+    // result, which must clear the mark so a later turn the CLI starts by itself is not
+    // reported as interrupted.
+    let mut p = ready_with_bridge();
+    sent(p.encode(InputId(150), Command::prompt("go")));
+    sent(p.encode(InputId(151), Command::Interrupt));
+    p.on_line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#);
+
+    let busy = r#"{"jsonrpc":"2.0","method":"_wasit/kilo","params":{"kind":"session.status","session":"ses_1","status":"busy"}}"#;
+    let idle = r#"{"jsonrpc":"2.0","method":"_wasit/kilo","params":{"kind":"session.idle","session":"ses_1"}}"#;
+    let ev = p.on_line(busy).events;
+    assert!(
+        matches!(ev.first(), Some(AgentEvent::TurnStarted { .. })),
+        "{ev:?}"
+    );
+    let ev = p.on_line(idle).events;
+    assert!(
+        matches!(
+            ev.first(),
+            Some(AgentEvent::TurnCompleted {
+                was_interrupted: false,
+                ..
+            })
+        ),
+        "{ev:?}"
+    );
 }
 
 #[test]

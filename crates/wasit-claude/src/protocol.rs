@@ -561,6 +561,14 @@ impl ClaudeProtocol {
         )
     }
 
+    fn can_interrupt_now(&self) -> bool {
+        !self.queue.is_empty()
+            || !self.gates.is_empty()
+            || self.turn_running()
+            || self.prompt_blocked()
+            || self.tasks.iter().any(|t| t.running && t.background)
+    }
+
     /// Interrupt: drop prompts that never started, decline pending gates, ask claude to drop
     /// the messages it holds but has not started, then stop what runs: the turn when one is
     /// running (a turn the CLI started by itself too; background tasks are left alone, as the
@@ -1168,9 +1176,18 @@ impl Protocol for ClaudeProtocol {
         self.phase == Phase::Ready
     }
 
+    fn can_interrupt(&self) -> Option<bool> {
+        Some(self.can_interrupt_now())
+    }
+
     fn encode(&mut self, input: InputId, cmd: Command) -> Result<Encoded, DriverError> {
         if self.phase == Phase::Closed {
             return Err(DriverError::Shutdown);
+        }
+        if matches!(cmd, Command::Interrupt) && !self.can_interrupt_now() {
+            return Err(DriverError::NotRunning {
+                reason: "nothing to interrupt".into(),
+            });
         }
         if matches!(cmd, Command::Interrupt) && self.phase != Phase::Ready {
             // Nothing is running yet: what the interrupt clears is the queued prompts.

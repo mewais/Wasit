@@ -13,8 +13,8 @@ use std::collections::{HashMap, VecDeque};
 use serde_json::{json, Value};
 use wasit_core::wire::rpc_notification;
 use wasit_core::{
-    AgentEvent, Command, Encoded, GateChoiceKind, GateDecision, GateRequest, InputId, Protocol,
-    SpawnSpec, Step, TurnTrigger,
+    AgentEvent, Command, DriverError, Encoded, GateChoiceKind, GateDecision, GateRequest, InputId,
+    Protocol, SpawnSpec, Step, TurnTrigger,
 };
 
 use super::{jobs_note, Tracker, METHOD};
@@ -84,6 +84,8 @@ pub(super) struct Run {
     pub writes: Vec<Value>,
     /// The params of every control line the protocol wrote (the bridge's commands).
     pub controls: Vec<Value>,
+    /// Commands the protocol refused as not applicable (`DriverError::NotRunning`), by reason.
+    pub refused: Vec<String>,
 }
 
 /// The first process of a recording: its label, and when the next one starts (if it does).
@@ -304,6 +306,7 @@ impl Feeder {
                 match self.p.encode(InputId(self.input), cmd) {
                     Ok(Encoded::Sent(step)) => self.apply(step),
                     Ok(Encoded::Queued) => {}
+                    Err(DriverError::NotRunning { reason }) => self.run.refused.push(reason),
                     Err(e) => panic!("command refused: {e:?}"),
                 }
             }
@@ -342,6 +345,7 @@ pub(super) fn run(scenario: &str, opts: Opts) -> Run {
             events: Vec::new(),
             writes: Vec::new(),
             controls: Vec::new(),
+            refused: Vec::new(),
         },
         input: 0,
         opts,
@@ -806,10 +810,16 @@ fn an_interrupt_with_no_turn_sends_nothing_and_the_background_child_runs_on() {
     // In the recording the owner's turn is over and its background child is running. With no
     // turn there is nothing to interrupt: no abort goes out (neither the parent's nor the tree's),
     // and the child is not stopped; it completes on its own, as it does without the interrupt.
+    // The driver says so: the interrupt is refused as not applicable rather than reported sent.
     let child = child_ids("bg")[0].clone();
     let mut opts = prompt_only();
     opts.commands.push((5500, Command::Interrupt));
     let r = run("bg", opts);
+    assert_eq!(
+        r.refused,
+        ["nothing to interrupt"],
+        "the interrupt is refused, not sent"
+    );
     assert!(
         r.controls.is_empty(),
         "no turn, no control line: {:?}",

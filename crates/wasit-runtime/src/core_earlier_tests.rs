@@ -221,7 +221,7 @@ fn a_replayed_conversation_is_history_and_changes_no_live_state() {
         first,
         &AgentEvent::UserMessage {
             text: "hello".into(),
-            native_id: None,
+            native_id: Some("01a1ebde-431f-7ae1-ac13-f7768c6609ee".into()),
         }
     );
     assert!(

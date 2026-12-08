@@ -438,6 +438,7 @@ impl AcpProtocol {
 
     fn prompt(&mut self, input: InputId, text: &str, attachments: &[Attachment]) -> Step {
         self.prompt_active = true;
+        self.turn_interrupted = false;
         self.awaiting_ack = Some(input);
         self.cancel_sent = false;
         let blocks = prompt_blocks(text, attachments, self.prompt_image, self.prompt_embedded);
@@ -476,7 +477,16 @@ impl AcpProtocol {
             .collect()
     }
 
+    fn can_interrupt_now(&self) -> bool {
+        !self.queue.is_empty()
+            || !self.gates.is_empty()
+            || ((self.prompt_active || self.driver_turn) && !self.cancel_sent)
+    }
+
     fn interrupt(&mut self) -> Step {
+        if !self.can_interrupt_now() {
+            return Step::default();
+        }
         let mut step = events(self.drop_queued_prompts(InputDropReason::Interrupted));
         for g in std::mem::take(&mut self.gates) {
             step.write.push(cancelled(&g.raw_id));
@@ -588,6 +598,7 @@ impl AcpProtocol {
             Req::Prompt(input) => {
                 self.prompt_active = false;
                 self.cancel_sent = false;
+                self.turn_interrupted = false;
                 let mut step = Step::default();
                 // Refused: the CLI never showed a sign of taking the prompt (an error after it
                 // streamed something is the turn failing, not the prompt being refused).
@@ -644,6 +655,7 @@ impl AcpProtocol {
         let usage = result.get("usage").cloned().unwrap_or(Value::Null);
         self.prompt_active = false;
         self.cancel_sent = false;
+        self.turn_interrupted = false;
         let mut step = Step::default();
         // A result is the CLI's own answer to the prompt, even for a turn that produced nothing.
         step.events.extend(self.acknowledge(input));
@@ -966,6 +978,7 @@ impl AcpProtocol {
             return Step::default();
         }
         self.driver_turn = true;
+        self.turn_interrupted = false;
         events(vec![AgentEvent::TurnStarted {
             native_turn_id: None,
             input: None,
@@ -1330,9 +1343,18 @@ impl Protocol for AcpProtocol {
         self.phase == Phase::Ready
     }
 
+    fn can_interrupt(&self) -> Option<bool> {
+        Some(self.can_interrupt_now())
+    }
+
     fn encode(&mut self, input: InputId, cmd: Command) -> Result<Encoded, DriverError> {
         if self.phase == Phase::Closed {
             return Err(DriverError::Shutdown);
+        }
+        if matches!(cmd, Command::Interrupt) && !self.can_interrupt_now() {
+            return Err(DriverError::NotRunning {
+                reason: "nothing to interrupt".into(),
+            });
         }
         if matches!(cmd, Command::Interrupt) && self.phase != Phase::Ready {
             // Nothing is running yet: what the interrupt clears is the queued prompts.

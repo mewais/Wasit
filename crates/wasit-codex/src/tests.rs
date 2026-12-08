@@ -207,6 +207,30 @@ fn interrupt_uses_tracked_turn_and_declines_gates() {
 }
 
 #[test]
+fn can_interrupt_tracks_driver_turn() {
+    let mut p = ready();
+    assert_eq!(p.can_interrupt(), Some(false));
+
+    let ev = p
+        .on_line(r#"{"method":"turn/started","params":{"turn":{"id":"u4"}}}"#)
+        .events;
+    assert!(matches!(ev.first(), Some(AgentEvent::TurnStarted { .. })));
+    assert_eq!(p.can_interrupt(), Some(true));
+
+    let ev = p
+        .on_line(r#"{"method":"turn/completed","params":{"turn":{"id":"u4","status":"completed","items":[]}}}"#)
+        .events;
+    assert!(matches!(
+        ev.first(),
+        Some(AgentEvent::TurnCompleted {
+            was_interrupted: false,
+            ..
+        })
+    ));
+    assert_eq!(p.can_interrupt(), Some(false));
+}
+
+#[test]
 fn gates_route_by_item_id_and_encode_per_method() {
     let mut p = ready();
     let ev = p.on_line(r#"{"method":"item/commandExecution/requestApproval","id":0,"params":{"itemId":"call_3","reason":"needs it","command":"/bin/bash -lc 'touch a'","cwd":"/c"}}"#).events;

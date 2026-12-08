@@ -205,6 +205,9 @@ pub enum DriverError {
     /// The command is malformed for this driver (e.g. wrong gate kind).
     #[error("invalid command: {detail}")]
     Invalid { detail: String },
+    /// The command does not apply to the driver's current state.
+    #[error("{reason}")]
+    NotRunning { reason: String },
     /// The session was shut down; no further commands are accepted.
     #[error("session has shut down")]
     Shutdown,
@@ -231,6 +234,13 @@ pub trait Protocol: Send {
     /// queued behind a running turn). A pure query of the protocol state; the
     /// runtime derives its `Starting → Idle` transition from it.
     fn is_ready(&self) -> bool;
+
+    /// Whether an interrupt would do anything right now. `None` means the
+    /// driver has no better knowledge than the runtime does and the runtime
+    /// should fall back to its own view of the turn/background state.
+    fn can_interrupt(&self) -> Option<bool> {
+        None
+    }
 }
 
 #[cfg(test)]

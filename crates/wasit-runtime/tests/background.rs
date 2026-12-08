@@ -403,8 +403,11 @@ async fn interrupt_and_stop_task_stop_background_work() {
     assert_eq!(end.tasks[0].status.as_deref(), Some("stopped"));
     assert_eq!(end.tasks[0].ok, Some(false));
     assert_eq!(end.turns_completed, 1);
-    // Nothing is running any more: another interrupt is a no-op.
-    mgr.command(&id, Command::Interrupt).await.unwrap();
+    // Nothing is running any more: another interrupt is refused as not applicable, not sent.
+    assert!(matches!(
+        mgr.command(&id, Command::Interrupt).await,
+        Err(wasit_runtime::wire::CommandError::NotRunning { .. })
+    ));
     mgr.stop(&id).await.unwrap();
     drop(mgr);
 

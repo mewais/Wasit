@@ -612,6 +612,9 @@ pub struct SessionSnapshot {
     pub turn: Option<TurnInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_turn: Option<TurnOutcome>,
+    /// Whether the driver can do anything with an interrupt right now.
+    #[serde(default)]
+    pub can_interrupt: bool,
     pub turns_completed: u64,
     /// Cumulative usage as of the last completed turn.
     pub usage: Usage,
