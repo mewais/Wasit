@@ -729,10 +729,17 @@ fn activity(e: &AgentEvent) -> Option<&'static str> {
 }
 
 /// The ids of the tasks running in the background.
-fn running_background_ids(tasks: &[wasit_core::TaskInfo]) -> Vec<String> {
+/// The running tasks that keep the session working with no turn open: background tasks, and the
+/// sub-agent tasks that outlived an interrupted turn (they run on, so they are work too). While
+/// a turn is live a foreground sub-agent is that turn's own work, not extra work.
+fn running_work_ids(
+    tasks: &[wasit_core::TaskInfo],
+    subagents: &[SubagentInfo],
+    turn_live: bool,
+) -> Vec<String> {
     tasks
         .iter()
-        .filter(|t| t.running && t.background)
+        .filter(|t| t.running && (t.background || (!turn_live && is_subagent_task(t, subagents))))
         .map(|t| t.task_id.clone())
         .collect()
 }
@@ -2227,7 +2234,8 @@ impl Core {
                     }
                 }
                 sync_subagents(&mut s.subagents, &s.tasks);
-                s.background_running = tasks::background_running(&s.tasks);
+                s.background_running =
+                    running_work_ids(&s.tasks, &s.subagents, s.turn.is_some()).len() as u32;
                 s.last_turn = Some(TurnOutcome {
                     ended_at_ms: t,
                     end_reason: *end_reason,
@@ -2273,10 +2281,11 @@ impl Core {
             | AgentEvent::TaskUpdated { .. }
             | AgentEvent::TaskEnded { .. }
             | AgentEvent::BackgroundTasksChanged { .. } => {
-                let before = running_background_ids(&s.tasks);
+                let turn_live = s.turn.is_some();
+                let before = running_work_ids(&s.tasks, &s.subagents, turn_live);
                 let change = tasks::apply(&mut s.tasks, event, t);
-                let after = running_background_ids(&s.tasks);
                 sync_subagents(&mut s.subagents, &s.tasks);
+                let after = running_work_ids(&s.tasks, &s.subagents, turn_live);
                 s.background_running = after.len() as u32;
                 cause =
                     match change {
@@ -3966,6 +3975,10 @@ mod tests {
             task_running(&sim, "ses_child"),
             "the interrupt did not end it"
         );
+        // The orphaned child is work: it counts, and the session is working, not idle.
+        let snap = sim.core.snapshot();
+        assert_eq!(snap.background_running, 1, "{snap:#?}");
+        assert_eq!(sim.core.compute_phase(), Phase::Working, "{snap:#?}");
         let ended = AgentEvent::TaskEnded {
             task_id: "ses_child".into(),
             call_id: Some("call_child".into()),
@@ -3976,6 +3989,10 @@ mod tests {
         };
         sim.core.reduce(&ended, 0, 2, false);
         assert!(!task_running(&sim, "ses_child"));
+        // `reduce` does not publish the phase (`finish` does); `compute_phase` is what it publishes.
+        let snap = sim.core.snapshot();
+        assert_eq!(snap.background_running, 0, "{snap:#?}");
+        assert_eq!(sim.core.compute_phase(), Phase::Idle, "{snap:#?}");
     }
 
     /// A turn that ends normally still ends the foreground work it ran.

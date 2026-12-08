@@ -631,8 +631,8 @@ pub struct SessionSnapshot {
     /// The tasks the agent runs or ran (subagents, shell commands), newest last, bounded.
     #[serde(default)]
     pub tasks: Vec<TaskInfo>,
-    /// How many tasks run in the background right now. While it is above zero the phase is
-    /// `working`, with or without a `turn`.
+    /// How many tasks run in the background right now, sub-agents that outlived an interrupted
+    /// turn included. While it is above zero the phase is `working`, with or without a `turn`.
     #[serde(default)]
     pub background_running: u32,
     #[serde(default)]
