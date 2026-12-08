@@ -30,7 +30,6 @@
 //! | [`methods::SESSION_ATTACHMENT_PUT`] | [`crate::media::AttachmentPut`] | [`crate::media::AttachmentPutReply`] |
 //! | [`methods::SESSION_FILE_READ`] | [`crate::media::FileReadRequest`] | [`crate::media::FileChunk`] |
 //! | [`methods::SESSION_FILES_STAT`] | [`crate::media::FilesStatRequest`] | [`crate::media::FilesStatReply`] |
-//! | [`methods::SESSION_LOCAL_SHELL`] | [`LocalShellRequest`] | [`Ack`] |
 //! | [`methods::DIAG_SOURCES`] | — | [`DiagSources`] (served by [`crate::DiagService`], routes [`DIAG_ROUTES`]) |
 //! | [`methods::DIAG_READ`] | [`DiagReadRequest`] | [`DiagChunk`] (served by [`crate::DiagService`]) |
 //!
@@ -87,7 +86,6 @@ pub mod methods {
     pub const SESSION_ATTACHMENT_PUT: &str = "session.attachment.put";
     pub const SESSION_FILE_READ: &str = "session.file.read";
     pub const SESSION_FILES_STAT: &str = "session.files.stat";
-    pub const SESSION_LOCAL_SHELL: &str = "session.local_shell";
     pub const DIAG_SOURCES: &str = "diag.sources";
     pub const DIAG_READ: &str = "diag.read";
 }
@@ -1403,7 +1401,7 @@ pub struct CommandRequest {
     pub command: Command,
 }
 
-/// What a shell command the host ran for the user printed and exited with (`session.local_shell`).
+/// What a shell command the user ran with `!` printed and exited with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct LocalShellRecord {
@@ -1438,17 +1436,6 @@ impl LocalShellRecord {
         }
         self
     }
-}
-
-/// `session.local_shell`: journal a shell command the host ran for the user (`!`) after it
-/// finished, as a `local_shell` event of the session (origin `host`). A session whose process
-/// is not running refuses it with [`CommandError::NotRunning`]: nothing can journal it then.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct LocalShellRequest {
-    pub session: SessionId,
-    #[serde(flatten)]
-    pub shell: LocalShellRecord,
 }
 
 /// A command the session accepted.

@@ -654,7 +654,7 @@ fn disabled_items_merge_into_the_inline_config() {
 }
 
 #[test]
-fn the_question_tool_is_always_turned_off() {
+fn only_opencode_turns_the_question_tool_off() {
     // OpenCode keeps the tool disabled (hangs without it); Kilo bridges it.
     for flavor in [crate::Flavor::OpenCode, crate::Flavor::Kilo] {
         let desc = crate::AcpDescriptor { flavor };

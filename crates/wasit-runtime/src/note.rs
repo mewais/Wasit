@@ -98,7 +98,7 @@ pub(crate) enum RuntimeNote {
     EarlierEnd { report: HistoryReport },
     /// The import failed.
     EarlierFailed { reason: EarlierUnavailable },
-    /// A shell command the host ran for the user (`session.local_shell`, after it finished),
+    /// A shell command the runtime or host ran for the user (`!`, after it finished),
     /// journaled as [`AgentEvent::LocalShell`] with origin `host`. The output is already capped
     /// by the caller. `token` names the requester, answered once the core applies the note, so
     /// the event is in the journal before the request returns.

@@ -79,11 +79,6 @@ pub(crate) enum Msg {
         op: GateOp,
         reply: CommandReply,
     },
-    /// Journal a shell command the host ran (see [`RuntimeNote::LocalShell`]).
-    LocalShell {
-        shell: Box<LocalShellRecord>,
-        reply: CommandReply,
-    },
     Stop {
         reply: UnitReply,
     },
@@ -1290,7 +1285,6 @@ impl Actor {
                 reply,
             } => self.command(command, trace, reply),
             Msg::Gate { op, reply } => self.gate(op, reply),
-            Msg::LocalShell { shell, reply } => self.local_shell(*shell, reply),
             Msg::Stop { reply } => {
                 if let Some(w) = self.continuation.waiting() {
                     // The process this stops is not there yet: the stop is journaled as soon as
@@ -1622,9 +1616,6 @@ impl Actor {
             ),
             Msg::Gate { op, reply } => {
                 self.refuse(&Intent::new(op.name(), None), reply, CommandError::Busy)
-            }
-            Msg::LocalShell { reply, .. } => {
-                self.refuse(&Intent::new("local_shell", None), reply, CommandError::Busy)
             }
             Msg::Stop { reply } | Msg::Continue { reply } | Msg::Rename { reply, .. } => {
                 let _ = reply.send(Err(RuntimeError::Busy("session is loading".into())));

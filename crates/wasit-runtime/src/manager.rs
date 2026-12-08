@@ -37,9 +37,9 @@ use crate::stream::EventStream;
 use crate::subscribe::Feed;
 use crate::wire::{
     page_budget, CommandError, CommandOutcome, CreateSession, CreateSessionReply, ForkedFrom,
-    HistoryPage, HistoryRequest, HistoryScope, HostEvent, LocalShellRecord, Phase, ResumeRequest,
-    RuntimeError, SearchDirection, SearchHit, SearchPage, SearchPart, SearchRequest, SessionEvent,
-    SessionId, SessionSnapshot, TrailPage, TrailRequest,
+    HistoryPage, HistoryRequest, HistoryScope, HostEvent, Phase, ResumeRequest, RuntimeError,
+    SearchDirection, SearchHit, SearchPage, SearchPart, SearchRequest, SessionEvent, SessionId,
+    SessionSnapshot, TrailPage, TrailRequest,
 };
 use crate::wire::{ExportChunk, ExportEvent, ExportReadRequest, ExportRequest, ExportStarted};
 
@@ -1249,27 +1249,6 @@ impl SessionManager {
             },
         )
         .await
-    }
-
-    /// Journal a shell command the host ran for the user, after it finished (`session.local_shell`).
-    /// The event is in the journal, and on the session's streams, when this answers `Ok`. Output
-    /// longer than [`LocalShellRecord::OUTPUT_MAX`] is cut here. `NotRunning` when no process
-    /// runs: nothing journals it then.
-    pub async fn local_shell(
-        &self,
-        id: &SessionId,
-        shell: LocalShellRecord,
-    ) -> Result<(), CommandError> {
-        if shell.command.trim().is_empty() {
-            return Err(CommandError::Rejected {
-                reason: "the command is empty".into(),
-            });
-        }
-        let shell = Box::new(shell.capped());
-        match self.ask(id, |reply| Msg::LocalShell { shell, reply }).await {
-            Ok(r) => r.map(|_| ()),
-            Err(e) => Err(ask_error(e)),
-        }
     }
 
     async fn gate_op(&self, id: &SessionId, op: GateOp) -> Result<(), CommandError> {
