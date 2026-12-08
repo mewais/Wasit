@@ -526,7 +526,7 @@ async fn claude_slash_command_to_an_ended_session_continues_it() {
 }
 
 /// A command the driver does not have is refused as unsupported, ended session or not, and does
-/// not continue the session. claude has no shell command (`run_shell` is false).
+/// not continue the session. claude cannot steer its subagents (`subagents.steer` is false).
 #[tokio::test]
 async fn a_command_the_driver_does_not_have_is_unsupported_not_a_continue() {
     let d = TempDir::new();
@@ -537,9 +537,9 @@ async fn a_command_the_driver_does_not_have_is_unsupported_not_a_continue() {
     let e = mgr
         .command(
             &id,
-            Command::RunShell {
-                line: "ls".into(),
-                timeout_ms: None,
+            Command::SteerSubagent {
+                task_id: "a1".into(),
+                text: "change course".into(),
             },
         )
         .await
@@ -547,7 +547,7 @@ async fn a_command_the_driver_does_not_have_is_unsupported_not_a_continue() {
     assert_eq!(
         e,
         CommandError::Unsupported {
-            operation: "run_shell".into()
+            operation: "steer_subagent".into()
         }
     );
     assert_eq!(mgr.snapshot(&id).unwrap().generation, 1);

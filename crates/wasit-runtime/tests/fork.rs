@@ -1,16 +1,16 @@
-//! `sessions.fork` and the capability guards of `Command::Compact` / `Command::RunShell`, through
-//! the manager and a real shim running the fake CLI.
+//! `sessions.fork` and the capability guards of `Command::Compact`, and the runtime-run
+//! `Command::RunShell`, through the manager and a real shim running the fake CLI.
 //!
 //! The fake claude persona forks as claude does: `--resume <id> --fork-session` starts a new
 //! conversation under a new id, copying the resumed one, which is left unchanged. The opencode
-//! persona has no fork, no compaction and no shell command, so it is the refusal case.
+//! persona has no fork and no compaction, so it is the refusal case.
 
 mod common;
 
 use std::path::Path;
 
 use common::*;
-use wasit_core::Command;
+use wasit_core::{AgentEvent, Command};
 use wasit_fake_cli::scenario::{Scenario, Turn};
 use wasit_runtime::wire::{
     CommandError, CreateSessionReply, ForkedFrom, Phase, RuntimeError, SessionEvent,
@@ -394,34 +394,32 @@ async fn compact_is_refused_when_the_driver_cannot_compact() {
 }
 
 #[tokio::test]
-async fn run_shell_is_refused_when_the_driver_has_no_shell_command() {
+async fn run_shell_is_run_by_the_runtime_for_a_driver_that_cannot_run_one() {
     let d = TempDir::new();
     let mgr = manager(d.path()).await;
-    // claude's run_shell capability is false.
+    // claude's run_shell_mode is Runtime: the runtime runs the command for it.
     let id = idle(&mgr, d.path(), "claude", &Scenario::default()).await;
-    let err = mgr
-        .command(
-            &id,
-            Command::RunShell {
-                line: "ls".into(),
-                timeout_ms: None,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        err,
-        CommandError::Unsupported {
-            operation: "run_shell".into()
-        }
-    );
-    // Refused before anything was journaled for it.
-    assert!(!events(&mgr, &id).await.iter().any(|e| matches!(
+    mgr.command(
+        &id,
+        Command::RunShell {
+            line: "echo hi".into(),
+            timeout_ms: None,
+        },
+    )
+    .await
+    .unwrap();
+    // Journaled as the command's local shell event, with its exit code and output.
+    let evs = events(&mgr, &id).await;
+    assert!(evs.iter().any(|e| matches!(
         &e.kind,
-        SessionEventKind::Input {
-            command: Command::RunShell { .. },
-            ..
-        }
+        SessionEventKind::Agent {
+            event: AgentEvent::LocalShell {
+                command,
+                output,
+                exit_code: Some(0),
+                ..
+            },
+        } if command == "echo hi" && output.trim() == "hi"
     )));
 }
 

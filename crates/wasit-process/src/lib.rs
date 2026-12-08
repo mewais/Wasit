@@ -146,6 +146,41 @@ pub fn kill_process_group(pgid: u32) {
     }
 }
 
+/// The result of one [`read_nonblocking`] call.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub enum PipeRead {
+    /// This many bytes were read into the buffer.
+    Data(usize),
+    /// The pipe has no writer left (or failed, which ends it the same way).
+    Eof,
+    /// Nothing is buffered right now; the pipe may still have writers.
+    WouldBlock,
+}
+
+/// Read what is already buffered in `fd` without waiting. Unlike an async read, this does not
+/// depend on the reactor having seen readiness yet, so buffered bytes are returned at once.
+/// `fd` must be non-blocking (a tokio child pipe is); on a blocking pipe this call blocks.
+#[cfg(unix)]
+pub fn read_nonblocking(fd: std::os::fd::RawFd, buf: &mut [u8]) -> PipeRead {
+    loop {
+        // SAFETY: `buf` is valid for writes of `buf.len()` bytes; the kernel writes at most that.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            return PipeRead::Data(n as usize);
+        }
+        if n == 0 {
+            return PipeRead::Eof;
+        }
+        let err = std::io::Error::last_os_error();
+        match err.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => return PipeRead::WouldBlock,
+            _ => return PipeRead::Eof,
+        }
+    }
+}
+
 /// A command for a long-lived detached process; start it with [`spawn_detached`].
 /// On Unix it runs in its own process group (callers that need a new session add it).
 #[cfg(feature = "tokio")]

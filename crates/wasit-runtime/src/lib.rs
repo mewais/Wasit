@@ -34,6 +34,7 @@ mod eventlog;
 mod export;
 mod history;
 mod host;
+mod host_shell;
 pub mod machine;
 mod manager;
 pub mod media;

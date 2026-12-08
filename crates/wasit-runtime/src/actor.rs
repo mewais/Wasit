@@ -40,6 +40,7 @@ use crate::core::{answer_request_id, ContinuePlan, Core};
 use crate::diag::{self, Intent};
 use crate::eventlog::{EventLog, LogView};
 use crate::history::ImportMsg;
+use crate::host_shell::HostShell;
 use crate::note::{EarlierPlan, RuntimeNote};
 use crate::store::{self, SessionFile};
 use crate::stream::Subscriber;
@@ -47,6 +48,12 @@ use crate::wire::{
     CommandError, CommandOutcome, LocalShellRecord, NotContinuable, Phase, RuntimeError,
     SessionEvent, SessionId, SessionSnapshot,
 };
+
+/// Outcome of a shell the runtime ran on the host.
+struct ShellResult {
+    record: LocalShellRecord,
+    reply: CommandReply,
+}
 
 /// Bound on commands awaiting their journal round trip, and on messages deferred while the
 /// initial replay runs.
@@ -228,6 +235,9 @@ pub(crate) struct Actor {
     plan_future: Option<BoxFuture<'static, Option<EarlierPlan>>>,
     pending_spawn: Option<(wasit_shim::ShimSpec, bool)>,
     outbox: VecDeque<Op>,
+    /// A shell command the runtime is running on the host. Only one runs at a time; a second
+    /// `RunShell` while one is in flight is refused as [`CommandError::Busy`].
+    shell: Option<BoxFuture<'static, ShellResult>>,
 
     live: bool,
     loading: bool,
@@ -454,6 +464,7 @@ impl Actor {
             plan_future: None,
             pending_spawn: None,
             outbox: VecDeque::new(),
+            shell: None,
             live: false,
             loading: true,
             attach_token: token(),
@@ -515,6 +526,10 @@ impl Actor {
                 plan = opt_fut(&mut self.plan_future) => {
                     self.plan_future = None;
                     self.on_plan_ready(plan);
+                }
+                result = opt_fut(&mut self.shell) => {
+                    self.shell = None;
+                    self.local_shell(result.record, result.reply);
                 }
                 msg = rx.recv() => match msg {
                     Some(m) => self.on_msg(m),
@@ -1166,6 +1181,14 @@ impl Actor {
 
     // ── timers ──────────────────────────────────────────────────────────────
 
+    fn cwd(&self) -> &std::path::Path {
+        self.pending_spec
+            .cwd
+            .as_deref()
+            .map(std::path::Path::new)
+            .unwrap_or_else(|| self.dir.as_path())
+    }
+
     fn next_deadline(&self) -> Option<Instant> {
         [
             self.handshake_deadline,
@@ -1342,7 +1365,6 @@ impl Actor {
             Command::StopTask { .. } => !caps.stop_task,
             Command::SteerSubagent { .. } => !caps.subagents.steer,
             Command::Compact => !caps.compact,
-            Command::RunShell { .. } => !caps.run_shell_mode.is_native(),
             _ => false,
         };
         if unsupported {
@@ -1359,6 +1381,24 @@ impl Actor {
         // idle, as a fork does.
         if matches!(command, Command::Compact) && self.core.snapshot().phase.is_busy() {
             self.refuse(&intent, reply, CommandError::Busy);
+            return;
+        }
+        if let Command::RunShell { line, timeout_ms } = command {
+            if self.shell.is_some() {
+                self.refuse(&intent, reply, CommandError::Busy);
+                return;
+            }
+            if !self.core.process_running() {
+                let reason = format!("the session is {}", self.core.snapshot().phase.name());
+                self.refuse(&intent, reply, CommandError::NotRunning { reason });
+                return;
+            }
+            self.shell = Some(Self::run_shell(
+                line,
+                self.cwd().to_path_buf(),
+                timeout_ms,
+                reply,
+            ));
             return;
         }
         if matches!(command, Command::Shutdown) {
@@ -1636,8 +1676,9 @@ impl Actor {
         );
     }
 
-    /// Journal a host-run shell command. Refused when no process runs, like an external gate:
-    /// the shim that journals the note is gone (or refuses it) once the process has ended.
+    /// Journal a host-run or runtime-run shell command. Refused when no process runs, like an
+    /// external gate: the shim that journals the note is gone (or refuses it) once the process
+    /// has ended.
     fn local_shell(&mut self, shell: LocalShellRecord, reply: CommandReply) {
         let intent = Intent::new("local_shell", None);
         if !self.core.process_running() {
@@ -1680,6 +1721,26 @@ impl Actor {
                 intent: Some(intent),
             },
         );
+    }
+
+    /// Start `line` on the host and return the future the select loop polls for its outcome.
+    /// The process starts now; its output is collected off the actor loop (see [`HostShell`]).
+    fn run_shell(
+        line: String,
+        cwd: PathBuf,
+        timeout_ms: Option<u64>,
+        reply: CommandReply,
+    ) -> BoxFuture<'static, ShellResult> {
+        // `Some(0)` is no limit, like `None`.
+        let timeout = timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
+        match HostShell::start(line, cwd) {
+            Ok(shell) => async move {
+                let record = shell.finish(timeout).await;
+                ShellResult { record, reply }
+            }
+            .boxed(),
+            Err(record) => std::future::ready(ShellResult { record, reply }).boxed(),
+        }
     }
 
     /// `sessions.continue`: the new process is up and attached when this answers `Ok`. A
@@ -1929,6 +1990,8 @@ mod tests {
     use super::*;
     use crate::core::{Conversation, SessionMeta};
     use crate::wire::CommandOutcome;
+    #[cfg(unix)]
+    use crate::wire::LocalShellRecord;
     use wasit_shim::{ExitInfo, Kind};
 
     const U: &str = "3b241101-e2bb-4255-8caf-4136c566a962";
@@ -2022,6 +2085,20 @@ mod tests {
         ended_with(wasit_claude::descriptor())
     }
 
+    /// Like [`ended_with`], but the first process is still running.
+    fn running_with(desc: Arc<dyn DriverDescriptor>) -> (Actor, Scratch) {
+        let (mut a, s) = ended_with(desc);
+        a.core.apply(&Record {
+            seq: 3,
+            t: 3,
+            kind: Kind::Spawned,
+            data: serde_json::json!({"pid": 8, "argv": ["claude"]}),
+            partial: false,
+        });
+        assert!(a.core.process_running());
+        (a, s)
+    }
+
     fn ended_with(desc: Arc<dyn DriverDescriptor>) -> (Actor, Scratch) {
         let dir =
             std::env::temp_dir().join(format!("wact-{}-{}", std::process::id(), fastrand::u32(..)));
@@ -2112,6 +2189,7 @@ mod tests {
     fn assert_clean(a: &Actor) {
         assert!(a.continuation.is_idle());
         assert!(a.pending.is_empty());
+        assert!(a.shell.is_none(), "a shell is still running");
         assert!(
             !a.outbox
                 .iter()
@@ -2492,5 +2570,250 @@ mod tests {
         a.on_source(Source::SpawnFailed("gone".into()));
         assert!(matches!(stop.try_recv(), Ok(Ok(()))));
         assert_clean(&a);
+    }
+
+    /// `RunShell` on a driver with `run_shell_mode == Runtime` is executed by the runtime and
+    /// journaled as a `LocalShell` event.
+    #[tokio::test]
+    async fn runtime_runs_shell_when_driver_cannot() {
+        let (mut a, _s) = running_with(wasit_claude::descriptor());
+        let (reply, mut rx) = oneshot::channel();
+        a.on_msg(Msg::Command {
+            command: Command::RunShell {
+                line: "echo hi".into(),
+                timeout_ms: None,
+            },
+            trace: None,
+            reply,
+        });
+        assert!(a.shell.is_some(), "shell future was spawned");
+        assert!(rx.try_recv().is_err(), "not answered yet");
+
+        // Drive the shell future to completion outside the actor loop.
+        let ShellResult { record, reply } = a.shell.take().unwrap().await;
+        a.local_shell(record, reply);
+
+        // The note is journaled and answered once the core applies it.
+        let Some(Op::Note {
+            data,
+            token: Some(tok),
+            ..
+        }) = a.outbox.pop_front()
+        else {
+            panic!("no local_shell note was queued");
+        };
+        let note: RuntimeNote = serde_json::from_value(data).unwrap();
+        let RuntimeNote::LocalShell {
+            command,
+            output,
+            exit_code,
+            ..
+        } = note
+        else {
+            panic!("expected LocalShell note, got {note:?}");
+        };
+        assert_eq!(command, "echo hi");
+        assert_eq!(output.trim(), "hi");
+        assert_eq!(exit_code, Some(0));
+
+        // Simulate the journal round trip: the note is acked, then the record comes back.
+        a.on_op_done(
+            Op::Note {
+                data: RuntimeNote::LocalShell {
+                    token: tok.clone(),
+                    command: command.clone(),
+                    cwd: None,
+                    exit_code,
+                    output: output.clone(),
+                    output_truncated: false,
+                }
+                .to_value(),
+                token: Some(tok.clone()),
+                attach: false,
+            },
+            Ok(42),
+        );
+        a.on_record(Record {
+            seq: 4,
+            t: 4,
+            kind: Kind::Note,
+            data: RuntimeNote::LocalShell {
+                token: tok,
+                command,
+                cwd: None,
+                exit_code,
+                output,
+                output_truncated: false,
+            }
+            .to_value(),
+            partial: false,
+        });
+        assert_eq!(rx.try_recv().unwrap().unwrap(), CommandOutcome::Sent);
+        assert_clean(&a);
+    }
+
+    /// A fifo in the scratch dir and its write end, held open by the test: `head -n 1` of the
+    /// fifo runs until the test writes a line, a command whose lifetime the test controls with
+    /// no sleeps; `cat` of it runs until killed. Opening read+write does not block on Linux.
+    #[cfg(unix)]
+    fn fifo(s: &Scratch) -> (PathBuf, std::fs::File) {
+        let path = s.0.join(format!("fifo-{}", fastrand::u32(..)));
+        let st = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(st.success());
+        let w = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        (path, w)
+    }
+
+    #[cfg(unix)]
+    /// Await the running shell; the timeout only guards against a hang failing silently.
+    async fn shell_done(a: &mut Actor) -> ShellResult {
+        let f = a.shell.take().expect("a shell is running");
+        tokio::time::timeout(Duration::from_secs(10), f)
+            .await
+            .expect("shell did not finish")
+    }
+
+    #[cfg(unix)]
+    fn run_shell(
+        a: &mut Actor,
+        line: String,
+        timeout_ms: Option<u64>,
+    ) -> oneshot::Receiver<Result<CommandOutcome, CommandError>> {
+        let (reply, rx) = oneshot::channel();
+        a.on_msg(Msg::Command {
+            command: Command::RunShell { line, timeout_ms },
+            trace: None,
+            reply,
+        });
+        rx
+    }
+
+    /// A second `RunShell` while one is running is refused as busy.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn second_shell_while_one_runs_is_busy() {
+        let (mut a, s) = running_with(wasit_claude::descriptor());
+        let (path, mut w) = fifo(&s);
+        let _rx1 = run_shell(&mut a, format!("head -n 1 {}", path.display()), None);
+        assert!(a.shell.is_some());
+
+        let mut rx2 = run_shell(&mut a, "echo hi".into(), None);
+        assert!(
+            matches!(rx2.try_recv(), Ok(Err(CommandError::Busy))),
+            "second shell should be refused as busy"
+        );
+
+        // The line stays in the fifo while `w` is open, whenever `head` opens it.
+        std::io::Write::write_all(&mut w, b"done\n").unwrap();
+        let ShellResult { record, .. } = shell_done(&mut a).await;
+        assert_eq!(record.exit_code, Some(0), "{record:?}");
+        assert_eq!(record.output, "done\n");
+    }
+
+    /// A long-running shell does not hold up the actor: a prompt is journaled while it runs,
+    /// and the shell's own outcome arrives after.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_running_shell_does_not_block_actor() {
+        let (mut a, s) = running_with(wasit_claude::descriptor());
+        let (path, mut w) = fifo(&s);
+        let mut rx = run_shell(&mut a, format!("head -n 1 {}", path.display()), None);
+        assert!(a.shell.is_some(), "shell future was spawned");
+
+        let _prompt_rx = prompt(&mut a, "hello");
+        assert!(
+            a.outbox
+                .iter()
+                .any(|op| matches!(op, Op::Note { token: Some(_), .. })),
+            "prompt was journaled while shell runs"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "the shell is not answered before it ends"
+        );
+
+        std::io::Write::write_all(&mut w, b"done\n").unwrap();
+        let ShellResult { record, .. } = shell_done(&mut a).await;
+        assert_eq!(record.exit_code, Some(0), "{record:?}");
+    }
+
+    /// A shell that exceeds its timeout is killed and recorded with no exit code.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_the_command() {
+        let (mut a, s) = running_with(wasit_claude::descriptor());
+        let (path, _w) = fifo(&s);
+        let _rx = run_shell(
+            &mut a,
+            format!("echo before; cat {}", path.display()),
+            Some(50),
+        );
+        let ShellResult { record, .. } = shell_done(&mut a).await;
+        assert_eq!(record.exit_code, None, "{record:?}");
+        assert_eq!(record.output, "before\n[killed by timeout]");
+    }
+
+    /// The shell's exit ends the read even when a background child keeps the pipes open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_child_does_not_hold_the_shell_open() {
+        let (mut a, s) = running_with(wasit_claude::descriptor());
+        let (path, _w) = fifo(&s);
+        let _rx = run_shell(
+            &mut a,
+            format!("cat {} & echo started", path.display()),
+            None,
+        );
+        let ShellResult { record, .. } = shell_done(&mut a).await;
+        assert_eq!(record.exit_code, Some(0), "{record:?}");
+        assert_eq!(record.output, "started\n");
+    }
+
+    /// A grandchild that leaves the command's process group (`setsid`) and holds the pipes does
+    /// not hold the command open: the shell's output is returned at once. The shell blocks on a
+    /// ready fifo that the escaped process writes to after `setsid`, so the group kill cannot
+    /// reach it before it escapes. The test holds the output fifo's writer, so the grandchild
+    /// blocks until the test closes it, and then exits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn escaped_grandchild_does_not_hold_the_shell_open() {
+        let (mut a, s) = running_with(wasit_claude::descriptor());
+        let (path, writer) = fifo(&s);
+        let ready = s.0.join("ready");
+        let line = format!(
+            "mkfifo {r}; setsid sh -c 'echo x > {r}; exec cat {f}' & read x < {r}; echo done",
+            r = ready.display(),
+            f = path.display(),
+        );
+        let _rx = run_shell(&mut a, line, None);
+        let ShellResult { record, .. } = shell_done(&mut a).await;
+        assert_eq!(record.exit_code, Some(0), "{record:?}");
+        assert_eq!(record.output, "done\n");
+        // Closing the last writer ends the escaped `cat`.
+        drop(writer);
+    }
+
+    /// Output past the cap is cut and marked, and the command still runs to completion.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_is_capped() {
+        let (mut a, _s) = running_with(wasit_claude::descriptor());
+        let n = LocalShellRecord::OUTPUT_MAX + 4096;
+        let _rx = run_shell(
+            &mut a,
+            format!("head -c {n} /dev/zero | tr '\\0' x; echo; exit 3"),
+            None,
+        );
+        let ShellResult { record, .. } = shell_done(&mut a).await;
+        assert_eq!(record.exit_code, Some(3));
+        assert!(record.output_truncated);
+        assert_eq!(record.output.len(), LocalShellRecord::OUTPUT_MAX);
     }
 }
