@@ -56,7 +56,7 @@ use wasit_core::{
     GateChoice, GateChoiceKind, GateDecision, GateOwner, GateReason, GateRequest, InputDropReason,
     InputId, LocalShellOrigin, MediaSource, ModelInfo, OutLine, PlanEntry, Protocol,
     QuestionAnswer, QuestionPrompt, ResumeMode, SessionMode, SlashCommandInfo, SpawnSpec, Step,
-    TurnTrigger, Usage,
+    ToolKind, TurnTrigger, Usage,
 };
 
 use crate::subagents::track::{Effects, Tasks};
@@ -942,7 +942,7 @@ impl AcpProtocol {
                 .get(&routing_id)
                 .cloned()
                 .unwrap_or_else(|| if kind.is_empty() { "tool" } else { kind }.to_string()),
-            kind: None,
+            kind: Self::map_tool_kind(kind, title, false),
             command: title.to_string(),
             cwd: tool
                 .get("rawInput")
@@ -1400,12 +1400,15 @@ impl AcpProtocol {
             return vec![];
         }
         self.tools.insert(id.clone(), name.clone());
+        let summary = Self::tool_summary(title, &name);
+        let kind = Self::map_tool_kind(s(update, "kind"), title, false);
+        let locations = Self::tool_locations(update);
         vec![AgentEvent::ToolCallStarted {
             name,
             call_id: id,
-            summary: None,
-            kind: None,
-            locations: Vec::new(),
+            summary,
+            kind,
+            locations,
             input: update.get("rawInput").cloned().unwrap_or(Value::Null),
             is_subagent: false,
             subagent_model: None,
@@ -1417,6 +1420,7 @@ impl AcpProtocol {
     fn on_tool_update(&mut self, update: &Value) -> Vec<AgentEvent> {
         let id = s(update, "toolCallId").to_string();
         let status = s(update, "status");
+        let title = s(update, "title");
         let content: Vec<Value> = update
             .get("content")
             .and_then(Value::as_array)
@@ -1451,12 +1455,15 @@ impl AcpProtocol {
             .get("rawInput")
             .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
             .cloned();
+        let summary = Self::tool_summary(title, &name);
+        let kind = Self::map_tool_kind(s(update, "kind"), title, false);
+        let locations = Self::tool_locations(update);
         vec![AgentEvent::ToolCallUpdated {
             call_id: id,
             name,
-            summary: None,
-            kind: None,
-            locations: Vec::new(),
+            summary,
+            kind,
+            locations,
             content,
             status: (!status.is_empty()).then(|| status.to_string()),
             input,
@@ -1472,22 +1479,25 @@ impl AcpProtocol {
         content: Vec<Value>,
     ) -> Vec<AgentEvent> {
         let raw_input = update.get("rawInput").cloned().unwrap_or(Value::Null);
+        let title = s(update, "title");
         let name = opt_s(&raw_input, "description")
             .or_else(|| opt_s(update, "title").filter(|t| t != "task"));
+        let description = opt_s(&raw_input, "description").map(|d| d.to_string());
         let mut out = Vec::new();
         let terminal = matches!(status, "completed" | "failed");
         if (name.is_some() || terminal) && self.subagents_started.insert(id.to_string()) {
+            let name = name.clone().unwrap_or_else(|| "subagent".into());
             out.push(AgentEvent::ToolCallStarted {
-                name: name.clone().unwrap_or_else(|| "subagent".into()),
+                name: name.clone(),
                 call_id: id.to_string(),
-                summary: None,
-                kind: None,
-                locations: Vec::new(),
+                summary: Self::tool_summary(title, &name),
+                kind: Some(ToolKind::Subagent),
+                locations: Self::tool_locations(update),
                 input: raw_input.clone(),
                 is_subagent: true,
                 subagent_model: None,
-                subagent_type: None,
-                description: None,
+                subagent_type: opt_s(&raw_input, "subagent_type").map(|s| s.to_string()),
+                description,
             });
         }
         if self.bridged {
@@ -1516,6 +1526,49 @@ impl AcpProtocol {
             });
         }
         out
+    }
+
+    fn tool_summary(title: &str, name: &str) -> Option<String> {
+        if title.is_empty() || title == name {
+            None
+        } else {
+            Some(title.to_string())
+        }
+    }
+
+    fn tool_locations(update: &Value) -> Vec<String> {
+        update
+            .get("locations")
+            .and_then(Value::as_array)
+            .map(|locs| {
+                locs.iter()
+                    .filter_map(|l| opt_s(l, "path").map(|p| p.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn map_tool_kind(kind: &str, title: &str, is_subagent: bool) -> Option<ToolKind> {
+        if is_subagent || kind == "task" || title == "task" {
+            return Some(ToolKind::Subagent);
+        }
+        if title == "question" {
+            return Some(ToolKind::Question);
+        }
+        match kind {
+            "read" => Some(ToolKind::Read),
+            "edit" => Some(ToolKind::Edit),
+            "write" => Some(ToolKind::Write),
+            "delete" => Some(ToolKind::Delete),
+            "move" => Some(ToolKind::Move),
+            "search" => Some(ToolKind::Search),
+            "execute" => Some(ToolKind::Execute),
+            "fetch" => Some(ToolKind::Fetch),
+            "think" => Some(ToolKind::Think),
+            "switch_mode" | "other" => Some(ToolKind::Other),
+            "" => None,
+            _ => Some(ToolKind::Other),
+        }
     }
 }
 

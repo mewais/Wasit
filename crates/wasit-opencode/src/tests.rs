@@ -3,7 +3,7 @@ use serde_json::json;
 use wasit_core::{
     AgentEvent, Command, ContentPart, DriverError, Encoded, EndReason, GateDecision, GateRequest,
     InputDropReason, InputId, LocalShellOrigin, QuestionAnswer, ResumeMode, RunShellMode, SkillRef,
-    Step, Usage,
+    Step, ToolKind, Usage,
 };
 
 fn w(step: &Step) -> Vec<Value> {
@@ -721,6 +721,111 @@ fn a_tool_update_carries_the_arguments_that_came_late() {
         &ev[0],
         AgentEvent::ToolCallUpdated { input: None, .. }
     ));
+}
+
+#[test]
+fn tool_call_has_title_summary_kind_and_locations() {
+    let mut p = ready();
+    let ev = p.on_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call-66a13cbc-2d98-4a6e-b6f7-ec8d7021ca63","title":"bash","kind":"execute","status":"pending","locations":[{"path":"/tmp/ow-kilo"}],"rawInput":{"cwd":"/tmp/ow-kilo"}}}}"#).events;
+    match &ev[0] {
+        AgentEvent::ToolCallStarted {
+            name,
+            summary,
+            kind,
+            locations,
+            ..
+        } => {
+            assert_eq!(name, "bash");
+            assert!(summary.is_none());
+            assert_eq!(*kind, Some(ToolKind::Execute));
+            assert_eq!(locations, &vec!["/tmp/ow-kilo".to_string()]);
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn update_refines_fields() {
+    let mut p = ready();
+    p.on_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call-66a13cbc-2d98-4a6e-b6f7-ec8d7021ca63","title":"bash","kind":"execute","status":"pending","locations":[{"path":"/tmp/ow-kilo"}],"rawInput":{"cwd":"/tmp/ow-kilo"}}}}"#);
+    let ev = p.on_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"call-66a13cbc-2d98-4a6e-b6f7-ec8d7021ca63","status":"in_progress","kind":"execute","title":"touch /tmp/ow-x/marker.txt","locations":[{"path":"/tmp/ow-kilo"}],"rawInput":{"command":"touch /tmp/ow-x/marker.txt","description":"Create marker file","cwd":"/tmp/ow-kilo"}}}}"#).events;
+    match &ev[0] {
+        AgentEvent::ToolCallUpdated {
+            summary,
+            kind,
+            locations,
+            ..
+        } => {
+            assert_eq!(summary.as_deref(), Some("touch /tmp/ow-x/marker.txt"));
+            assert_eq!(*kind, Some(ToolKind::Execute));
+            assert_eq!(locations, &vec!["/tmp/ow-kilo".to_string()]);
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn task_call_is_subagent() {
+    let mut p = ready();
+    p.on_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call_95adafe131074e49","title":"task","kind":"think","status":"pending","locations":[],"rawInput":{}}}}"#);
+    let ev = p.on_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"call_95adafe131074e49","status":"in_progress","kind":"think","title":"probe subagent","locations":[],"rawInput":{"description":"probe subagent","prompt":"[[CHILD]][[CHILD_PERM]] List fixtures then read hello.txt.","subagent_type":"general","background":true}}}}"#).events;
+    match &ev[0] {
+        AgentEvent::ToolCallStarted {
+            is_subagent,
+            description,
+            subagent_type,
+            kind,
+            ..
+        } => {
+            assert!(*is_subagent);
+            assert_eq!(description.as_deref(), Some("probe subagent"));
+            assert_eq!(subagent_type.as_deref(), Some("general"));
+            assert_eq!(*kind, Some(ToolKind::Subagent));
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn permission_gate_carries_kind() {
+    let mut p = ready();
+    p.on_line(r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"call-66a13cbc-2d98-4a6e-b6f7-ec8d7021ca63","title":"bash","kind":"execute","status":"pending","locations":[{"path":"/tmp/ow-kilo"}],"rawInput":{"cwd":"/tmp/ow-kilo"}}}}"#);
+    let ev = p.on_line(r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"ses_1","toolCall":{"toolCallId":"call-66a13cbc-2d98-4a6e-b6f7-ec8d7021ca63","title":"Create marker file","kind":"other","status":"pending","locations":[{"path":"/tmp/ow-x"}],"rawInput":{"command":"touch /tmp/ow-x/marker.txt","description":"Create marker file","directories":["/tmp/ow-x"],"patterns":["/tmp/ow-x/*"]}},"options":[{"optionId":"once","kind":"allow_once","name":"Allow once"}]}}"#).events;
+    match &ev[0] {
+        AgentEvent::GateRequested {
+            gate: GateRequest::Permission { command, kind, .. },
+        } => {
+            assert_eq!(command, "Create marker file");
+            assert_eq!(*kind, Some(ToolKind::Other));
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn live_and_replayed_fields_agree() {
+    let body_call = r#"{"sessionUpdate":"tool_call","toolCallId":"c1","title":"bash","kind":"execute","status":"pending","locations":[{"path":"/tmp"}],"rawInput":{"cwd":"/tmp"}}"#;
+    let body_update = r#"{"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"in_progress","kind":"execute","title":"ls /tmp","locations":[{"path":"/tmp"}]}"#;
+
+    let mut live = ready();
+    let live_call = live.on_line(&update(body_call)).events.remove(0);
+    let live_update = live.on_line(&update(body_update)).events.remove(0);
+
+    let mut replay = loading(SpawnSpec::default());
+    let replay_call = replay.on_line(&replayed(body_call)).events.remove(0);
+    let replay_update = replay.on_line(&replayed(body_update)).events.remove(0);
+
+    let inner_call = match &replay_call {
+        AgentEvent::History { event, .. } => event,
+        e => panic!("{e:?}"),
+    };
+    let inner_update = match &replay_update {
+        AgentEvent::History { event, .. } => event,
+        e => panic!("{e:?}"),
+    };
+
+    assert_eq!(inner_call.as_ref(), &live_call);
+    assert_eq!(inner_update.as_ref(), &live_update);
 }
 
 #[test]
@@ -1756,7 +1861,7 @@ fn a_tool_call_carries_its_tool_call_id_live_and_replayed() {
         name: "glob".into(),
         call_id: "call_bc9d4c995b294f52".into(),
         summary: None,
-        kind: None,
+        kind: Some(ToolKind::Search),
         locations: Vec::new(),
         input: json!({}),
         is_subagent: false,
