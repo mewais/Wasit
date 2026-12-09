@@ -30,6 +30,7 @@ use wasit_core::{
 };
 
 use super::{Command, Job, Note, Reply, Scope};
+use crate::protocol::join_targets;
 
 /// A `task` tool call whose description is known.
 #[derive(Debug, Clone, PartialEq)]
@@ -217,7 +218,8 @@ impl Tasks {
                 id,
                 session,
                 permission,
-            } => self.permission_asked(id, &session, &permission),
+                patterns,
+            } => self.permission_asked(id, &session, &permission, &patterns),
             Note::QuestionAsked { .. }
             | Note::QuestionReplied { .. }
             | Note::QuestionRejected { .. } => Effects::default(),
@@ -573,7 +575,13 @@ impl Tasks {
         Effects::events(self.progress(i).into_iter().collect())
     }
 
-    fn permission_asked(&mut self, id: String, session: &str, permission: &str) -> Effects {
+    fn permission_asked(
+        &mut self,
+        id: String,
+        session: &str,
+        permission: &str,
+        patterns: &[String],
+    ) -> Effects {
         let Some(i) = self.index(session) else {
             return Effects::default();
         };
@@ -588,7 +596,7 @@ impl Tasks {
             request_id: id,
             tool_name: permission.to_string(),
             kind: None,
-            command: String::new(),
+            command: join_targets(patterns),
             cwd: String::new(),
             explanation: format!("{}: {permission}", self.who(session)),
             choices: unloaded_choices(),
@@ -993,6 +1001,7 @@ mod tests {
             id: "per_1".into(),
             session: "ses_c".into(),
             permission: "bash".into(),
+            patterns: vec![],
         });
         assert!(
             matches!(&fx.events[0], AgentEvent::GateRequested { gate: GateRequest::Permission { request_id, choices, .. } }
@@ -1022,6 +1031,7 @@ mod tests {
             id: "per_1".into(),
             session: "ses_c".into(),
             permission: "bash".into(),
+            patterns: vec![],
         });
         assert!(fx.events.is_empty());
     }

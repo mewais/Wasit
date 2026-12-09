@@ -801,8 +801,61 @@ fn permission_gate_carries_kind() {
         AgentEvent::GateRequested {
             gate: GateRequest::Permission { command, kind, .. },
         } => {
-            assert_eq!(command, "Create marker file");
+            assert_eq!(command, "touch /tmp/ow-x/marker.txt");
             assert_eq!(*kind, Some(ToolKind::Other));
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn main_session_permission_shows_target() {
+    // Recorded from Kilo (tool_allow.jsonl): the title says what, the command says exactly what.
+    let mut p = ready();
+    let gate = r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"ses_e143d4bd4ffewXtD6BVrHc45c2","toolCall":{"toolCallId":"call_36391fde17f846fa9275e058177d1405","title":"Creates marker file in /tmp/ow-x","kind":"other","status":"pending","locations":[{"path":"/tmp/ow-x"}],"rawInput":{"command":"touch /tmp/ow-x/marker.txt","description":"Creates marker file in /tmp/ow-x","directories":["/tmp/ow-x"],"patterns":["/tmp/ow-x/*"]}},"options":[{"optionId":"once","kind":"allow_once","name":"Allow once"}]}}"#;
+    match &p.on_line(gate).events[0] {
+        AgentEvent::GateRequested {
+            gate:
+                GateRequest::Permission {
+                    command,
+                    explanation,
+                    ..
+                },
+        } => {
+            assert_eq!(command, "touch /tmp/ow-x/marker.txt");
+            assert_eq!(explanation, "other: Creates marker file in /tmp/ow-x");
+        }
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn permission_for_paths_names_them_without_inventing_any() {
+    let mut p = ready();
+    let gate = r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"ses_1","toolCall":{"toolCallId":"c1","title":"Write file","kind":"edit","locations":[{"path":"/a/one.txt"},{"path":"/a/two.txt"},{"path":"/a/three.txt"},{"path":"/a/four.txt"}],"rawInput":{}},"options":[]}}"#;
+    match &p.on_line(gate).events[0] {
+        AgentEvent::GateRequested {
+            gate: GateRequest::Permission { command, .. },
+        } => assert_eq!(command, "/a/one.txt, /a/two.txt (+2 more)"),
+        e => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn permission_without_target_keeps_title() {
+    let mut p = ready();
+    let gate = r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"ses_1","toolCall":{"toolCallId":"c1","title":"Fetch the page","kind":"fetch","status":"pending","locations":[],"rawInput":{"url":"https://example.com"}},"options":[]}}"#;
+    match &p.on_line(gate).events[0] {
+        AgentEvent::GateRequested {
+            gate:
+                GateRequest::Permission {
+                    command,
+                    explanation,
+                    ..
+                },
+        } => {
+            assert_eq!(command, "Fetch the page");
+            assert_eq!(explanation, "fetch: Fetch the page");
         }
         e => panic!("{e:?}"),
     }

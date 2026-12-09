@@ -1009,6 +1009,7 @@ impl AcpProtocol {
             .unwrap_or_default();
         let kind = s(&tool, "kind");
         let title = s(&tool, "title");
+        let target = permission_target(&tool);
         let session_id = params.get("sessionId").and_then(Value::as_str);
         // A subagent's request is named by the subagent, since a gate cannot be scoped to it.
         let owner_name = session_id
@@ -1017,6 +1018,8 @@ impl AcpProtocol {
         let gate_owner = session_id
             .and_then(|sid| self.tasks.gate_owner(sid))
             .unwrap_or_default();
+        // The target is what the user approves, so it is the command; the explanation keeps the
+        // title (and kind) as the human-readable summary.
         let base = if kind.is_empty() {
             title.to_string()
         } else {
@@ -1030,7 +1033,11 @@ impl AcpProtocol {
                 .cloned()
                 .unwrap_or_else(|| if kind.is_empty() { "tool" } else { kind }.to_string()),
             kind: Self::map_tool_kind(kind, self.tools.get(&routing_id).map(String::as_str)),
-            command: title.to_string(),
+            command: if target.is_empty() {
+                title.to_string()
+            } else {
+                target
+            },
             cwd: tool
                 .get("rawInput")
                 .map(|r| s(r, "cwd").to_string())
@@ -2030,6 +2037,44 @@ pub fn config_models(container: &Value) -> (Vec<ModelInfo>, Option<String>) {
 
 /// One ACP `PermissionOption` (`{optionId, name, kind}`) as a choice: the agent's own id,
 /// wording and kind.
+/// What a permission asks about, for the user to read before approving: the command line of a
+/// shell call (`rawInput.command`), else the paths the call touches (`locations`). Empty when the
+/// request names neither; the caller then falls back to the title. Nothing is inferred.
+pub(crate) fn permission_target(tool: &Value) -> String {
+    let command = tool.get("rawInput").map_or("", |raw| s(raw, "command"));
+    if !command.is_empty() {
+        return command.to_string();
+    }
+    let paths: Vec<String> = tool
+        .get("locations")
+        .and_then(Value::as_array)
+        .map(|locations| {
+            locations
+                .iter()
+                .filter_map(|l| l.get("path").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    join_targets(&paths)
+}
+
+/// Joins what a permission asks about, distinct and non-empty: all of up to two items, then how
+/// many more there are (`a, b (+2 more)`).
+pub(crate) fn join_targets(items: &[String]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for item in items.iter().map(String::as_str).filter(|i| !i.is_empty()) {
+        if !unique.contains(&item) {
+            unique.push(item);
+        }
+    }
+    match unique.as_slice() {
+        [] => String::new(),
+        [a] => a.to_string(),
+        [a, b] => format!("{a}, {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b} (+{} more)", rest.len()),
+    }
+}
+
 fn acp_choice(o: &Value) -> Option<GateChoice> {
     let id = opt_s(o, "optionId")?;
     let kind = match s(o, "kind") {

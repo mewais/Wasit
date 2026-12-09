@@ -1066,6 +1066,16 @@ fn an_unloaded_subagents_permission_is_raised_from_the_bridge_and_answered_on_th
         1
     );
     assert_eq!(task_ends(&r.events), [(child, "completed".into(), true)]);
+    let gate = r.events.iter().find_map(|e| match e {
+        AgentEvent::GateRequested {
+            gate: gate @ GateRequest::Permission { .. },
+        } => Some(gate),
+        _ => None,
+    });
+    assert!(
+        matches!(gate, Some(GateRequest::Permission { command, .. }) if command == "touch $PROBE/fixture/perm_marker.txt"),
+        "the gate names the command it approves: {gate:?}"
+    );
 }
 
 #[test]

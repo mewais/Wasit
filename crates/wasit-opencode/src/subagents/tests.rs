@@ -76,6 +76,8 @@ const ALLOWED_KEYS: &[&str] = &[
     "message",
     "id",
     "permission",
+    // The patterns a permission asks for: the one content exception (the user approves them).
+    "patterns",
     "jobs",
     "reason",
     "command",
@@ -91,7 +93,7 @@ fn assert_content_free(note: &Value) {
         );
     }
     let text = note.to_string();
-    for needle in ["patterns", "title", "metadata", "[[", "$PROBE"] {
+    for needle in ["title", "metadata", "[[", "$PROBE"] {
         assert!(!text.contains(needle), "{needle} leaked into {note}");
     }
 }
@@ -163,22 +165,30 @@ fn bg_recording_maps_to_content_free_notifications() {
 }
 
 #[test]
-fn unloaded_permission_recording_reports_id_and_tool_only() {
+fn subagent_permission_shows_patterns() {
     let payloads = sse_payloads("subagent_permission_unloaded");
     let asked = payload_of_type(&payloads, "permission.asked");
     assert_eq!(asked.len(), 1);
-    let pattern = asked[0]["properties"]["patterns"][0]
-        .as_str()
+    let recorded: Vec<&str> = asked[0]["properties"]["patterns"]
+        .as_array()
         .unwrap()
-        .to_string();
-    assert!(!pattern.is_empty());
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(recorded, ["touch $PROBE/fixture/perm_marker.txt"]);
     let note = Tracker::default().on_event(asked[0]).notes.remove(0);
     assert_eq!(note["kind"], "permission.asked");
     assert_eq!(note["id"], asked[0]["properties"]["id"]);
     assert_eq!(note["session"], asked[0]["properties"]["sessionID"]);
     assert_eq!(note["permission"], "bash");
-    assert_content_free(&note);
-    assert!(!note.to_string().contains(&pattern));
+    assert_eq!(note["patterns"], json!(recorded));
+    // Only the patterns may carry Kilo's content here; the rest of the note stays content-free.
+    let obj = note.as_object().unwrap();
+    for k in obj.keys() {
+        assert!(ALLOWED_KEYS.contains(&k.as_str()), "unexpected key {k}");
+    }
+    let rest = json!({"id": note["id"], "kind": note["kind"], "session": note["session"], "permission": note["permission"]});
+    assert_content_free(&rest);
 }
 
 #[test]

@@ -31,10 +31,11 @@
 //!   and never reports the state as idle. A stream that ends after the protocol closed the
 //!   bridge's stdin is a normal shutdown: no `state_lost`.
 //! - **Content-free.** Notifications carry ids, statuses, counts and token numbers. Prompts,
-//!   message text, tool input, permission patterns, job titles and metadata never leave the
-//!   bridge. The exceptions are shell output and `question.asked`: `_wasit/kilo` may carry the
-//!   user's own `!` command result (stdout/stderr) so the transcript can show it, and the
-//!   questions the agent asked so the user can read and answer them.
+//!   message text, tool input, job titles and metadata never leave the bridge. The exceptions
+//!   are shell output, `question.asked` and `permission.asked` `patterns`: `_wasit/kilo` may
+//!   carry the user's own `!` command result (stdout/stderr) so the transcript can show it, the
+//!   questions the agent asked so the user can read and answer them, and the patterns a
+//!   permission asks for (the command line or the paths) so the user can see what they approve.
 //! - **Background jobs** are fetched when a session event shows that a child of a session is
 //!   changing, not on a timer.
 //!
@@ -42,7 +43,7 @@
 //!
 //! `session.created {session, parent?}`, `session.status {session, status}`,
 //! `session.idle {session}`, `tokens {session, input, output, reasoning, cache_read,
-//! cache_write, cost}`, `permission.asked {id, session, permission}`,
+//! cache_write, cost}`, `permission.asked {id, session, permission, patterns}`,
 //! `background_jobs {session, jobs:[{id,type,status}]}`, `background_jobs_failed {session}`,
 //! `state_lost {reason}` (`connect` | `stream_closed` | `stream_error`), `command_result
 //! {command, status}`, `command_failed {command, reason, status?}`.
@@ -117,6 +118,15 @@ impl<W: Write> Out<W> {
 
 fn str_of(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// The string items of a JSON array (non-strings dropped), as a JSON array.
+fn strings_of(v: Option<&Value>) -> Value {
+    let items: Vec<&str> = v
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    json!(items)
 }
 
 fn num_of(v: Option<&Value>, key: &str) -> Value {
@@ -266,12 +276,14 @@ impl Tracker {
                 else {
                     return m;
                 };
-                // Only the tool name: the patterns are the command or path itself.
+                // The patterns are what the user approves (a command line or paths), so they
+                // travel as the one content exception for permissions. Metadata does not.
                 m.notes.push(json!({
                     "kind": "permission.asked",
                     "id": id,
                     "session": session,
                     "permission": str_of(props, "permission").unwrap_or_default(),
+                    "patterns": strings_of(props.get("patterns")),
                 }));
             }
             "question.asked" => {
@@ -373,6 +385,8 @@ pub enum Note {
         id: String,
         session: String,
         permission: String,
+        /// What the request asks for: the command line or the paths, as Kilo states them.
+        patterns: Vec<String>,
     },
     QuestionAsked {
         id: String,
@@ -455,6 +469,15 @@ pub fn parse_note(params: &Value) -> Option<Note> {
             id: text("id")?,
             session: text("session")?,
             permission: text("permission").unwrap_or_default(),
+            patterns: params
+                .get("patterns")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|p| p.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
         },
         "question.asked" => Note::QuestionAsked {
             id: text("id")?,
