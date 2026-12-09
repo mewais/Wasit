@@ -496,7 +496,7 @@ fn discovery_parsers() {
         stdout: r#"[{"id":"ses_1","title":"t","updated":5,"directory":"/p"},{"title":"no id"}]"#
             .into(),
     };
-    match parse_sessions(&out).unwrap() {
+    match parse_sessions(None, &out).unwrap() {
         Discovered::Sessions(s) => {
             assert_eq!(s.len(), 1);
             assert_eq!(s[0].project.as_deref(), Some("/p"));
@@ -504,17 +504,23 @@ fn discovery_parsers() {
         }
         d => panic!("{d:?}"),
     }
-    assert!(parse_sessions(&ProbeOutput::Exec {
-        exit_code: Some(1),
-        stdout: String::new()
-    })
+    assert!(parse_sessions(
+        None,
+        &ProbeOutput::Exec {
+            exit_code: Some(1),
+            stdout: String::new()
+        }
+    )
     .is_err());
     // No sessions: the CLI prints nothing.
     assert_eq!(
-        parse_sessions(&ProbeOutput::Exec {
-            exit_code: Some(0),
-            stdout: "\n".into()
-        })
+        parse_sessions(
+            None,
+            &ProbeOutput::Exec {
+                exit_code: Some(0),
+                stdout: "\n".into()
+            }
+        )
         .unwrap(),
         Discovered::Sessions(vec![])
     );
@@ -1532,12 +1538,97 @@ fn a_huge_session_title_is_bounded() {
         exit_code: Some(0),
         stdout: list.to_string(),
     };
-    let Discovered::Sessions(s) = parse_sessions(&out).unwrap() else {
+    let Discovered::Sessions(s) = parse_sessions(Some("/p"), &out).unwrap() else {
         panic!("not sessions");
     };
     assert_eq!(s[0].title.chars().count(), limits::TITLE_CHARS);
     assert!(s[0].title.ends_with(CUT));
     assert_eq!(s[1].title, "short");
+}
+
+fn session_ids(project: Option<&str>, list: serde_json::Value) -> Vec<String> {
+    let out = ProbeOutput::Exec {
+        exit_code: Some(0),
+        stdout: list.to_string(),
+    };
+    match parse_sessions(project, &out).unwrap() {
+        Discovered::Sessions(s) => s.into_iter().map(|s| s.id).collect(),
+        d => panic!("{d:?}"),
+    }
+}
+
+#[test]
+fn other_directory_sessions_are_dropped() {
+    let ids = session_ids(
+        Some("/work/proj"),
+        json!([
+            {"id":"ses_in","title":"a","updated":1,"directory":"/work/proj"},
+            {"id":"ses_sub","title":"b","updated":2,"directory":"/work/proj/sub"},
+            {"id":"ses_parent","title":"c","updated":3,"directory":"/work"},
+            {"id":"ses_prefix","title":"d","updated":4,"directory":"/work/proj-2"},
+        ]),
+    );
+    assert_eq!(ids, vec!["ses_in"]);
+}
+
+#[test]
+fn child_sessions_are_dropped() {
+    let ids = session_ids(
+        Some("/p"),
+        json!([
+            {"id":"ses_top","title":"t","updated":1,"directory":"/p"},
+            {"id":"ses_child","title":"c","updated":2,"directory":"/p","parentID":"ses_top"},
+            {"id":"ses_child2","title":"c","updated":3,"directory":"/p","parentId":"ses_top"},
+            {"id":"ses_child3","title":"c","updated":4,"directory":"/p","parent_id":"ses_top"},
+            {"id":"ses_null_parent","title":"n","updated":5,"directory":"/p","parentID":null},
+        ]),
+    );
+    assert_eq!(ids, vec!["ses_top", "ses_null_parent"]);
+}
+
+#[test]
+fn trailing_slash_and_dot_paths_match() {
+    let ids = session_ids(
+        Some("/work/p"),
+        json!([
+            {"id":"a","title":"","updated":1,"directory":"/work/p/"},
+            {"id":"b","title":"","updated":1,"directory":"/work/./p"},
+            {"id":"c","title":"","updated":1,"directory":"/work/x/../p"},
+            {"id":"d","title":"","updated":1,"directory":"/work//p//"},
+            {"id":"e","title":"","updated":1,"directory":"/work/p/./../x"},
+        ]),
+    );
+    assert_eq!(ids, vec!["a", "b", "c", "d"]);
+    // Requested path with a trailing slash matches a plain entry too.
+    let ids = session_ids(
+        Some("/work/p/"),
+        json!([{"id":"a","title":"","updated":1,"directory":"/work/p"}]),
+    );
+    assert_eq!(ids, vec!["a"]);
+}
+
+#[test]
+fn windows_paths_match_case_insensitively() {
+    use super::same_directory;
+    assert!(same_directory(r"C:\Work\Proj", "c:/work/proj/", true));
+    assert!(same_directory("C:/Work/Proj", r"c:\work\.\proj", true));
+    assert!(!same_directory(r"C:\Work\Proj", r"C:\Work\Other", true));
+    // Off Windows, `\` is an ordinary filename character and case is significant.
+    assert!(!same_directory(r"/work\proj", "/work/proj", false));
+    assert!(!same_directory("/Work/Proj", "/work/proj", false));
+}
+
+#[test]
+fn entries_without_directory_are_kept() {
+    let ids = session_ids(
+        Some("/p"),
+        json!([
+            {"id":"old","title":"no dir","updated":1},
+            {"id":"nul","title":"null dir","updated":2,"directory":null},
+            {"id":"other","title":"x","updated":3,"directory":"/elsewhere"},
+        ]),
+    );
+    assert_eq!(ids, vec!["old", "nul"]);
 }
 
 #[test]

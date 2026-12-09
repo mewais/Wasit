@@ -287,7 +287,10 @@ impl DriverDescriptor for AcpDescriptor {
                         // The CLI lists the sessions of the project it runs in.
                         cwd: ctx.project.clone(),
                     },
-                    parse: std::sync::Arc::new(parse_sessions),
+                    parse: {
+                        let project = ctx.project.clone();
+                        std::sync::Arc::new(move |out| parse_sessions(project.as_deref(), out))
+                    },
                 },
             ],
         );
@@ -673,8 +676,15 @@ pub fn parse_models(out: &ProbeOutput) -> Result<Discovered, String> {
     Ok(Discovered::Models(models))
 }
 
-/// Parse `<bin> session list --format json`.
-pub fn parse_sessions(out: &ProbeOutput) -> Result<Discovered, String> {
+/// Parse `<bin> session list --format json`, keeping only the sessions of `project`.
+///
+/// The CLI scopes its list by project id and directory, but a project can have sessions in
+/// several of its folders, so every entry's `directory` is checked against `project` here.
+/// Entries that carry a parent id are child/subagent sessions, which are not resumable
+/// top-level conversations, and are dropped. Entries without a `directory` field (older CLIs
+/// do not report one) are kept, since they cannot be attributed to another folder. With
+/// `project` = `None` there is no directory to compare against, so nothing is filtered by it.
+pub fn parse_sessions(project: Option<&str>, out: &ProbeOutput) -> Result<Discovered, String> {
     let stdout = exec_stdout(out)?;
     // With no sessions for the project the CLI prints nothing at all (verified with opencode
     // 1.19.6 and kilo 7.8.27).
@@ -688,6 +698,7 @@ pub fn parse_sessions(out: &ProbeOutput) -> Result<Discovered, String> {
         .ok_or_else(|| "session list is not a JSON array".to_string())?;
     Ok(Discovered::Sessions(
         arr.iter()
+            .filter(|e| !is_child_session(e) && in_project(e, project))
             .filter_map(|e| {
                 Some(ResumableSession {
                     id: e.get("id")?.as_str()?.to_string(),
@@ -706,6 +717,67 @@ pub fn parse_sessions(out: &ProbeOutput) -> Result<Discovered, String> {
             })
             .collect(),
     ))
+}
+
+/// Whether a session entry belongs to `project`. Entries without a `directory` (or no project
+/// to compare against) are kept; see `parse_sessions`.
+fn in_project(e: &Value, project: Option<&str>) -> bool {
+    match (project, e.get("directory").and_then(Value::as_str)) {
+        (Some(want), Some(dir)) => same_directory(want, dir, cfg!(windows)),
+        _ => true,
+    }
+}
+
+/// Whether a session entry carries a parent id (`parentID`, `parentId` or `parent_id`), i.e. it
+/// is a child/subagent session. A `null` parent is a top-level session.
+fn is_child_session(e: &Value) -> bool {
+    ["parentID", "parentId", "parent_id"]
+        .iter()
+        .any(|k| e.get(*k).is_some_and(|v| !v.is_null()))
+}
+
+/// Whether two directory strings name the same folder, compared lexically (the filesystem is
+/// never touched). `windows` selects Windows rules: `\` and `/` are separators and comparison
+/// is case-insensitive. Otherwise only `.`, `..`, empty components and trailing slashes are
+/// normalized, and case is significant.
+fn same_directory(a: &str, b: &str, windows: bool) -> bool {
+    normalize_directory(a, windows) == normalize_directory(b, windows)
+}
+
+/// Canonical lexical form of a directory: separators unified, `.` and empty components and
+/// trailing slashes removed, `..` resolved against the preceding component (an absolute root
+/// absorbs leading `..`), and lowercased on Windows.
+fn normalize_directory(path: &str, windows: bool) -> String {
+    let unified = if windows {
+        path.replace('\\', "/")
+    } else {
+        path.to_string()
+    };
+    let absolute = unified.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for c in unified.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(&last) if last != ".." => {
+                    parts.pop();
+                }
+                _ if !absolute => parts.push(".."),
+                _ => {}
+            },
+            c => parts.push(c),
+        }
+    }
+    let mut out = String::new();
+    if absolute {
+        out.push('/');
+    }
+    out.push_str(&parts.join("/"));
+    if windows {
+        out.to_lowercase()
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]
