@@ -121,25 +121,21 @@ impl Drop for Interest {
             *n = n.saturating_sub(1);
             *n
         });
+        // Host-wide facts (project `None`) outlive their subscribers: they are small, one set per
+        // driver, and a launch that waited for them should not leave the host cold for the next.
+        // Only a project's own entries are evicted with its last subscriber.
         if left == Some(0) {
             st.subscribers.remove(&self.project);
-            let remove_entries = self.project.is_some() || st.subscribers.is_empty();
-            if remove_entries {
-                st.entries.retain(|(p, _), _| *p != self.project);
-                st.again.retain(|(p, _)| *p != self.project);
-                st.waiting_on_host.retain(|(p, _)| *p != self.project);
-                st.rerun_after_host.retain(|(p, _)| *p != self.project);
-                st.folder_errors.retain(|(p, _)| *p != self.project);
+            if let Some(project) = &self.project {
+                let is_project = |p: &Option<String>| p.as_ref() == Some(project);
+                st.entries.retain(|(p, _), _| !is_project(p));
+                st.again.retain(|(p, _)| !is_project(p));
+                st.waiting_on_host.retain(|(p, _)| !is_project(p));
+                st.rerun_after_host.retain(|(p, _)| !is_project(p));
+                st.folder_errors.retain(|(p, _)| !is_project(p));
             }
         }
-        if st.subscribers.is_empty() {
-            // `inflight` is left alone: a run still going clears its own slot when it finishes.
-            st.entries.clear();
-            st.again.clear();
-            st.waiting_on_host.clear();
-            st.rerun_after_host.clear();
-            st.folder_errors.clear();
-        }
+        // `inflight` is left alone: a run still going clears its own slot when it finishes.
     }
 }
 
@@ -1424,7 +1420,12 @@ mod lifetime_tests {
         assert!(!left.contains(&Some("p".into())), "{left:?}");
         assert!(left.contains(&Some("q".into())), "{left:?}");
         drop(q);
-        assert!(projects(&d).is_empty(), "{:?}", projects(&d));
+        // Only the host-wide entries remain: they outlive their subscribers.
+        assert!(
+            projects(&d).iter().all(|p| p.is_none()),
+            "{:?}",
+            projects(&d)
+        );
     }
 
     #[test]
@@ -1714,6 +1715,82 @@ mod host_facts_tests {
             st.waiting_on_host,
             st.inflight
         );
+    }
+
+    /// The host-wide entry of `driver` as the inventory reports it.
+    fn host_of(d: &Discovery, driver: &DriverId) -> DriverInventory {
+        d.inventory(None)
+            .drivers
+            .into_iter()
+            .find(|e| e.driver == *driver)
+            .expect("the driver is registered")
+    }
+
+    /// Host facts settle under a subscription; when its last subscriber leaves they stay
+    /// cached, so the next request is answered from them without a new probe run.
+    #[tokio::test]
+    async fn host_facts_survive_last_subscriber_leaving() {
+        let claude = DriverId::new("claude");
+        let d = discovery_without_agent(&claude);
+        let sub = d.subscribe(Some("/no/such/project".to_string()), None);
+        settle(&d).await;
+        let before = host_of(&d, &claude);
+        assert!(
+            !before.refreshing,
+            "the host settled under the subscription"
+        );
+        assert!(before.refreshed_at_ms > 0, "the host was probed");
+
+        drop(sub);
+        let after = host_of(&d, &claude);
+        assert!(
+            !after.refreshing,
+            "the host is not refreshing after the drop"
+        );
+        assert_eq!(after.refreshed_at_ms, before.refreshed_at_ms);
+        assert!(
+            !lock(&d.inner.state)
+                .inflight
+                .contains(&(None, claude.clone())),
+            "no probe run of the host was started"
+        );
+
+        settle(&d).await;
+        let later = host_of(&d, &claude);
+        assert!(!later.refreshing);
+        assert_eq!(
+            later.refreshed_at_ms, before.refreshed_at_ms,
+            "no new probe run"
+        );
+        assert_invariant(&d);
+    }
+
+    /// The last subscriber of a project leaving evicts that project's entries (the memory bound
+    /// for many folders), while the host-wide entries stay.
+    #[tokio::test]
+    async fn project_entries_still_evicted() {
+        let claude = DriverId::new("claude");
+        let d = discovery_without_agent(&claude);
+        let proj = "/no/such/project".to_string();
+        let sub = d.subscribe(Some(proj.clone()), None);
+        settle(&d).await;
+        let has_project = |d: &Discovery| {
+            lock(&d.inner.state)
+                .entries
+                .keys()
+                .any(|(p, _)| p.as_deref() == Some(proj.as_str()))
+        };
+        assert!(has_project(&d), "the project was probed");
+
+        drop(sub);
+        assert!(!has_project(&d), "the project's entries are evicted");
+        assert!(
+            lock(&d.inner.state)
+                .entries
+                .contains_key(&(None, claude.clone())),
+            "the host-wide entry stays"
+        );
+        assert_invariant(&d);
     }
 }
 
