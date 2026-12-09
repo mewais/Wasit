@@ -87,6 +87,9 @@ struct State {
     /// Project entries waiting for the host-wide refresh of their driver to complete. Their
     /// `refreshing` flag stays true until the host entry finishes and copies its facts over.
     waiting_on_host: std::collections::BTreeSet<Key>,
+    /// Project entries whose `error` is their own: the project folder does not resolve. Any
+    /// other error of a project entry is the host's, copied from the host-wide entry.
+    folder_errors: std::collections::BTreeSet<Key>,
     /// Live subscriptions per project. A project nobody subscribes to any more has its entries
     /// evicted (see [`Interest`]).
     subscribers: BTreeMap<Option<String>, usize>,
@@ -113,12 +116,14 @@ impl Drop for Interest {
                 st.entries.retain(|(p, _), _| *p != self.project);
                 st.again.retain(|(p, _)| *p != self.project);
                 st.waiting_on_host.retain(|(p, _)| *p != self.project);
+                st.folder_errors.retain(|(p, _)| *p != self.project);
             }
         }
         if st.subscribers.is_empty() {
             st.entries.clear();
             st.again.clear();
             st.waiting_on_host.clear();
+            st.folder_errors.clear();
         }
     }
 }
@@ -153,6 +158,7 @@ impl Discovery {
                     entries: BTreeMap::new(),
                     again: Default::default(),
                     waiting_on_host: Default::default(),
+                    folder_errors: Default::default(),
                     subscribers: BTreeMap::new(),
                 }),
                 version: watch::channel(0).0,
@@ -408,14 +414,15 @@ impl Discovery {
         matches!(kind, DiscoveryKind::Sessions | DiscoveryKind::Config)
     }
 
-    fn copy_host_facts(dst: &mut DriverInventory, src: &DriverInventory) {
+    /// Copy the host-wide entry's facts onto a project entry. Every host update overwrites the
+    /// host part, so a host error that has cleared clears on the projects too. `own_error` says
+    /// the project's `error` is its own (its folder does not resolve) and is kept.
+    fn copy_host_facts(dst: &mut DriverInventory, src: &DriverInventory, own_error: bool) {
         dst.command = src.command.clone();
         dst.installed = src.installed;
         dst.binary_path = src.binary_path.clone();
-        if dst.warning.is_none() {
-            dst.warning = src.warning.clone();
-        }
-        if dst.error.is_none() {
+        dst.warning = src.warning.clone();
+        if !own_error {
             dst.error = src.error.clone();
         }
         dst.version = src.version.clone();
@@ -424,6 +431,7 @@ impl Discovery {
     }
 
     async fn run_refresh(&self, desc: Arc<dyn DriverDescriptor>, key: Key) {
+        lock(&self.inner.state).folder_errors.remove(&key);
         let cfg = &self.inner.cfg;
         let ov = cfg.overrides.get(&key.1).cloned().unwrap_or_default();
         let command = cfg.commands.get(&key.1);
@@ -469,10 +477,11 @@ impl Discovery {
                     let error = e.to_string();
                     // What the folder cannot change (version, models, modes) comes from the
                     // host-wide inventory when it has one.
-                    let global = lock(&self.inner.state)
-                        .entries
-                        .get(&(None, key.1.clone()))
-                        .cloned();
+                    let global = {
+                        let mut st = lock(&self.inner.state);
+                        st.folder_errors.insert(key.clone());
+                        st.entries.get(&(None, key.1.clone())).cloned()
+                    };
                     self.finish(&key, |e| {
                         e.command = command.clone();
                         e.warning = None;
@@ -616,7 +625,8 @@ impl Discovery {
             }
             if let Some(global) = global.as_ref() {
                 self.update(&key, |e| {
-                    Self::copy_host_facts(e, global);
+                    // The folder resolved (no folder error of its own, see the top of the run).
+                    Self::copy_host_facts(e, global, false);
                     if waiting_on_host {
                         e.refreshing = true;
                     }
@@ -653,34 +663,36 @@ impl Discovery {
                 }
             }
             if let Some((global, host_refreshing_after)) = host_snapshot {
-                let waiting: Vec<Key> = st
-                    .waiting_on_host
-                    .iter()
+                let projects: Vec<Key> = st
+                    .entries
+                    .keys()
                     .filter(|(p, d)| p.is_some() && *d == key.1)
                     .cloned()
                     .collect();
-                if !waiting.is_empty() || host_refreshing_after {
-                    propagate = Some((global, waiting, host_refreshing_after));
-                }
+                propagate = Some((global, projects, host_refreshing_after));
             }
             (again, propagate)
         };
         self.inner.version.send_modify(|v| *v += 1);
-        if let Some((global, waiting, host_refreshing_after)) = propagate {
-            if !waiting.is_empty() {
+        if let Some((global, projects, host_refreshing_after)) = propagate {
+            if !projects.is_empty() {
                 let mut st = lock(&self.inner.state);
-                for key in waiting {
+                for key in projects {
+                    let own_error = st.folder_errors.contains(&key);
                     let keep_refreshing = host_refreshing_after || st.again.contains(&key);
+                    let waiting = st.waiting_on_host.contains(&key);
                     if let Some(e) = st.entries.get_mut(&key) {
-                        Self::copy_host_facts(e, &global);
-                        e.refreshing = keep_refreshing;
+                        Self::copy_host_facts(e, &global, own_error);
+                        if waiting {
+                            e.refreshing = keep_refreshing;
+                        }
+                    }
+                    if waiting {
                         if keep_refreshing {
                             st.waiting_on_host.insert(key.clone());
                         } else {
                             st.waiting_on_host.remove(&key);
                         }
-                    } else {
-                        st.waiting_on_host.remove(&key);
                     }
                 }
                 self.inner.version.send_modify(|v| *v += 1);
@@ -1382,6 +1394,75 @@ mod lifetime_tests {
         assert!(!flag.load(Ordering::Relaxed));
         drop(guard);
         assert!(flag.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod host_facts_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Poll `project`'s entry of `driver` until it is not refreshing and `done` holds (or give up
+    /// after thirty seconds and return the last one seen).
+    async fn until(
+        d: &Discovery,
+        project: Option<&str>,
+        driver: &DriverId,
+        done: impl Fn(&DriverInventory) -> bool,
+    ) -> DriverInventory {
+        let mut last = None;
+        for _ in 0..1500 {
+            let entry = d
+                .inventory(project)
+                .drivers
+                .into_iter()
+                .find(|e| e.driver == *driver)
+                .expect("the driver is registered");
+            if !entry.refreshing && done(&entry) {
+                return entry;
+            }
+            last = Some(entry);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        last.expect("polled at least once")
+    }
+
+    /// A host error (the agent binary is missing) reaches the projects; once the binary is back
+    /// and the host refreshes, the projects drop the error too, without being refreshed themselves.
+    #[tokio::test]
+    async fn host_error_clears_on_projects_after_recovery() {
+        let t = tempfile::tempdir().unwrap();
+        let project = t.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.to_string_lossy().into_owned();
+        let bin = t.path().join("agent");
+        let claude = DriverId::new("claude");
+
+        let mut cfg = DiscoveryConfig::new(crate::default_registry());
+        // The fake agent answers nothing, so its probes would wait out the production deadlines.
+        cfg.exec_timeout = Duration::from_secs(2);
+        cfg.handshake_timeout = Duration::from_secs(2);
+        cfg.list_timeout = Duration::from_secs(2);
+        cfg.commands.set(BTreeMap::from([(
+            claude.clone(),
+            bin.to_string_lossy().into_owned(),
+        )]));
+        let d = Discovery::new(cfg);
+
+        let host = until(&d, None, &claude, |e| e.error.is_some()).await;
+        assert!(host.error.is_some(), "the missing binary is an error");
+        let proj = until(&d, Some(&project), &claude, |e| e.error.is_some()).await;
+        assert!(proj.error.is_some(), "the project shows the host error");
+
+        std::fs::write(&bin, "#!/bin/sh\necho 'claude 1.0.0'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        d.refresh(Some(&claude), None).unwrap();
+
+        let host = until(&d, None, &claude, |e| e.error.is_none()).await;
+        assert!(host.error.is_none(), "the host recovered: {:?}", host.error);
+        let proj = until(&d, Some(&project), &claude, |e| e.error.is_none()).await;
+        assert_eq!(proj.error, host.error);
+        assert_eq!(proj.warning, host.warning);
     }
 }
 

@@ -274,32 +274,42 @@ pub(crate) fn attachments_dir(session_dir: &Path) -> PathBuf {
     session_dir.join("attachments")
 }
 
+/// The extension of each sniffed MIME type a blob is stored under. Blobs of any other type are
+/// [`UNKNOWN_EXT`]. The lookup of a stored blob tries exactly these names (see [`find_blob`]), so
+/// a type added here is found without listing the blobs directory.
+const MIME_EXTS: &[(&str, &str)] = &[
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/gif", "gif"),
+    ("image/webp", "webp"),
+    ("image/svg+xml", "svg"),
+    ("application/pdf", "pdf"),
+    ("text/plain", "txt"),
+    ("text/html", "html"),
+    ("text/markdown", "md"),
+    ("application/json", "json"),
+    ("text/csv", "csv"),
+    ("application/zip", "zip"),
+    ("application/gzip", "gz"),
+    ("audio/mpeg", "mp3"),
+    ("audio/ogg", "ogg"),
+    ("audio/flac", "flac"),
+    ("audio/wav", "wav"),
+    ("video/mp4", "mp4"),
+    ("video/webm", "webm"),
+];
+
+const UNKNOWN_EXT: &str = "bin";
+
 /// The extension of blob `bytes`, from its first 512 bytes alone (the id is their hash, so the
 /// name must depend on nothing else). Unknown binary data is `bin`.
 pub(crate) fn blob_ext(bytes: &[u8]) -> &'static str {
     let head = &bytes[..bytes.len().min(512)];
-    match sniff_mime(head, "").as_str() {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/svg+xml" => "svg",
-        "application/pdf" => "pdf",
-        "text/plain" => "txt",
-        "text/html" => "html",
-        "text/markdown" => "md",
-        "application/json" => "json",
-        "text/csv" => "csv",
-        "application/zip" => "zip",
-        "application/gzip" => "gz",
-        "audio/mpeg" => "mp3",
-        "audio/ogg" => "ogg",
-        "audio/flac" => "flac",
-        "audio/wav" => "wav",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        _ => "bin",
-    }
+    let mime = sniff_mime(head, "");
+    MIME_EXTS
+        .iter()
+        .find(|(m, _)| *m == mime)
+        .map_or(UNKNOWN_EXT, |(_, ext)| ext)
 }
 
 /// Write a blob in the background (once; an existing blob is left alone). Readers of a blob
@@ -326,32 +336,26 @@ pub(crate) fn write_blob(session_dir: &Path, id: String, bytes: Vec<u8>) {
     });
 }
 
-/// A stored blob file of `id` with any extension. Blobs written before extensions were added
-/// have the bare id as their name; those are reported as such (see [`is_legacy`]).
+/// The stored file of blob `id`, if any: the legacy name (the bare id, written before extensions
+/// were added) first, then `<id>.<ext>` for each known extension. The directory is never listed,
+/// so a lookup costs a fixed number of stats whatever the number of blobs. A file under an
+/// extension outside [`MIME_EXTS`] is not found. Any other I/O error is returned.
 async fn find_blob(blobs: &Path, id: &str) -> std::io::Result<Option<PathBuf>> {
-    let mut entries = match tokio::fs::read_dir(blobs).await {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut legacy = None;
-    while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        // Ids are hex, so `<id>.<ext>` splits at the first dot. Temporary files start with a
-        // dot and never match.
-        let extended = name
-            .strip_prefix(id)
-            .and_then(|rest| rest.strip_prefix('.'))
-            .is_some_and(|ext| !ext.is_empty());
-        if extended {
-            return Ok(Some(entry.path()));
-        }
-        if name == id {
-            legacy = Some(entry.path());
+    let legacy = blobs.join(id);
+    if tokio::fs::try_exists(&legacy).await? {
+        return Ok(Some(legacy));
+    }
+    let exts = MIME_EXTS
+        .iter()
+        .map(|(_, ext)| *ext)
+        .chain(std::iter::once(UNKNOWN_EXT));
+    for ext in exts {
+        let path = blobs.join(format!("{id}.{ext}"));
+        if tokio::fs::try_exists(&path).await? {
+            return Ok(Some(path));
         }
     }
-    Ok(legacy)
+    Ok(None)
 }
 
 fn is_legacy(path: &Path, id: &str) -> bool {
@@ -515,15 +519,26 @@ pub(crate) async fn stored_blob(
     }
     let blobs = blobs_dir(session_dir);
     wait_blob(&blobs.join(id)).await;
-    let Some(path) = find_blob(&blobs, id).await.unwrap_or(None) else {
+    let Some(path) = find_blob(&blobs, id)
+        .await
+        .map_err(|e| io(&format!("find blob {id}"), e))?
+    else {
         return Ok(None);
     };
     if !is_legacy(&path, id) {
         return Ok(Some(path));
     }
-    let Ok(head) = read_head(&path).await else {
-        // Gone between the listing and the read.
-        return Ok(None);
+    let head = match read_head(&path).await {
+        Ok(head) => head,
+        // Renamed by another reader since the lookup: the extended name serves it now.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(find_blob(&blobs, id)
+                .await
+                .map_err(|e| io(&format!("find blob {id}"), e))?
+                .filter(|p| !is_legacy(p, id)));
+        }
+        // Any other failure is the caller's to see, not a missing blob.
+        Err(e) => return Err(io(&format!("read blob {id}"), e)),
     };
     Ok(Some(settle(&blobs, id, path, blob_ext(&head)).await))
 }
@@ -992,5 +1007,41 @@ mod tests {
         let blobs = blobs_dir(dir.path());
         assert!(blobs.join(format!("{id}.png")).is_file());
         assert!(!blobs.join(&id).exists());
+    }
+
+    /// Lookups among many stored blobs find the right file under its extension and report a
+    /// missing one as missing. This checks behaviour only: whether the directory is listed
+    /// cannot be observed without a seam (and the test runs as root, so permissions cannot
+    /// stand in for one).
+    #[tokio::test]
+    async fn lookup_does_not_list_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = blobs_dir(dir.path());
+        tokio::fs::create_dir_all(&blobs).await.unwrap();
+        for i in 0..2000 {
+            tokio::fs::write(blobs.join(format!("other{i}.png")), b"x")
+                .await
+                .unwrap();
+        }
+        let bytes = b"%PDF-1.4 among many";
+        let id = blob_id(bytes);
+        restore_blob(dir.path(), &id, bytes).await.unwrap();
+        let p = stored_blob(dir.path(), &id).await.unwrap().unwrap();
+        assert_eq!(p, blobs.join(format!("{id}.pdf")));
+        let missing = blob_id(b"never stored");
+        assert!(stored_blob(dir.path(), &missing).await.unwrap().is_none());
+    }
+
+    /// A legacy entry that exists but cannot be read is an I/O error, not a missing blob. A
+    /// directory of the blob's name stands in: it opens, but reading it fails.
+    #[tokio::test]
+    async fn legacy_read_error_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = blob_id(b"legacy directory");
+        tokio::fs::create_dir_all(blobs_dir(dir.path()).join(&id))
+            .await
+            .unwrap();
+        let err = stored_blob(dir.path(), &id).await.unwrap_err();
+        assert!(matches!(err, RuntimeError::Io(_)), "{err:?}");
     }
 }
