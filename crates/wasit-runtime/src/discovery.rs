@@ -81,12 +81,24 @@ type Key = (Option<String>, DriverId);
 
 struct State {
     entries: BTreeMap<Key, DriverInventory>,
-    /// Entries asked to refresh while a refresh was running: it runs again when that one ends
+    /// Entries with a probe run spawned and not yet finished. Kept apart from the published
+    /// `refreshing` flag, which also stays true while an entry waits on the host.
+    ///
+    /// Invariants (checked by the tests): every entry with `refreshing` set is in `inflight` or
+    /// in `waiting_on_host`; every key in `again` is in `inflight`; every key in
+    /// `rerun_after_host` is in `waiting_on_host`; every key in `waiting_on_host` is refreshing.
+    inflight: std::collections::BTreeSet<Key>,
+    /// Entries asked to refresh while a run was in flight: it runs again when that one ends
     /// (its results came from an environment or command that has changed since).
     again: std::collections::BTreeSet<Key>,
-    /// Project entries waiting for the host-wide refresh of their driver to complete. Their
-    /// `refreshing` flag stays true until the host entry finishes and copies its facts over.
+    /// Project entries that finished their own probes and wait for the host-wide refresh of
+    /// their driver to complete. Their `refreshing` flag stays true until the host entry
+    /// finishes and copies its facts over; the host's finish releases them, or starts their
+    /// own run when one was asked for meanwhile (see `rerun_after_host`).
     waiting_on_host: std::collections::BTreeSet<Key>,
+    /// Waiting project entries asked to refresh meanwhile. When the host settles, each starts
+    /// its own project-scoped run instead of being released.
+    rerun_after_host: std::collections::BTreeSet<Key>,
     /// Project entries whose `error` is their own: the project folder does not resolve. Any
     /// other error of a project entry is the host's, copied from the host-wide entry.
     folder_errors: std::collections::BTreeSet<Key>,
@@ -116,13 +128,16 @@ impl Drop for Interest {
                 st.entries.retain(|(p, _), _| *p != self.project);
                 st.again.retain(|(p, _)| *p != self.project);
                 st.waiting_on_host.retain(|(p, _)| *p != self.project);
+                st.rerun_after_host.retain(|(p, _)| *p != self.project);
                 st.folder_errors.retain(|(p, _)| *p != self.project);
             }
         }
         if st.subscribers.is_empty() {
+            // `inflight` is left alone: a run still going clears its own slot when it finishes.
             st.entries.clear();
             st.again.clear();
             st.waiting_on_host.clear();
+            st.rerun_after_host.clear();
             st.folder_errors.clear();
         }
     }
@@ -156,8 +171,10 @@ impl Discovery {
                 cfg,
                 state: Mutex::new(State {
                     entries: BTreeMap::new(),
+                    inflight: Default::default(),
                     again: Default::default(),
                     waiting_on_host: Default::default(),
+                    rerun_after_host: Default::default(),
                     folder_errors: Default::default(),
                     subscribers: BTreeMap::new(),
                 }),
@@ -345,9 +362,16 @@ impl Discovery {
         let mut wait_on_host: Vec<Key> = Vec::new();
         {
             let mut st = lock(&self.inner.state);
-            st.waiting_on_host.remove(&key);
-            let e = st
-                .entries
+            // Disjoint field borrows, so the entry and the bookkeeping sets can be used together.
+            let State {
+                entries,
+                inflight,
+                again,
+                waiting_on_host,
+                rerun_after_host,
+                ..
+            } = &mut *st;
+            let e = entries
                 .entry(key.clone())
                 .or_insert_with(|| DriverInventory {
                     driver: driver.clone(),
@@ -369,14 +393,20 @@ impl Discovery {
                     probes: Vec::new(),
                     refreshed_at_ms: 0,
                 });
-            if e.refreshing {
-                st.again.insert(key);
+            if inflight.contains(&key) {
+                again.insert(key);
+                return;
+            }
+            if waiting_on_host.contains(&key) {
+                // Its own probes are done, but they predate this request (a hostenv change can
+                // change the binary the probes run), so they run again once the host settles.
+                rerun_after_host.insert(key);
                 return;
             }
             e.refreshing = true;
+            inflight.insert(key.clone());
             if key.0.is_none() {
-                wait_on_host = st
-                    .entries
+                wait_on_host = entries
                     .keys()
                     .filter(|(p, d)| p.is_some() && *d == key.1)
                     .cloned()
@@ -386,11 +416,12 @@ impl Discovery {
         if !wait_on_host.is_empty() {
             let mut st = lock(&self.inner.state);
             for k in wait_on_host {
-                if let Some(e) = st.entries.get_mut(&k) {
-                    if !e.refreshing {
+                let idle = st.entries.get(&k).is_some_and(|e| !e.refreshing);
+                if idle {
+                    if let Some(e) = st.entries.get_mut(&k) {
                         e.refreshing = true;
-                        st.waiting_on_host.insert(k.clone());
                     }
+                    st.waiting_on_host.insert(k.clone());
                 }
             }
         }
@@ -644,13 +675,17 @@ impl Discovery {
         }
     }
 
-    /// The last update of a refresh: clears `refreshing`, unless a refresh was asked for
+    /// The last update of a run: clears `refreshing`, unless a refresh was asked for
     /// meanwhile, which then starts at once (in the same update, so nobody sees the entry as
-    /// settled in between).
+    /// settled in between). Only this releases the run's slot in `inflight`, so a run that
+    /// ends with no rerun leaves nothing in flight.
     fn finish(&self, key: &Key, f: impl FnOnce(&mut DriverInventory)) {
         let (again, propagate) = {
             let mut st = lock(&self.inner.state);
             let again = st.again.remove(key);
+            if !again {
+                st.inflight.remove(key);
+            }
             let mut propagate: Option<(DriverInventory, Vec<Key>, bool)> = None;
             let mut host_snapshot: Option<(DriverInventory, bool)> = None;
             if let Some(e) = st.entries.get_mut(key) {
@@ -674,24 +709,43 @@ impl Discovery {
             (again, propagate)
         };
         self.inner.version.send_modify(|v| *v += 1);
+        // Project entries whose own run starts now that the host is settled (spawned below,
+        // outside the lock).
+        let mut reruns: Vec<Key> = Vec::new();
         if let Some((global, projects, host_refreshing_after)) = propagate {
             if !projects.is_empty() {
                 let mut st = lock(&self.inner.state);
+                let State {
+                    entries,
+                    inflight,
+                    waiting_on_host,
+                    rerun_after_host,
+                    folder_errors,
+                    ..
+                } = &mut *st;
                 for key in projects {
-                    let own_error = st.folder_errors.contains(&key);
-                    let keep_refreshing = host_refreshing_after || st.again.contains(&key);
-                    let waiting = st.waiting_on_host.contains(&key);
-                    if let Some(e) = st.entries.get_mut(&key) {
+                    let own_error = folder_errors.contains(&key);
+                    let waiting = waiting_on_host.contains(&key);
+                    // A refresh asked for while the project waited: its own probes run now,
+                    // with the host's facts copied when they finish (see `run_refresh`).
+                    let rerun = waiting && !host_refreshing_after && rerun_after_host.remove(&key);
+                    // A project's own run still in flight keeps it refreshing whatever the host does.
+                    let keep_refreshing = host_refreshing_after || inflight.contains(&key) || rerun;
+                    if let Some(e) = entries.get_mut(&key) {
                         Self::copy_host_facts(e, &global, own_error);
                         if waiting {
                             e.refreshing = keep_refreshing;
                         }
                     }
-                    if waiting {
+                    if rerun {
+                        waiting_on_host.remove(&key);
+                        inflight.insert(key.clone());
+                        reruns.push(key);
+                    } else if waiting {
                         if keep_refreshing {
-                            st.waiting_on_host.insert(key.clone());
+                            waiting_on_host.insert(key.clone());
                         } else {
-                            st.waiting_on_host.remove(&key);
+                            waiting_on_host.remove(&key);
                         }
                     }
                 }
@@ -699,11 +753,18 @@ impl Discovery {
             }
         }
         if again {
-            if let Ok(desc) = self.inner.cfg.registry.get(&key.1) {
-                let this = self.clone();
-                let key = key.clone();
-                tokio::spawn(async move { this.run_refresh(desc, key).await });
-            }
+            self.spawn_run(key.clone());
+        }
+        for key in reruns {
+            self.spawn_run(key);
+        }
+    }
+
+    /// Start the probe run of `key` on its own task. The caller has recorded it in `inflight`.
+    fn spawn_run(&self, key: Key) {
+        if let Ok(desc) = self.inner.cfg.registry.get(&key.1) {
+            let this = self.clone();
+            tokio::spawn(async move { this.run_refresh(desc, key).await });
         }
     }
 }
@@ -1463,6 +1524,196 @@ mod host_facts_tests {
         let proj = until(&d, Some(&project), &claude, |e| e.error.is_none()).await;
         assert_eq!(proj.error, host.error);
         assert_eq!(proj.warning, host.warning);
+    }
+
+    /// An entry with the given identity and no facts yet (the host's or a project's).
+    fn idle_entry(driver: &DriverId, project: Option<&str>) -> DriverInventory {
+        DriverInventory {
+            driver: driver.clone(),
+            display_name: String::new(),
+            capabilities: crate::default_registry()
+                .get(driver)
+                .unwrap()
+                .capabilities(),
+            installed: true,
+            command: None,
+            warning: None,
+            binary_path: None,
+            error: None,
+            version: None,
+            models: vec![],
+            modes: vec![],
+            sessions: vec![],
+            not_listed: None,
+            config: vec![],
+            project: project.map(str::to_string),
+            refreshing: false,
+            probes: vec![],
+            refreshed_at_ms: 0,
+        }
+    }
+
+    /// Every refreshing entry has a run in flight or waits on the host; every rerun request
+    /// belongs to a run in flight (`again`) or to a waiting entry (`rerun_after_host`); a
+    /// waiting entry is refreshing.
+    fn assert_invariant(d: &Discovery) {
+        let st = lock(&d.inner.state);
+        for (key, e) in &st.entries {
+            if e.refreshing {
+                assert!(
+                    st.inflight.contains(key) || st.waiting_on_host.contains(key),
+                    "{key:?} refreshes with neither a run in flight nor a host wait"
+                );
+            }
+        }
+        for key in &st.waiting_on_host {
+            assert!(
+                st.entries.get(key).is_some_and(|e| e.refreshing),
+                "{key:?} waits on the host but is not refreshing"
+            );
+        }
+        for key in &st.again {
+            assert!(
+                st.inflight.contains(key),
+                "{key:?} is asked to rerun with no run in flight"
+            );
+        }
+        for key in &st.rerun_after_host {
+            assert!(
+                st.waiting_on_host.contains(key),
+                "{key:?} is asked to rerun after the host with no host wait"
+            );
+        }
+    }
+
+    /// The state hostenv.apply leaves behind: a host run in flight, and a project entry that
+    /// finished its own probes and waits for that run.
+    fn host_running_project_waiting(d: &Discovery, claude: &DriverId, proj: &Option<String>) {
+        let mut st = lock(&d.inner.state);
+        let mut host = idle_entry(claude, None);
+        host.refreshing = true;
+        st.entries.insert((None, claude.clone()), host);
+        st.inflight.insert((None, claude.clone()));
+        let mut p = idle_entry(claude, proj.as_deref());
+        p.refreshing = true;
+        st.entries.insert((proj.clone(), claude.clone()), p);
+        st.waiting_on_host.insert((proj.clone(), claude.clone()));
+    }
+
+    /// Discovery whose agent binary does not exist: any run the test starts fails at once, so
+    /// no real CLI is probed.
+    fn discovery_without_agent(claude: &DriverId) -> Discovery {
+        let cfg = DiscoveryConfig::new(crate::default_registry());
+        cfg.commands.set(BTreeMap::from([(
+            claude.clone(),
+            "/nonexistent/wasit-test-agent".to_string(),
+        )]));
+        Discovery::new(cfg)
+    }
+
+    /// Let the spawned runs finish: until nothing is in flight and nothing refreshes (bounded).
+    async fn settle(d: &Discovery) {
+        for _ in 0..500 {
+            {
+                let st = lock(&d.inner.state);
+                if st.inflight.is_empty() && st.entries.values().all(|e| !e.refreshing) {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// hostenv.apply -> refresh_all while a project entry waits on the host refresh: the
+    /// project reruns its own probes once the host settles, and then settles itself.
+    #[tokio::test]
+    async fn waiting_project_settles_after_refresh_all() {
+        let claude = DriverId::new("claude");
+        let d = discovery_without_agent(&claude);
+        let proj = Some("/no/such/project".to_string());
+        host_running_project_waiting(&d, &claude, &proj);
+        assert_invariant(&d);
+
+        d.refresh_all();
+        assert_invariant(&d);
+        // The host run finishes (twice: the original and the `again` rerun).
+        d.finish(&(None, claude.clone()), |_| {});
+        assert_invariant(&d);
+        {
+            let st = lock(&d.inner.state);
+            assert!(
+                st.entries[&(proj.clone(), claude.clone())].refreshing,
+                "the project still waits for the host's rerun"
+            );
+        }
+        d.finish(&(None, claude.clone()), |_| {});
+        assert_invariant(&d);
+        {
+            // The host is settled; the project's own rerun is in flight.
+            let st = lock(&d.inner.state);
+            assert!(st.inflight.contains(&(proj.clone(), claude.clone())));
+            assert!(!st.waiting_on_host.contains(&(proj.clone(), claude.clone())));
+        }
+
+        settle(&d).await;
+        assert_invariant(&d);
+        let st = lock(&d.inner.state);
+        assert!(
+            !st.entries[&(None, claude.clone())].refreshing,
+            "host settled"
+        );
+        assert!(
+            !st.entries[&(proj.clone(), claude.clone())].refreshing,
+            "project entry stuck refreshing; again={:?} waiting={:?} inflight={:?}",
+            st.again,
+            st.waiting_on_host,
+            st.inflight
+        );
+    }
+
+    /// A refresh of the project itself while it waits on a host refresh, and a host refresh
+    /// asked for again meanwhile: the project still settles once the host has finished.
+    #[tokio::test]
+    async fn refresh_during_host_refresh_settles() {
+        let claude = DriverId::new("claude");
+        let d = discovery_without_agent(&claude);
+        let proj = Some("/no/such/project".to_string());
+        host_running_project_waiting(&d, &claude, &proj);
+
+        d.refresh(Some(&claude), proj.as_deref()).unwrap();
+        assert_invariant(&d);
+        d.refresh_all();
+        assert_invariant(&d);
+        d.finish(&(None, claude.clone()), |_| {});
+        assert_invariant(&d);
+        {
+            let st = lock(&d.inner.state);
+            assert!(
+                st.entries[&(None, claude.clone())].refreshing,
+                "host reruns"
+            );
+            assert!(
+                st.entries[&(proj.clone(), claude.clone())].refreshing,
+                "project still waits for the rerun"
+            );
+        }
+        d.finish(&(None, claude.clone()), |_| {});
+        assert_invariant(&d);
+
+        settle(&d).await;
+        assert_invariant(&d);
+        let st = lock(&d.inner.state);
+        assert!(
+            !st.entries[&(None, claude.clone())].refreshing,
+            "host settled"
+        );
+        assert!(
+            !st.entries[&(proj.clone(), claude.clone())].refreshing,
+            "project entry stuck refreshing; again={:?} waiting={:?} inflight={:?}",
+            st.again,
+            st.waiting_on_host,
+            st.inflight
+        );
     }
 }
 
