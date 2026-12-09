@@ -456,6 +456,7 @@ pub fn project(event: &SessionEvent) -> Option<TrailEntry> {
             code: Code::st(match code {
                 NoticeCode::StopRequested => "stop_requested",
                 NoticeCode::HandshakeDeadline => "handshake_deadline",
+                NoticeCode::StillStarting => "still_starting",
                 NoticeCode::SignalSent => "signal_sent",
                 NoticeCode::PreviousGenerationUnclosed => "previous_generation_unclosed",
                 NoticeCode::StartIgnored => "start_ignored",

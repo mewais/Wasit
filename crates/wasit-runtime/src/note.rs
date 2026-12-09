@@ -64,7 +64,12 @@ pub(crate) enum RuntimeNote {
     },
     /// A graceful stop was requested (`Protocol::encode(Shutdown)`).
     Stop { token: String },
-    /// The handshake deadline passed; the process is being killed.
+    /// The handshake deadline passed while the process was alive; the session is flagged
+    /// `slow_start`, and nothing is killed. Non-fatal: it stays `starting` until the handshake
+    /// completes (the user may stop it), and the process exiting still fails it.
+    StillStarting { after_ms: u64 },
+    /// The handshake deadline passed; the process was killed. Written by older builds only:
+    /// replaying it still fails the session with the handshake reason.
     HandshakeTimeout { after_ms: u64 },
     /// An external gate was raised on the session from outside the CLI protocol (e.g. an
     /// orchestration handoff). It is pending like any CLI gate until answered with

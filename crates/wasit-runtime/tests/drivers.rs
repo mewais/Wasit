@@ -526,10 +526,15 @@ async fn handshake_hang(driver: &str) {
         .build();
     let r = mgr.create(create(d.path(), driver, &sc)).await.unwrap();
     assert_eq!(mgr.snapshot(&r.id).unwrap().phase, Phase::Starting);
-    let snap = wait_phase(&mgr, &r.id, "failed").await;
-    let (reason, tail) = failed_reason(&snap.phase).unwrap();
-    assert!(reason.contains("handshake"), "{reason}");
-    assert!(tail.iter().any(|l| l.contains("network")), "{tail:?}");
+    // Past the deadline the live process is flagged slow, not killed: it stays starting.
+    let snap = wait_snapshot(&mgr, &r.id, "slow start", |s| s.slow_start).await;
+    assert_eq!(snap.phase, Phase::Starting);
+    assert!(snap.pid.is_some(), "{snap:?}");
+    // The user stops it, as with any session.
+    mgr.stop(&r.id).await.unwrap();
+    let snap = wait_phase(&mgr, &r.id, "exited").await;
+    assert!(snap.exit.unwrap().requested);
+    assert!(!snap.slow_start);
 }
 
 #[tokio::test]

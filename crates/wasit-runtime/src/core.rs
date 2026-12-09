@@ -336,6 +336,7 @@ pub(crate) fn blank_snapshot(
         capabilities: caps,
         prompt_input: desc.prompt_input(),
         phase,
+        slow_start: false,
         generation: 0,
         pid: None,
         native_session_id: None,
@@ -1164,6 +1165,7 @@ impl Core {
         self.owed.clear();
         self.close_owed = false;
         self.handshake_done = false;
+        self.snap.slow_start = false;
         self.stop_requested = false;
         self.handshake_timeout = None;
         self.start_t = None;
@@ -1254,6 +1256,8 @@ impl Core {
             self.withdraw_external(request_id, ended.clone(), rec.t, em);
         }
         self.clear_live_state(rec.t);
+        // The process is gone: it is no longer starting, slow or otherwise.
+        self.snap.slow_start = false;
         self.snap.exit = Some(ExitSummary {
             code: info.code,
             signal: info.signal,
@@ -1391,6 +1395,20 @@ impl Core {
                     }),
                     Gen::Running(_) => self.apply_stop(InputId(rec.seq), em, out),
                     Gen::None | Gen::Exited => {}
+                }
+            }
+            NoteKind::Runtime(RuntimeNote::StillStarting { after_ms }) => {
+                // Only while the handshake is still pending: a note that arrives after it
+                // completed describes a session that is no longer slow.
+                if self.handshake_pending() {
+                    self.snap.slow_start = true;
+                    em.push(SessionEventKind::Notice {
+                        message: format!(
+                            "still starting: no handshake after {} s",
+                            after_ms / 1000
+                        ),
+                        code: NoticeCode::StillStarting,
+                    });
                 }
             }
             NoteKind::Runtime(RuntimeNote::HandshakeTimeout { after_ms }) => {
@@ -2933,6 +2951,7 @@ impl Core {
         if let Gen::Running(p) = &self.gen {
             if !self.handshake_done && p.is_ready() {
                 self.handshake_done = true;
+                self.snap.slow_start = false;
                 self.causes.push(PhaseCause::HandshakeDone);
             }
         }
@@ -4495,6 +4514,75 @@ mod tests {
             ]
         );
         sim.assert_replay_exact();
+    }
+
+    /// A claude session whose process started and whose handshake is pending.
+    fn starting_sim() -> Sim {
+        let mut sim = Sim::new();
+        sim.feed(Kind::Spawned, json!({"pid": 1}));
+        sim.note(RuntimeNote::Start {
+            spec: Box::default(),
+            trace: None,
+            earlier: None,
+        });
+        assert_eq!(sim.snap().phase, Phase::Starting);
+        sim
+    }
+
+    /// A still-starting session is flagged (snapshot and notice), not failed.
+    #[test]
+    fn slow_start_flag_and_notice() {
+        let mut sim = starting_sim();
+        let out = sim.note(RuntimeNote::StillStarting { after_ms: 90_000 });
+        assert!(sim.snap().slow_start);
+        assert_eq!(sim.snap().phase, Phase::Starting);
+        assert!(out.events.iter().any(|e| matches!(
+            &e.kind,
+            SessionEventKind::Notice { message, code: NoticeCode::StillStarting }
+                if message == "still starting: no handshake after 90 s"
+        )));
+    }
+
+    /// The handshake completing after the flag clears it.
+    #[test]
+    fn slow_start_then_ready_clears_flag() {
+        let mut sim = starting_sim();
+        sim.note(RuntimeNote::StillStarting { after_ms: 90_000 });
+        assert!(sim.snap().slow_start);
+        sim.feed(Kind::Out, json!(INIT_OK));
+        assert!(!sim.snap().slow_start);
+        assert_eq!(sim.snap().phase, Phase::Idle);
+    }
+
+    /// A process that dies while still starting fails at once, with its own exit reason.
+    #[test]
+    fn crash_during_start_still_fails() {
+        let mut sim = starting_sim();
+        sim.note(RuntimeNote::StillStarting { after_ms: 90_000 });
+        sim.feed(Kind::Exited, json!({"code": 1}));
+        assert!(!sim.snap().slow_start);
+        assert!(matches!(
+            &sim.snap().phase,
+            Phase::Failed { reason, .. } if reason.contains("code 1") && !reason.contains("handshake")
+        ));
+    }
+
+    /// A journal of an older build, which killed the process at the deadline, still replays to
+    /// a failed session with the handshake reason.
+    #[test]
+    fn old_handshake_timeout_note_still_fails_on_replay() {
+        let mut sim = starting_sim();
+        sim.note(RuntimeNote::HandshakeTimeout { after_ms: 90_000 });
+        sim.feed(Kind::Exited, json!({"signal": 15}));
+        let mut replayed = Core::new(wasit_claude::descriptor(), &meta());
+        for rec in &sim.j.recs {
+            replayed.apply(rec);
+        }
+        assert!(!replayed.snapshot().slow_start);
+        assert!(matches!(
+            &replayed.snapshot().phase,
+            Phase::Failed { reason, .. } if reason.contains("handshake within 90000 ms")
+        ));
     }
 
     #[test]

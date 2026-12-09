@@ -52,8 +52,9 @@ impl ShimLauncher {
 /// Deadlines and graces owned by session actors and the manager.
 #[derive(Debug, Clone)]
 pub struct Timeouts {
-    /// From the `start` of a process generation to a completed handshake; past it the process
-    /// is killed and the session is `Failed`.
+    /// From the `start` of a process generation to a completed handshake; past it a session
+    /// still starting is flagged `slow_start` (its process is not killed: the user stops it). A
+    /// process that exits before its handshake still fails the session at once.
     pub handshake: Duration,
     /// From accepting a command to the shim journaling it; past it the requester gets
     /// `Timeout` (the command may still be applied later and then shows in the event stream).

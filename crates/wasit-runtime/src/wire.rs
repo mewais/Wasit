@@ -531,6 +531,11 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub prompt_input: PromptInput,
     pub phase: Phase,
+    /// The process is alive past the handshake deadline and has not completed its handshake:
+    /// it is still starting, and is flagged rather than killed. Cleared when the handshake
+    /// completes or the process ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slow_start: bool,
     /// Process generations so far (1 after create; +1 per continue).
     pub generation: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -778,6 +783,9 @@ pub enum NoticeCode {
     StopRequested,
     /// The handshake deadline passed; the process is being stopped.
     HandshakeDeadline,
+    /// The handshake deadline passed and the process is still alive: it is flagged slow, not
+    /// stopped.
+    StillStarting,
     /// A signal was sent to the process.
     SignalSent,
     /// A new process generation started although the journal never recorded the previous

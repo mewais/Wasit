@@ -1201,14 +1201,14 @@ impl Actor {
         if self.handshake_deadline.is_some_and(|d| d <= now) {
             self.handshake_deadline = None;
             if self.core.handshake_pending() && self.live {
+                // A live process that is still starting is flagged, never killed: it may yet
+                // complete its handshake, and only the user decides to stop it.
                 let after_ms = self.cfg.timeouts.handshake.as_millis() as u64;
                 self.push_op(Op::Note {
-                    data: RuntimeNote::HandshakeTimeout { after_ms }.to_value(),
+                    data: RuntimeNote::StillStarting { after_ms }.to_value(),
                     token: None,
                     attach: false,
                 });
-                self.push_op(Op::Signal(Sig::Term));
-                self.stop_stage = Some((now + self.cfg.timeouts.stop_grace, StopStage::Kill));
             }
         }
         if let Some((t, stage)) = self.stop_stage {
@@ -2747,6 +2747,57 @@ mod tests {
         std::io::Write::write_all(&mut w, b"done\n").unwrap();
         let ShellResult { record, .. } = shell_done(&mut a).await;
         assert_eq!(record.exit_code, Some(0), "{record:?}");
+    }
+
+    /// A handshake deadline that passes while the process is alive journals a non-fatal note and
+    /// no signal: nothing is sent to the process, and the stop escalation is not armed. The note,
+    /// applied, flags the session slow and leaves it starting.
+    #[tokio::test]
+    async fn slow_start_is_flagged_not_killed() {
+        use crate::wire::{NoticeCode, SessionEventKind};
+        let (mut a, _s) = running_with(wasit_claude::descriptor());
+        a.core.apply(&Record {
+            seq: 4,
+            t: 4,
+            kind: Kind::Note,
+            data: RuntimeNote::Start {
+                spec: Box::default(),
+                trace: None,
+                earlier: None,
+            }
+            .to_value(),
+            partial: false,
+        });
+        assert!(a.core.handshake_pending());
+        a.live = true;
+        a.handshake_deadline = Some(Instant::now() - Duration::from_millis(1));
+        a.on_timer();
+        assert!(!a.outbox.iter().any(|op| matches!(op, Op::Signal(_))));
+        assert!(a.stop_stage.is_none());
+        let data = match a.outbox.front() {
+            Some(Op::Note { data, .. }) => data.clone(),
+            _ => panic!("no note journaled at the deadline"),
+        };
+        assert!(matches!(
+            serde_json::from_value::<RuntimeNote>(data.clone()),
+            Ok(RuntimeNote::StillStarting { .. })
+        ));
+        let out = a.core.apply(&Record {
+            seq: 5,
+            t: 5,
+            kind: Kind::Note,
+            data,
+            partial: false,
+        });
+        assert_eq!(a.core.snapshot().phase, Phase::Starting);
+        assert!(a.core.snapshot().slow_start);
+        assert!(out.events.iter().any(|e| matches!(
+            &e.kind,
+            SessionEventKind::Notice {
+                code: NoticeCode::StillStarting,
+                ..
+            }
+        )));
     }
 
     /// A shell that exceeds its timeout is killed and recorded with no exit code.
