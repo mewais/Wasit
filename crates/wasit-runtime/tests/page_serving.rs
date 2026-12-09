@@ -178,6 +178,7 @@ async fn history(
         scope,
         earlier,
         max_bytes,
+        after: None,
     })
     .await
     .unwrap()
@@ -412,6 +413,9 @@ async fn a_log_missing_on_disk_is_rebuilt_by_a_read_without_an_actor() {
     .unwrap();
     let mgr = runtime(d.path()).await;
     mgr.adopt_all().await.unwrap();
+    // Reads serve the log's prefix without waiting for the build (D3); the build publishes the
+    // loaded snapshot once the whole log is on disk.
+    wait_snapshot(&mgr, &resumed, "the offline build", |s| s.loaded).await;
     let rebuilt = oldest_first(walk(&mgr, &resumed, HistoryScope::All, false, 7, Some(300)).await);
     assert_eq!(rebuilt, expected_all);
     let rebuilt_earlier =
@@ -428,4 +432,291 @@ fn the_page_budget_defaults_and_clamps() {
     assert_eq!(page_budget(Some(0)), 1);
     assert_eq!(page_budget(Some(256 << 10)), 256 << 10);
     assert_eq!(page_budget(Some(u32::MAX)), 4 << 20);
+}
+
+/// The paths of a session's event log files.
+fn derived(d: &Path, id: &SessionId) -> PathBuf {
+    d.join("sessions").join(id.as_str()).join("derived")
+}
+
+fn read_ndjson(p: &Path) -> Vec<SessionEvent> {
+    std::fs::read_to_string(p)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// Leaves `id`'s sealed log as a partial derivation: the first half of its events, unsealed, as a
+/// daemon that stopped mid-build leaves it. Returns (the prefix kept, the full list).
+fn unseal_to_prefix(d: &Path, id: &SessionId) -> (Vec<SessionEvent>, Vec<SessionEvent>) {
+    let dir = derived(d, id);
+    let full = read_ndjson(&dir.join("events.ndjson"));
+    assert!(full.len() > 6, "{full:#?}");
+    assert!(read_ndjson(&dir.join("earlier.ndjson")).is_empty());
+    let prefix = full[..full.len() / 2].to_vec();
+    let mut bytes = Vec::new();
+    for e in &prefix {
+        bytes.extend(serde_json::to_vec(e).unwrap());
+        bytes.push(b'\n');
+    }
+    std::fs::write(dir.join("events.ndjson"), bytes).unwrap();
+    let meta = dir.join("meta.json");
+    let mut m: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    m.as_object_mut().unwrap().remove("seal");
+    std::fs::write(&meta, serde_json::to_vec(&m).unwrap()).unwrap();
+    (prefix, full)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward(
+    mgr: &SessionManager,
+    id: &SessionId,
+    after: u64,
+    before: Option<u64>,
+    limit: u32,
+    scope: HistoryScope,
+    earlier: bool,
+    max_bytes: Option<u32>,
+) -> wasit_runtime::wire::HistoryPage {
+    mgr.history_request(HistoryRequest {
+        id: id.clone(),
+        before,
+        limit,
+        scope,
+        earlier,
+        max_bytes,
+        after: Some(after),
+    })
+    .await
+    .unwrap()
+}
+
+/// The pages of a walk forward from `after` (to `before`), oldest first; the walk ends exactly
+/// where `has_more` says nothing newer remains.
+#[allow(clippy::too_many_arguments)]
+async fn walk_forward(
+    mgr: &SessionManager,
+    id: &SessionId,
+    after: u64,
+    before: Option<u64>,
+    scope: HistoryScope,
+    earlier: bool,
+    limit: u32,
+    max_bytes: Option<u32>,
+) -> Vec<Vec<SessionEvent>> {
+    let mut pages = Vec::new();
+    let mut after = after;
+    loop {
+        let page = forward(
+            mgr,
+            id,
+            after,
+            before,
+            limit,
+            scope.clone(),
+            earlier,
+            max_bytes,
+        )
+        .await;
+        assert!(page.events.len() <= limit as usize, "{page:#?}");
+        if page.events.is_empty() {
+            assert!(!page.has_more, "an empty forward page must reach the end");
+            break;
+        }
+        after = page.events.last().unwrap().cursor;
+        let more = page.has_more;
+        pages.push(page.events);
+        if !more {
+            break;
+        }
+    }
+    pages
+}
+
+#[tokio::test]
+async fn forward_pages_concatenate_to_full_list() {
+    let d = TempDir::new();
+    let (resumed, live) = record(d.path()).await;
+    let mgr = runtime(d.path()).await;
+    mgr.adopt_all().await.unwrap();
+    for id in [&resumed, &live] {
+        let all = full(&mgr, id, HistoryScope::All, false).await;
+        let earlier_all = full(&mgr, id, HistoryScope::All, true).await;
+        let cases = cases(&all, &earlier_all);
+        assert!(
+            cases
+                .iter()
+                .any(|(s, _)| matches!(s, HistoryScope::Subagent { .. }))
+                || id == &resumed
+        );
+        for (scope, earlier) in cases {
+            let expected = full(&mgr, id, scope.clone(), earlier).await;
+            let pages = walk_forward(&mgr, id, 0, None, scope.clone(), earlier, 3, Some(400)).await;
+            if expected.len() > 3 {
+                assert!(pages.len() > 1, "{scope:?} earlier={earlier}: one page");
+            }
+            assert_eq!(
+                pages.concat(),
+                expected,
+                "{scope:?} earlier={earlier}: forward pages differ from the full list"
+            );
+            // A window between two cursors: forward from one, bounded by `before`.
+            if expected.len() >= 4 {
+                let (lo, hi) = (expected[0].cursor, expected[expected.len() - 1].cursor);
+                let inner: Vec<SessionEvent> = expected[1..expected.len() - 1].to_vec();
+                let pages =
+                    walk_forward(&mgr, id, lo, Some(hi), scope.clone(), earlier, 2, None).await;
+                assert_eq!(pages.concat(), inner, "{scope:?} earlier={earlier}: window");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn forward_page_has_more_semantics() {
+    let d = TempDir::new();
+    let (_resumed, live) = record(d.path()).await;
+    let mgr = runtime(d.path()).await;
+    mgr.adopt_all().await.unwrap();
+    let all = full(&mgr, &live, HistoryScope::All, false).await;
+    let n = all.len();
+    assert!(n > 4);
+    // Cut by limit with newer events left.
+    let page = forward(&mgr, &live, 0, None, 2, HistoryScope::All, false, None).await;
+    assert_eq!(page.events, all[..2]);
+    assert!(page.has_more);
+    // Exactly the rest: nothing newer remains.
+    let after = all[n - 3].cursor;
+    let page = forward(&mgr, &live, after, None, 2, HistoryScope::All, false, None).await;
+    assert_eq!(page.events, all[n - 2..]);
+    assert!(!page.has_more);
+    // A limit beyond the rest.
+    let page = forward(&mgr, &live, after, None, 50, HistoryScope::All, false, None).await;
+    assert_eq!(page.events, all[n - 2..]);
+    assert!(!page.has_more);
+    // At the end: empty.
+    let page = forward(
+        &mgr,
+        &live,
+        all[n - 1].cursor,
+        None,
+        5,
+        HistoryScope::All,
+        false,
+        None,
+    )
+    .await;
+    assert!(page.events.is_empty());
+    assert!(!page.has_more);
+    // `before` bounds what counts as newer: filled up to it, nothing more.
+    let before = all[3].cursor;
+    let page = forward(
+        &mgr,
+        &live,
+        all[0].cursor,
+        Some(before),
+        2,
+        HistoryScope::All,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(page.events, all[1..3]);
+    assert!(!page.has_more);
+    let page = forward(
+        &mgr,
+        &live,
+        all[0].cursor,
+        Some(all[4].cursor),
+        2,
+        HistoryScope::All,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(page.events, all[1..3]);
+    assert!(page.has_more);
+    // Cut by the byte budget after one event.
+    let page = forward(&mgr, &live, 0, None, 50, HistoryScope::All, false, Some(1)).await;
+    assert_eq!(page.events, all[..1]);
+    assert!(page.has_more);
+}
+
+#[tokio::test]
+async fn history_on_building_log_answers_prefix_immediately() {
+    let d = TempDir::new();
+    let (_resumed, live) = record(d.path()).await;
+    let (prefix, full_list) = unseal_to_prefix(d.path(), &live);
+    let mgr = runtime(d.path()).await;
+    // No offline build can progress: the log stays Building with the prefix it holds.
+    let permits = mgr.hold_replays().await;
+    mgr.adopt_all().await.unwrap();
+    assert!(!mgr.snapshot(&live).unwrap().loaded);
+    let page = history(&mgr, &live, None, 2000, HistoryScope::All, false, None).await;
+    assert_eq!(page.events, prefix);
+    assert!(!page.has_more);
+    let page = forward(&mgr, &live, 0, None, 2000, HistoryScope::All, false, None).await;
+    assert_eq!(page.events, prefix);
+    assert!(!page.has_more);
+    let trail = mgr.trail_page(&live, None, 2000).await.unwrap();
+    assert!(!trail.entries.is_empty());
+    // Once the build runs, the same read serves the whole log.
+    drop(permits);
+    wait_snapshot(&mgr, &live, "the offline build", |s| s.loaded).await;
+    let page = history(&mgr, &live, None, 2000, HistoryScope::All, false, None).await;
+    assert_eq!(page.events, full_list);
+}
+
+#[tokio::test]
+async fn subscribe_during_loading_gets_prefix_then_rest_exactly_once() {
+    use futures::FutureExt;
+    let d = TempDir::new();
+    let (_resumed, live) = record(d.path()).await;
+    let (prefix, full_list) = unseal_to_prefix(d.path(), &live);
+    let mgr = runtime(d.path()).await;
+    let permits = mgr.hold_replays().await;
+    mgr.adopt_all().await.unwrap();
+    let mut sub = mgr.subscribe(&live, None).await.unwrap();
+    let mut got = Vec::new();
+    for _ in 0..prefix.len() {
+        got.push(next(&mut sub).await);
+    }
+    assert_eq!(got, prefix, "the durable prefix first");
+    // The rest is not there yet: the subscription waits for the build (event-driven).
+    assert!(
+        sub.next().now_or_never().is_none(),
+        "delivered past the prefix"
+    );
+    drop(permits);
+    for _ in prefix.len()..full_list.len() {
+        got.push(next(&mut sub).await);
+    }
+    assert_eq!(got, full_list, "prefix then the rest, exactly once");
+
+    // Over an end, a continue and a restart: every event once, in order.
+    for generation in [2u32, 3] {
+        mgr.continue_session(&live).await.unwrap();
+        wait_snapshot(&mgr, &live, "continued", |s| {
+            s.generation == generation && s.phase == Phase::Idle
+        })
+        .await;
+        mgr.stop(&live).await.unwrap();
+        wait_snapshot(&mgr, &live, "stopped", |s| !s.phase.is_live()).await;
+        mgr.close_log(&live).await.unwrap();
+    }
+    let all = history(&mgr, &live, None, 2000, HistoryScope::All, false, None)
+        .await
+        .events;
+    assert!(all.len() > full_list.len());
+    for _ in got.len()..all.len() {
+        got.push(next(&mut sub).await);
+    }
+    assert_eq!(got, all, "every event once, in cursor order");
+    assert!(
+        sub.next().now_or_never().is_none(),
+        "an event delivered twice"
+    );
 }

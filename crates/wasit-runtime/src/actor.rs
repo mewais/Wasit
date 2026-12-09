@@ -90,9 +90,15 @@ pub(crate) enum Msg {
         name: Option<String>,
         reply: UnitReply,
     },
-    /// Registers a live subscriber; the reply says how far the actor has published.
+    /// Registers a live subscriber; the reply says how far the actor has published, or that
+    /// a loading actor holds the subscription (see [`Subscription::Held`]).
     Subscribe {
-        reply: oneshot::Sender<SubscribeReply>,
+        reply: oneshot::Sender<Subscription>,
+    },
+    /// A subscription a loading actor holds with its deferred messages, registered once it has
+    /// loaded (`Busy` when too many messages are held). Made only by the actor itself.
+    HeldSubscribe {
+        reply: oneshot::Sender<Result<SubscribeReply, RuntimeError>>,
     },
 }
 
@@ -116,6 +122,15 @@ impl GateOp {
             GateOp::Resolve { .. } => "resolve_gate",
         }
     }
+}
+
+/// The answer to [`Msg::Subscribe`].
+pub(crate) enum Subscription {
+    /// Registered now.
+    Now(SubscribeReply),
+    /// The actor is loading: it is silent until it has loaded, and answers here then (so a
+    /// subscriber never sees the replay). Meanwhile the subscriber reads the log's prefix.
+    Held(oneshot::Receiver<Result<SubscribeReply, RuntimeError>>),
 }
 
 /// A live subscription handed out by the actor.
@@ -1015,8 +1030,12 @@ impl Actor {
         // The snapshot first: a subscriber that reads the snapshot on an event must see a
         // state at least as new as that event.
         self.publish_snapshot();
-        for e in &events {
-            self.subs.retain(|s| s.offer(e.clone()));
+        // A loading actor is silent: its subscribers are registered only once it has loaded
+        // (see `on_msg`), and read what it publishes meanwhile from the log.
+        if !self.loading {
+            for e in &events {
+                self.subs.retain(|s| s.offer(e.clone()));
+            }
         }
         if let Some(max) = events.iter().map(|e| e.cursor).max() {
             self.last_published = self.last_published.max(max);
@@ -1267,9 +1286,10 @@ impl Actor {
 
     fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Subscribe { reply } => {
-                let r = self.subscribe();
-                let _ = reply.send(r); // requester may have given up
+            Msg::Subscribe { reply } if self.loading => {
+                let (held, answer) = oneshot::channel();
+                let _ = reply.send(Subscription::Held(answer)); // requester may have given up
+                self.on_msg(Msg::HeldSubscribe { reply: held });
             }
             m if self.loading => {
                 if self.deferred.len() >= MAX_PENDING {
@@ -1277,6 +1297,14 @@ impl Actor {
                 } else {
                     self.deferred.push_back(m);
                 }
+            }
+            Msg::Subscribe { reply } => {
+                let r = self.subscribe();
+                let _ = reply.send(Subscription::Now(r)); // requester may have given up
+            }
+            Msg::HeldSubscribe { reply } => {
+                let r = self.subscribe();
+                let _ = reply.send(Ok(r)); // requester may have given up
             }
             Msg::Command {
                 command,
@@ -1634,7 +1662,16 @@ impl Actor {
                 let _ = reply.send(Err(RuntimeError::Busy("session is loading".into())));
                 // requester may have given up
             }
-            Msg::Subscribe { .. } => {}
+            Msg::HeldSubscribe { reply } => {
+                let _ = reply.send(Err(RuntimeError::Busy("session is loading".into())));
+                // requester may have given up
+            }
+            // Never deferred: answered `Held` at once.
+            Msg::Subscribe { reply } => {
+                let (held, answer) = oneshot::channel();
+                let _ = held.send(Err(RuntimeError::Busy("session is loading".into())));
+                let _ = reply.send(Subscription::Held(answer)); // requester may have given up
+            }
         }
     }
 
@@ -2499,6 +2536,67 @@ mod tests {
         let final_snapshot = shown.borrow().clone();
         assert_eq!(*final_snapshot, *expected);
         assert!(final_snapshot.pending_gates.is_empty());
+    }
+
+    /// A loading actor offers nothing to subscribers: a subscription that arrives while it
+    /// loads is held and answered once it has loaded, positioned after everything the replay
+    /// published (which the subscriber reads from the log). Held like any deferred message, so
+    /// bounded: beyond the bound it is refused with `Busy`.
+    #[tokio::test]
+    async fn a_loading_actor_answers_a_subscription_once_loaded() {
+        let (mut a, _s) = ended();
+        a.core = Core::for_session(
+            a.desc.clone(),
+            &a.file.meta(),
+            Some(a.cfg.mode_hints.get(&a.file.meta().driver)),
+        );
+        a.loading = true;
+        let (reply, mut first) = oneshot::channel();
+        a.on_msg(Msg::Subscribe { reply });
+        let Ok(Subscription::Held(mut answer)) = first.try_recv() else {
+            panic!("a loading actor answered with a registration");
+        };
+        assert!(a.subs.is_empty(), "registered while loading");
+        a.on_record(Record {
+            seq: 1,
+            t: 1,
+            kind: Kind::Spawned,
+            data: serde_json::json!({"pid": 7, "argv": ["claude"]}),
+            partial: false,
+        });
+        assert!(a.last_published > 0, "the replay published nothing");
+        assert!(answer.try_recv().is_err(), "answered while loading");
+        // The journal's exit record ends the load.
+        a.on_record(Record {
+            seq: 2,
+            t: 2,
+            kind: Kind::Exited,
+            data: serde_json::json!({"code": 0}),
+            partial: false,
+        });
+        assert!(!a.loading);
+        let r = answer.try_recv().expect("answered once loaded").unwrap();
+        assert_eq!(r.through, a.last_published);
+        let mut live = r.live;
+        assert!(
+            live.try_recv().is_err(),
+            "the replay reached the subscriber"
+        );
+
+        // Bounded like the other held messages.
+        a.loading = true;
+        for _ in 0..MAX_PENDING {
+            let (reply, _keep) = oneshot::channel();
+            a.deferred.push_back(Msg::Rename { name: None, reply });
+        }
+        let (reply, mut first) = oneshot::channel();
+        a.on_msg(Msg::Subscribe { reply });
+        let Ok(Subscription::Held(mut refused)) = first.try_recv() else {
+            panic!("a loading actor answered with a registration");
+        };
+        assert!(matches!(refused.try_recv(), Ok(Err(RuntimeError::Busy(_)))));
+        a.deferred.clear();
+        a.loading = false;
     }
 
     /// A prompt journaled into the window of a continue whose process ends at once is refused by

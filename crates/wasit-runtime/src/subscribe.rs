@@ -2,12 +2,16 @@
 //! log and continued live from its actor, across the session's ends and continues.
 //!
 //! Each step decides where the next events come from with the session's actor-start counter and
-//! its running actor (if any) taken under one lock:
+//! its running actor (if any) taken under one lock. It first streams the log's durable prefix
+//! after the last cursor delivered, never waiting for a log that is still being built, then:
 //! - An actor runs: it registers a subscriber and answers with `P`, the last cursor it had
-//!   published. Events up to `P` are read from the log once the log has written them; the
-//!   subscriber's queue supplies the rest, filtered to cursors beyond what was delivered.
-//! - No actor runs: the log is read to its end, then the stream waits for the counter to change
-//!   (an actor started by a command or a continue) and decides again.
+//!   published. A loading actor answers only once it has loaded, so nobody sees its replay;
+//!   meanwhile the subscription waits on the answer. Events up to `P` are read from the log once
+//!   the log has written them; the subscriber's queue supplies the rest, filtered to cursors
+//!   beyond what was delivered.
+//! - No actor runs: the stream waits for the log to be complete (an offline build may be
+//!   catching it up), reads the rest of it, then waits for the counter to change (an actor
+//!   started by a command or a continue) and decides again.
 //!
 //! Every event is delivered once, in journal (cursor) order: each source is filtered to cursors
 //! beyond the last one delivered, and a source is left only once it holds nothing more. Nothing
@@ -30,7 +34,8 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::actor::{Msg, SubscribeReply};
+use crate::actor::{Msg, SubscribeReply, Subscription};
+use crate::eventlog::LogView;
 use crate::manager::WeakManager;
 use crate::stream::StreamEnd;
 use crate::wire::{RuntimeError, SessionEvent, SessionId};
@@ -65,6 +70,20 @@ enum Step {
 enum Then {
     Live(Live),
     Wait(watch::Receiver<u64>),
+    /// The log's durable prefix was read: the rest comes from `Pending`.
+    Rest(LogView, Pending),
+}
+
+/// Where the events after a log's durable prefix come from. `started` is the actor-start
+/// counter taken before the log was read, so a start after that is not missed.
+enum Pending {
+    /// A loading actor holds the subscription and answers once it has loaded.
+    Actor {
+        held: oneshot::Receiver<Result<SubscribeReply, RuntimeError>>,
+        started: watch::Receiver<u64>,
+    },
+    /// No actor runs: the log, once complete (an offline build may be catching it up).
+    Log { started: watch::Receiver<u64> },
 }
 
 struct Live {
@@ -78,7 +97,9 @@ fn log_err(id: &SessionId, e: io::Error) -> RuntimeError {
 
 impl Feed {
     /// A subscription after `from`, positioned before it is returned: with an actor running,
-    /// its subscriber is registered, so every event published from here on reaches it.
+    /// its subscriber is registered (a loading actor holds it and registers it once loaded;
+    /// what the actor publishes until then is read from the log), so every event published
+    /// from here on reaches it.
     pub(crate) async fn start(
         mgr: WeakManager,
         id: SessionId,
@@ -123,6 +144,11 @@ impl Feed {
                     None => match then {
                         Then::Live(l) => Step::Live(l),
                         Then::Wait(w) => Step::Wait(w),
+                        Then::Rest(view, pending) => match self.rest(view, pending).await {
+                            Ok(s) => s,
+                            Err(RuntimeError::SessionNotFound(_)) => return None,
+                            Err(e) => return Some(Err(StreamEnd::Error(e.to_string()))),
+                        },
                     },
                 },
                 Step::Live(mut l) => match l.rx.recv().await {
@@ -158,21 +184,57 @@ impl Feed {
         };
         let (started, actor) = mgr.attach_point(&self.id)?;
         if let Some(tx) = actor {
-            drop(mgr);
             let (reply, answer) = oneshot::channel();
             if tx.send(Msg::Subscribe { reply }).await.is_ok() {
-                if let Ok(r) = answer.await {
-                    return self.via_actor(r).await;
+                match answer.await {
+                    Ok(Subscription::Now(r)) => {
+                        drop(mgr);
+                        return self.via_actor(r).await;
+                    }
+                    Ok(Subscription::Held(held)) => {
+                        let view = mgr.log_view(&self.id).await?;
+                        drop(mgr);
+                        return Ok(self.prefix(view, Pending::Actor { held, started }));
+                    }
+                    // The actor ended before it answered: see below.
+                    Err(_) => {}
                 }
             }
             // The actor ended before it registered the subscriber. Everything it published is
             // in its log, and `started` was taken before: a start after it is not missed.
-            let Some(m) = self.mgr.upgrade() else {
-                return Ok(Step::Done);
-            };
-            return self.via_log(m, started).await;
         }
-        self.via_log(mgr, started).await
+        let view = mgr.log_view(&self.id).await?;
+        // Not held while the stream reads or waits: dropping the manager must end the stream.
+        drop(mgr);
+        Ok(self.prefix(view, Pending::Log { started }))
+    }
+
+    /// The log's durable prefix after `last` (complete records only, never waiting for a log
+    /// still being built), then `pending`.
+    fn prefix(&self, view: LogView, pending: Pending) -> Step {
+        Step::Log {
+            rx: view.stream(self.last, None),
+            then: Then::Rest(view, pending),
+        }
+    }
+
+    /// After the log's prefix: the loading actor's subscriber once it has loaded, or (no actor)
+    /// the rest of the log once it is complete, then a wait for the next start. Both waits are
+    /// event-driven: no timer, no polling.
+    async fn rest(&self, view: LogView, pending: Pending) -> Result<Step, RuntimeError> {
+        let started = match pending {
+            Pending::Actor { held, started } => match held.await {
+                Ok(r) => return self.via_actor(r?).await,
+                // The actor ended while loading: everything it published is in its log.
+                Err(_) => started,
+            },
+            Pending::Log { started } => started,
+        };
+        view.settled().await.map_err(|e| log_err(&self.id, e))?;
+        Ok(Step::Log {
+            rx: view.stream(self.last, None),
+            then: Then::Wait(started),
+        })
     }
 
     /// A running actor's subscriber: the log up to the actor's `P`, then its queue.
@@ -198,22 +260,6 @@ impl Feed {
         Ok(Step::Log {
             rx: view.stream(self.last, Some(r.through)),
             then: Then::Live(live),
-        })
-    }
-
-    /// No actor runs: the whole log after `last`, then a wait for the next start.
-    async fn via_log(
-        &self,
-        mgr: crate::manager::SessionManager,
-        started: watch::Receiver<u64>,
-    ) -> Result<Step, RuntimeError> {
-        let view = mgr.log_view(&self.id).await?;
-        // Not held while the log settles: dropping the manager must end the stream.
-        drop(mgr);
-        view.settled().await.map_err(|e| log_err(&self.id, e))?;
-        Ok(Step::Log {
-            rx: view.stream(self.last, None),
-            then: Then::Wait(started),
         })
     }
 }

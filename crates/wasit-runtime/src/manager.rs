@@ -369,6 +369,10 @@ impl OfflineBuild {
         .await;
         match built {
             Ok(snap) => {
+                // Reads no longer wait for the log (they serve its prefix): the loaded snapshot
+                // is published only once the whole log is on disk, so a reader that opens the
+                // session at it pages the complete log. A failed log is reported by its reads.
+                let _ = log.view().settled().await;
                 let snap = Arc::new(snap);
                 self.snapshot.send_replace(snap.clone());
                 self.feed.upsert(snap);
@@ -1467,7 +1471,7 @@ impl SessionManager {
         limit: usize,
         scope: HistoryScope,
     ) -> Result<HistoryPage, RuntimeError> {
-        self.history_page(id, before, limit, scope, false, None)
+        self.history_page(id, before, limit, scope, false, None, None)
             .await
     }
 
@@ -1481,7 +1485,7 @@ impl SessionManager {
         limit: usize,
         scope: HistoryScope,
     ) -> Result<HistoryPage, RuntimeError> {
-        self.history_page(id, before, limit, scope, true, None)
+        self.history_page(id, before, limit, scope, true, None, None)
             .await
     }
 
@@ -1494,10 +1498,12 @@ impl SessionManager {
             r.scope,
             r.earlier,
             r.max_bytes,
+            r.after,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn history_page(
         &self,
         id: &SessionId,
@@ -1506,6 +1512,7 @@ impl SessionManager {
         scope: HistoryScope,
         earlier: bool,
         max_bytes: Option<u32>,
+        after: Option<u64>,
     ) -> Result<HistoryPage, RuntimeError> {
         let file = if earlier {
             LogFile::Earlier
@@ -1513,11 +1520,26 @@ impl SessionManager {
             LogFile::Events
         };
         let limit = limit.clamp(1, MAX_HISTORY_PAGE);
-        let (events, has_more, epoch) = self
-            .log_page(id, file, before, limit, max_bytes, move |e| {
-                scope.admits(&e).then_some(e)
-            })
-            .await?;
+        let pick = move |e: SessionEvent| scope.admits(&e).then_some(e);
+        let (events, has_more, epoch) = match after {
+            None => {
+                self.log_page(id, file, before, limit, max_bytes, pick)
+                    .await?
+            }
+            Some(after) => {
+                let view = self.log_view(id).await?;
+                let epoch = view.epoch().borrow().clone();
+                let read = async {
+                    view.flushed().await?;
+                    view.page_forward(file, after, before, limit, page_budget(max_bytes), pick)
+                        .await
+                };
+                let (events, more) = read
+                    .await
+                    .map_err(|e| io_err(&format!("read the event log of session {id}"), e))?;
+                (events, more, epoch)
+            }
+        };
         Ok(HistoryPage {
             events,
             has_more,
@@ -1689,8 +1711,10 @@ impl SessionManager {
     }
 
     /// One page of a session's event log: the items `pick` makes of the records of `file` with
-    /// `cursor < before`, read once the log has settled. Reads never go through the actor's
-    /// mailbox and never replay the journal, and they never start an actor.
+    /// `cursor < before`. Reads serve what the log holds once the records already handed to its
+    /// writer are on disk (so everything published is included), its durable prefix while it is
+    /// being built: they never wait for it to catch up with the journal; they never go through the actor's
+    /// mailbox, never replay the journal, and never start an actor.
     async fn log_page<T: Send + 'static>(
         &self,
         id: &SessionId,
@@ -1702,19 +1726,14 @@ impl SessionManager {
     ) -> Result<(Vec<T>, bool, String), RuntimeError> {
         let view = self.log_view(id).await?;
         let epoch = view.epoch().borrow().clone();
-        let budget = page_budget(max_bytes);
         let read = async {
-            view.settled().await?;
-            view.page(file, before, limit, budget, pick).await
+            view.flushed().await?;
+            view.page(file, before, limit, page_budget(max_bytes), pick)
+                .await
         };
-        match tokio::time::timeout(self.inner.cfg.timeouts.command, read).await {
-            Err(_) => Err(RuntimeError::Timeout(format!(
-                "session {id}'s event log is not ready"
-            ))),
-            Ok(r) => r
-                .map(|(items, has_more)| (items, has_more, epoch))
-                .map_err(|e| io_err(&format!("read the event log of session {id}"), e)),
-        }
+        read.await
+            .map(|(items, has_more)| (items, has_more, epoch))
+            .map_err(|e| io_err(&format!("read the event log of session {id}"), e))
     }
 
     /// The event log a read is served from. A session with a running actor reads the actor's
@@ -1785,6 +1804,18 @@ impl SessionManager {
             .get(id)
             .ok_or_else(|| RuntimeError::SessionNotFound(id.to_string()))?;
         Ok(e.log.clone())
+    }
+
+    /// Test support: takes every replay permit, so no offline build of a log progresses until
+    /// the returned permit is dropped (a log stays `Building` with the prefix it holds).
+    #[doc(hidden)]
+    pub async fn hold_replays(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.inner
+            .replays
+            .clone()
+            .acquire_many_owned(REPLAY_CONCURRENCY as u32)
+            .await
+            .expect("the replay semaphore is never closed")
     }
 
     /// Test support: whether the session has a running actor (reads must not start one).

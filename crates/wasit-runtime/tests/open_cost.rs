@@ -78,6 +78,7 @@ async fn opening_a_sealed_session_costs_one_page_whatever_its_length() {
                 scope: HistoryScope::All,
                 earlier: false,
                 max_bytes: Some(PAGE_BYTES),
+                after: None,
             })
             .await
             .unwrap();
@@ -147,6 +148,7 @@ async fn history_page_carries_epoch() {
             scope: HistoryScope::All,
             earlier: false,
             max_bytes: None,
+            after: None,
         })
         .await
         .unwrap();
@@ -161,6 +163,7 @@ async fn history_page_carries_epoch() {
             scope: HistoryScope::All,
             earlier: false,
             max_bytes: None,
+            after: None,
         })
         .await
         .unwrap();

@@ -1069,7 +1069,11 @@ pub struct SessionList {
 }
 
 /// `session.history`: the events with `cursor < before` (all when `None`), the last `limit` of
-/// them.
+/// them; or, with `after`, the first `limit` of the events with `after < cursor` (and
+/// `cursor < before` when given), a forward page.
+///
+/// Pages serve what the session's event log holds now, never waiting for it to catch up with
+/// the journal: while a session loads, a page is the log's durable prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct HistoryRequest {
@@ -1092,6 +1096,12 @@ pub struct HistoryRequest {
     /// bytes of the log, after at least one item, so it may exceed the budget by one event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u32>,
+    /// A forward page: the events with `after < cursor` (and `cursor < before` when given),
+    /// oldest first, the first `limit` of them (cut by `max_bytes` the same way). `has_more`
+    /// then says whether newer events (below `before`, when given) remain. Pages forward from a
+    /// held window to fill the gap up to the live position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
 }
 
 /// Byte budget of a history or trail page when the request names none.

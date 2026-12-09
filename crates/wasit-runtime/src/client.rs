@@ -359,6 +359,7 @@ impl RuntimeClient {
             scope,
             earlier: false,
             max_bytes: None,
+            after: None,
         })
         .await
     }
@@ -411,6 +412,7 @@ impl RuntimeClient {
             scope,
             earlier: true,
             max_bytes: None,
+            after: None,
         })
         .await
     }

@@ -138,6 +138,13 @@ impl LogView {
         }
     }
 
+    /// Waits, event-driven, until every record submitted before this call is on disk, without
+    /// waiting for a log still being built to be complete: what a read serves then is the
+    /// durable prefix, and it includes everything already published from this log.
+    pub(crate) async fn flushed(&self) -> io::Result<()> {
+        self.caught_up(self.submitted.load(Ordering::Relaxed)).await
+    }
+
     pub(crate) fn epoch(&self) -> watch::Receiver<String> {
         self.epoch.clone()
     }
@@ -157,7 +164,8 @@ impl LogView {
     /// The last `limit` items `pick` makes of the records of `file` with `cursor < before`
     /// (all when `None`), oldest first, and whether older records exist. Reading stops once
     /// `max_bytes` of the log have been scanned and at least one item is held, so a page is at
-    /// most `max_bytes` plus one record. Callers settle the log first.
+    /// most `max_bytes` plus one record. Only complete records are read: a log still being
+    /// built serves the prefix it holds, without waiting for the rest.
     pub(crate) async fn page<T: Send + 'static>(
         &self,
         file: LogFile,
@@ -175,6 +183,26 @@ impl LogView {
         })
         .await
         .expect("spawn_blocking panicked")
+    }
+
+    /// The first `limit` items `pick` makes of the records of `file` with `after < cursor`
+    /// (and `cursor < before` when given), oldest first, and whether newer records in that
+    /// range remain. Cut by `max_bytes` like [`Self::page`]; reads complete records only, so a
+    /// log still being built serves the prefix it holds.
+    pub(crate) async fn page_forward<T: Send + 'static>(
+        &self,
+        file: LogFile,
+        after: u64,
+        before: Option<u64>,
+        limit: usize,
+        max_bytes: u64,
+        pick: impl FnMut(SessionEvent) -> Option<T> + Send + 'static,
+    ) -> io::Result<(Vec<T>, bool)> {
+        let from = after.saturating_add(1);
+        self.scan_records(file, Scan::Forward { from: Some(from) }, move |records| {
+            page_forward_records(records, before, limit, max_bytes, pick)
+        })
+        .await
     }
 
     /// Runs `run` on the complete records of `file` that `scan` selects, on a blocking thread.
@@ -924,6 +952,37 @@ fn page_back_blocking<T>(
     }
     items.reverse();
     Ok((items, end > 0))
+}
+
+fn page_forward_records<T>(
+    mut records: Records,
+    before: Option<u64>,
+    limit: usize,
+    max_bytes: u64,
+    mut pick: impl FnMut(SessionEvent) -> Option<T>,
+) -> io::Result<(Vec<T>, bool)> {
+    let in_range = |e: &SessionEvent| before.is_none_or(|b| e.cursor < b);
+    let mut items = Vec::new();
+    let mut bytes = 0u64;
+    for record in records.by_ref() {
+        let (event, n) = record?;
+        if !in_range(&event) {
+            return Ok((items, false));
+        }
+        bytes += n;
+        if let Some(item) = pick(event) {
+            items.push(item);
+        }
+        if items.len() >= limit || (bytes >= max_bytes && !items.is_empty()) {
+            // Cut: newer records remain if the next one is still in range.
+            let more = match records.next() {
+                Some(r) => in_range(&r?.0),
+                None => false,
+            };
+            return Ok((items, more));
+        }
+    }
+    Ok((items, false))
 }
 
 /// The records of the file at `path` that `scan` selects, from its complete records only: a torn
