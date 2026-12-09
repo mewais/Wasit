@@ -16,6 +16,9 @@ use crate::core::{blank_snapshot, Conversation, SessionMeta};
 use crate::wire::{event_cursor, NoticeCode, Phase, SessionEventKind, SessionId};
 use crate::wire::{SessionEvent, SessionSnapshot};
 
+// Bump `FORMAT` only for incompatible derivation changes. Additive optional fields that
+// deserialize with defaults or are skipped when `None` do not need a bump; old logs simply
+// omit the new field until the session is rebuilt.
 const FORMAT: u32 = 1;
 const META_FILE: &str = "meta.json";
 const LOCK_FILE: &str = "writer.lock";
