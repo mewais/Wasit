@@ -1907,3 +1907,204 @@ fn a_subagents_user_message_carries_its_message_id() {
         "{ev:?}"
     );
 }
+
+/// A bridged session resumed from an earlier process: its load result is answered, and nothing
+/// of the earlier process's usage is carried over here.
+fn loaded_bridged() -> AcpProtocol {
+    let mut p = AcpProtocol::with_bridge("wasit-kilo");
+    p.start(&SpawnSpec {
+        resume: ResumeMode::Resume("ses_old".into()),
+        ..SpawnSpec::default()
+    });
+    p.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+    p.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_old","configOptions":[]}}"#);
+    p
+}
+
+/// Kilo's usage report as `usage_update` with its `used` tokens and a USD cost.
+fn kilo_usage(used: u64, cost: f64) -> String {
+    format!(
+        r#"{{"sessionUpdate":"usage_update","used":{used},"size":200,"cost":{{"amount":{cost},"currency":"USD"}}}}"#
+    )
+}
+
+/// The tokens of a `TurnCompleted`'s `turn_usage` (cost ignored).
+fn turn_tokens(turn: &Option<Usage>) -> Option<(u64, u64, u64, u64)> {
+    turn.as_ref().map(|t| {
+        (
+            t.input_tokens,
+            t.output_tokens,
+            t.cache_read_tokens,
+            t.cache_creation_tokens,
+        )
+    })
+}
+
+/// After a reload, the session's cost is Kilo's next reported cumulative figure: it is neither
+/// reset to zero nor added to the cost the earlier process had reported.
+#[test]
+fn reload_keeps_kilos_cumulative_cost() {
+    let mut p = ready_with_bridge();
+    cost_update(&mut p, &kilo_usage(50, 0.25));
+    assert_eq!(finish_turn(&mut p, 1, "a", END_TURN), 0.25);
+
+    let mut p = loaded_bridged();
+    cost_update(&mut p, &kilo_usage(80, 0.4));
+    assert_eq!(finish_turn(&mut p, 2, "b", END_TURN), 0.4);
+
+    let mut p = loaded_bridged();
+    cost_update(&mut p, &kilo_usage(80, 0.4));
+    assert_eq!(finish_turn(&mut p, 3, "c", END_TURN), 0.4);
+}
+
+/// A reloaded bridged session emits no usage until Kilo reports some: a prompt that finishes
+/// first produces no `UsageUpdate` and no turn usage, so nothing replaces a known figure with 0.
+#[test]
+fn no_usage_before_kilo_reports() {
+    let mut p = loaded_bridged();
+    let step = sent(p.encode(InputId(1), Command::prompt("a")));
+    let id = w(&step)[0]["id"].clone();
+    let step = p.on_line(
+        &r#"{"jsonrpc":"2.0","id":ID,"result":{"stopReason":"end_turn"}}"#
+            .replace("ID", &id.to_string()),
+    );
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::UsageUpdate { .. })),
+        "{:?}",
+        step.events
+    );
+    let turn = step.events.iter().find_map(|e| match e {
+        AgentEvent::TurnCompleted { turn_usage, .. } => Some(turn_usage.clone()),
+        _ => None,
+    });
+    assert_eq!(turn, Some(None), "{:?}", step.events);
+}
+
+/// A turn ending before any Kilo usage figure reaches us leaves cumulative usage unknown but still
+/// reports the turn's own tokens (cost unknown).
+#[test]
+fn no_turn_usage_cost_before_kilo_reports() {
+    let mut p = loaded_bridged();
+    let (usage, turn_usage) = finished(&mut p, 1, "a", &prompt_tokens_result(5, 1, 0));
+
+    assert_eq!(usage, Usage::default());
+    assert_eq!(turn_tokens(&turn_usage), Some((5, 1, 0, 0)));
+    assert!(turn_usage.as_ref().is_some_and(|u| close(u.cost_usd, 0.0)));
+}
+
+/// A turn's tokens are Kilo's prompt-result `usage` for that turn, exactly, and not a running
+/// sum of earlier turns.
+#[test]
+fn turn_tokens_are_kilos_per_turn_figure() {
+    let mut p = ready_with_bridge();
+    cost_update(&mut p, &kilo_usage(50, 0.25));
+    let (_, t1) = finished(&mut p, 1, "a", &prompt_tokens_result(10, 2, 5));
+    assert_eq!(turn_tokens(&t1), Some((10, 2, 5, 0)));
+
+    cost_update(&mut p, &kilo_usage(80, 0.4));
+    let (cumulative, t2) = finished(&mut p, 2, "b", &prompt_tokens_result(20, 3, 7));
+    assert_eq!(turn_tokens(&t2), Some((20, 3, 7, 0)));
+    assert_ne!(cumulative.input_tokens, 30, "turns must not be summed");
+}
+
+/// Two process generations: the second process's figures do not include the first's token
+/// counts unless Kilo itself reported them in a usage figure.
+#[test]
+fn cumulative_tokens_never_summed_across_processes() {
+    let mut p = ready_with_bridge();
+    cost_update(&mut p, &kilo_usage(50, 0.25));
+    let (_, t1) = finished(&mut p, 1, "a", &prompt_tokens_result(10, 2, 5));
+    assert_eq!(turn_tokens(&t1), Some((10, 2, 5, 0)));
+
+    let mut p = loaded_bridged();
+    let (before, t2) = finished(&mut p, 2, "b", &prompt_tokens_result(20, 3, 7));
+    assert_eq!(turn_tokens(&t2), Some((20, 3, 7, 0)));
+    assert_ne!(
+        before.input_tokens, 30,
+        "first process's input must not be carried"
+    );
+    assert_ne!(
+        before.output_tokens, 5,
+        "first process's output must not be carried"
+    );
+    assert_ne!(
+        before.cache_read_tokens, 12,
+        "first process's cache must not be carried"
+    );
+
+    cost_update(&mut p, &kilo_usage(110, 0.4));
+    let (after, t3) = finished(&mut p, 3, "c", &prompt_tokens_result(4, 1, 0));
+    assert_eq!(turn_tokens(&t3), Some((4, 1, 0, 0)));
+    assert_ne!(
+        after.input_tokens,
+        110 + 30 + 4,
+        "Wasit must not add counts to Kilo's figure"
+    );
+}
+
+/// `used` in Kilo's `usage_update` is the live context fill, not cumulative input tokens.
+#[test]
+fn used_is_context_not_input_tokens() {
+    let mut p = ready_with_bridge();
+    let step = sent(p.encode(InputId(1), Command::prompt("a")));
+    let id = w(&step)[0]["id"].clone();
+
+    let ev = p
+        .on_line(&format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{}}}}}"#,
+            kilo_usage(50, 0.25)
+        ))
+        .events;
+
+    assert!(matches!(
+        &ev[0],
+        AgentEvent::UsageUpdate {
+            usage,
+            context_pct: Some(pct)
+        } if usage.input_tokens == 0 && close(*pct as f64, 25.0)
+    ));
+
+    let step = p.on_line(&prompt_tokens_result(10, 2, 5).replace("ID", &id.to_string()));
+    let (cumulative, _) = step
+        .events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::TurnCompleted {
+                usage, turn_usage, ..
+            } => Some((usage.clone(), turn_usage.clone())),
+            _ => None,
+        })
+        .expect("TurnCompleted missing");
+
+    assert_eq!(cumulative.input_tokens, 0);
+    assert!(cumulative.cost_usd > 0.0);
+}
+
+/// A subagent's usage is its own: it is not added into the parent's cost or tokens.
+#[test]
+fn subagent_cost_not_added_to_parent() {
+    let mut p = ready_with_bridge();
+    cost_update(&mut p, &kilo_usage(50, 0.25));
+    p.on_line(
+        r#"{"jsonrpc":"2.0","method":"_wasit/kilo","params":{"kind":"session.created","session":"ses_c","parent":"ses_1"}}"#,
+    );
+    let child = p.on_line(&format!(
+        r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"ses_c","update":{}}}}}"#,
+        kilo_usage(900, 0.9)
+    ));
+    assert!(
+        !child.events.iter().any(|e| matches!(
+            e,
+            AgentEvent::UsageUpdate { usage, .. } if usage.cost_usd > 0.5
+        )),
+        "{:?}",
+        child.events
+    );
+    assert_eq!(finish_turn(&mut p, 1, "a", END_TURN), 0.25);
+
+    cost_update(&mut p, &kilo_usage(80, 0.3));
+    assert_eq!(finish_turn(&mut p, 2, "b", END_TURN), 0.3);
+}

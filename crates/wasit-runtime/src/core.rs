@@ -2391,6 +2391,9 @@ impl Core {
             }
             AgentEvent::UsageUpdate { usage, context_pct } => {
                 s.live_usage = Some(usage.clone());
+                if *usage != wasit_core::Usage::default() {
+                    s.usage = usage.clone();
+                }
                 if context_pct.is_some() {
                     s.context_pct = *context_pct;
                 }
@@ -2985,6 +2988,7 @@ impl Core {
 mod tests {
     use super::*;
     use serde_json::json;
+    use wasit_core::Usage;
     use wasit_core::{AgentEvent, GateDecision, TaskOutcome, TaskUsage, TurnTrigger};
 
     fn meta() -> SessionMeta {
@@ -6209,6 +6213,51 @@ mod tests {
             .collect();
         assert_eq!(ends, [("lost".to_string(), false)]);
         sim.assert_replay_exact();
+    }
+
+    /// A turn that reports no usage leaves the session snapshot's usage intact.
+    #[test]
+    fn snapshot_cost_survives_turn_without_report() {
+        let mut sim = Sim::new();
+        sim.start(None);
+        sim.feed(Kind::Out, json!(INIT_OK));
+
+        let reported = Usage {
+            cost_usd: 1.23,
+            ..Default::default()
+        };
+
+        sim.core.reduce(
+            &AgentEvent::UsageUpdate {
+                usage: reported.clone(),
+                context_pct: None,
+            },
+            0,
+            1,
+            false,
+        );
+
+        let before = sim.core.snapshot();
+        assert_eq!(before.usage.cost_usd, reported.cost_usd);
+
+        sim.core.reduce(
+            &AgentEvent::TurnCompleted {
+                end_reason: None,
+                was_interrupted: false,
+                num_turns: 1,
+                usage: Usage::default(),
+                turn_usage: None,
+                per_model: Default::default(),
+                reply: None,
+                origin: None,
+            },
+            0,
+            2,
+            false,
+        );
+
+        let after = sim.core.snapshot();
+        assert_eq!(after.usage.cost_usd, reported.cost_usd);
     }
 
     /// A lost subagent when the shim vanishes (no exit record): the same outcome, published.

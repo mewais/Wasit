@@ -151,14 +151,17 @@ pub struct AcpProtocol {
     driver_turn: bool,
     /// The running turn was interrupted by us: its end is reported as interrupted.
     turn_interrupted: bool,
-    /// The session's cost in USD as the CLI last reported it. ACP `usage_update.cost` is
-    /// cumulative for the whole session (kilo sums every assistant message's cost), and the
-    /// prompt result carries no cost, so every `TurnCompleted` reports this value.
+    /// Kilo's cumulative usage for this session (from `usage_update` or the bridge). Absent until
+    /// Kilo reports it; we never synthesize a total from local prompts.
+    session_usage: Option<Usage>,
+    /// Cumulative usage snapshot when the current turn started, so a per-turn usage can be
+    /// derived from Kilo's own counters if it does not give one explicitly.
+    turn_usage_base: Option<Usage>,
+    /// The session's cost in USD as the CLI last reported it (non-bridge).
     session_cost: Option<f64>,
-    /// The tokens of this process's prompts, summed (a prompt's `usage` is that prompt's own).
+    /// The tokens this process's prompts have spent (non-bridge).
     session_tokens: Usage,
-    /// The session cost as of the last turn's end: the baseline the next turn's cost is counted
-    /// from. A new session starts at zero; a loaded one is unknown until a cost is reported.
+    /// The session cost as of the last turn's end (non-bridge).
     cost_base: Option<f64>,
 }
 
@@ -202,6 +205,8 @@ impl AcpProtocol {
             prompt_image: false,
             prompt_embedded: false,
             subagents_started: HashSet::new(),
+            session_usage: None,
+            turn_usage_base: None,
             session_cost: None,
             session_tokens: Usage::default(),
             cost_base: None,
@@ -379,6 +384,10 @@ impl AcpProtocol {
             // A new session has spent nothing yet; a loaded one's cost is not known from here.
             self.cost_base = Some(0.0);
         }
+        self.session_usage = None;
+        self.turn_usage_base = None;
+        self.session_cost = None;
+        self.session_tokens = Usage::default();
         self.loading = false;
         if let Some(id) = opt_s(result, "sessionId") {
             self.session_id = Some(id);
@@ -578,6 +587,7 @@ impl AcpProtocol {
         self.turn_interrupted = false;
         self.awaiting_ack = Some(input);
         self.cancel_sent = false;
+        self.turn_usage_base = self.session_usage.clone();
         let blocks = prompt_blocks(text, attachments, self.prompt_image, self.prompt_embedded);
         let line = self.request(
             Req::Prompt(input),
@@ -831,46 +841,86 @@ impl AcpProtocol {
     }
 
     /// Closes a turn's usage: `tokens` is the prompt result's `usage` (`Null` when the prompt
-    /// produced none). Returns the cumulative usage for the process and this turn's own usage.
-    ///
-    /// The turn's tokens are the prompt's own; the turn's cost is the session cost's growth since
-    /// the previous turn ended. Where that baseline is unknown (a loaded session whose cost was
-    /// never reported before this turn) the turn has no usage it can state, so it is `None`.
+    /// produced none). Returns Kilo's cumulative usage (if any) and this turn's usage.
     fn close_turn(&mut self, tokens: &Value) -> (Usage, Option<Usage>) {
-        let prompt = tokens.is_object().then(|| Usage {
+        if !self.bridged {
+            let prompt = tokens.is_object().then(|| Usage {
+                input_tokens: u(tokens, "inputTokens"),
+                output_tokens: u(tokens, "outputTokens"),
+                cache_read_tokens: u(tokens, "cachedReadTokens"),
+                cache_creation_tokens: u(tokens, "cachedWriteTokens"),
+                cost_usd: 0.0,
+            });
+            // Cost not reported at all means no cost was spent: 0.0, as `Usage` documents.
+            let turn_cost = match (self.cost_base, self.session_cost) {
+                (Some(base), Some(now)) => (now >= base).then_some(now - base),
+                (Some(_), None) | (None, None) => Some(0.0),
+                (None, Some(_)) => None,
+            };
+            if let Some(p) = &prompt {
+                self.session_tokens.input_tokens += p.input_tokens;
+                self.session_tokens.output_tokens += p.output_tokens;
+                self.session_tokens.cache_read_tokens += p.cache_read_tokens;
+                self.session_tokens.cache_creation_tokens += p.cache_creation_tokens;
+            }
+            let turn = match (prompt, turn_cost) {
+                (Some(p), Some(cost)) => Some(Usage {
+                    cost_usd: cost,
+                    ..p
+                }),
+                _ => None,
+            };
+            if self.session_cost.is_some() {
+                self.cost_base = self.session_cost;
+            }
+            let cumulative = Usage {
+                cost_usd: self.session_cost.unwrap_or(0.0),
+                ..self.session_tokens.clone()
+            };
+            return (cumulative, turn);
+        }
+
+        let turn_usage_from_result = tokens.is_object().then(|| Usage {
             input_tokens: u(tokens, "inputTokens"),
             output_tokens: u(tokens, "outputTokens"),
             cache_read_tokens: u(tokens, "cachedReadTokens"),
             cache_creation_tokens: u(tokens, "cachedWriteTokens"),
             cost_usd: 0.0,
         });
-        // Cost not reported at all means no cost was spent: 0.0, as `Usage` documents.
-        let turn_cost = match (self.cost_base, self.session_cost) {
-            (Some(base), Some(now)) => (now >= base).then_some(now - base),
-            (Some(_), None) | (None, None) => Some(0.0),
-            (None, Some(_)) => None,
+        let Some(cumulative) = self.session_usage.clone() else {
+            // No cumulative figure from Kilo yet: do not emit a cumulative usage (so the runtime
+            // keeps its snapshot), but still surface the turn's own tokens if Kilo returned them.
+            self.turn_usage_base = None;
+            return (
+                Usage::default(),
+                turn_usage_from_result.map(|mut u| {
+                    u.cost_usd = 0.0;
+                    u
+                }),
+            );
         };
-        if let Some(p) = &prompt {
-            self.session_tokens.input_tokens += p.input_tokens;
-            self.session_tokens.output_tokens += p.output_tokens;
-            self.session_tokens.cache_read_tokens += p.cache_read_tokens;
-            self.session_tokens.cache_creation_tokens += p.cache_creation_tokens;
-        }
-        let turn = match (prompt, turn_cost) {
-            (Some(p), Some(cost)) => Some(Usage {
+
+        let turn_cost = self
+            .turn_usage_base
+            .as_ref()
+            .and_then(|base| cumulative.since(base))
+            .map(|u| u.cost_usd);
+
+        let turn_usage = match (turn_cost, turn_usage_from_result) {
+            (Some(cost), Some(mut turn)) => {
+                turn.cost_usd = cost;
+                Some(turn)
+            }
+            (Some(cost), None) => Some(Usage {
                 cost_usd: cost,
-                ..p
+                ..Usage::default()
             }),
             _ => None,
         };
-        if self.session_cost.is_some() {
-            self.cost_base = self.session_cost;
-        }
-        let cumulative = Usage {
-            cost_usd: self.session_cost.unwrap_or(0.0),
-            ..self.session_tokens.clone()
-        };
-        (cumulative, turn)
+
+        self.turn_usage_base = self.session_usage.clone();
+
+        (cumulative, turn_usage)
     }
 
     /// Events for a changed `configOptions` set (only what changed).
@@ -1195,6 +1245,7 @@ impl AcpProtocol {
         }
         self.driver_turn = true;
         self.turn_interrupted = false;
+        self.turn_usage_base = self.session_usage.clone();
         events(vec![AgentEvent::TurnStarted {
             native_turn_id: None,
             input: None,
@@ -1245,16 +1296,18 @@ impl AcpProtocol {
             "tool_call" => self.on_tool_call(update),
             "tool_call_update" => self.on_tool_update(update),
             "usage_update" => {
-                let reported = reported_cost(update);
-                if let Some(cost) = reported {
-                    self.session_cost = Some(cost);
+                let reported = reported_usage(update);
+                if let Some(usage) = reported.clone() {
+                    self.session_usage = Some(usage);
+                }
+                if !self.bridged {
+                    if let Some(cost) = reported_cost(update) {
+                        self.session_cost = Some(cost);
+                    }
                 }
                 let size = u(update, "size");
                 vec![AgentEvent::UsageUpdate {
-                    usage: Usage {
-                        cost_usd: reported.unwrap_or(0.0),
-                        ..Usage::default()
-                    },
+                    usage: reported.unwrap_or_default(),
                     context_pct: (size > 0)
                         .then(|| (u(update, "used") as f64 * 100.0 / size as f64) as f32),
                 }]
@@ -1668,6 +1721,17 @@ fn reported_cost(update: &Value) -> Option<f64> {
     cost.get("amount")
         .and_then(Value::as_f64)
         .filter(|amount| *amount > 0.0)
+}
+
+/// Kilo's cumulative usage figure from `usage_update`: `used/size` is the live context fill and
+/// does not carry token counts for the turn or the session. Cost is cumulative USD when present.
+fn reported_usage(update: &Value) -> Option<Usage> {
+    let cost = reported_cost(update);
+
+    cost.map(|cost| Usage {
+        cost_usd: cost,
+        ..Usage::default()
+    })
 }
 
 fn chunk_events(kind: &str, update: &Value) -> Vec<AgentEvent> {

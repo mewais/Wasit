@@ -525,26 +525,31 @@ fn project_agent(event: &AgentEvent) -> Option<TrailEntry> {
             was_interrupted,
             num_turns,
             usage,
+            turn_usage,
             reply,
             origin,
             ..
-        } => TrailEntry::TurnCompleted {
-            interrupted: *was_interrupted,
-            num_turns: *num_turns,
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cost_usd_micros: micros(usage.cost_usd),
-            reply_chars: reply.as_deref().map_or(0, chars),
-            end_reason: end_reason.map(end_reason_code),
-            origin: origin.as_ref().map(|o| Code::new(&o.kind)),
-            // The reply of a failed turn is the CLI's error message.
-            error: match (end_reason, reply) {
-                (Some(EndReason::ExecutionError), Some(r)) => {
-                    Some(ErrorInfo::foreign(Code::st("execution_error"), r))
-                }
-                _ => None,
-            },
-        },
+        } => {
+            let usage = turn_usage.as_ref().unwrap_or(usage);
+
+            TrailEntry::TurnCompleted {
+                interrupted: *was_interrupted,
+                num_turns: *num_turns,
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cost_usd_micros: micros(usage.cost_usd),
+                reply_chars: reply.as_deref().map_or(0, chars),
+                end_reason: end_reason.map(end_reason_code),
+                origin: origin.as_ref().map(|o| Code::new(&o.kind)),
+                // The reply of a failed turn is the CLI's error message.
+                error: match (end_reason, reply) {
+                    (Some(EndReason::ExecutionError), Some(r)) => {
+                        Some(ErrorInfo::foreign(Code::st("execution_error"), r))
+                    }
+                    _ => None,
+                },
+            }
+        }
         AgentEvent::ToolCallStarted {
             name,
             call_id,
