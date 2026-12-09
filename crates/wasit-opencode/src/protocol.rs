@@ -946,6 +946,44 @@ impl AcpProtocol {
         out
     }
 
+    fn task_background(&self, raw_input: &Value, update: &Value) -> bool {
+        raw_input
+            .get("background")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                update
+                    .get("rawOutput")
+                    .and_then(|r| r.get("metadata"))
+                    .and_then(|m| m.get("background"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false)
+    }
+
+    fn task_child_session(&self, update: &Value, content: &[Value]) -> Option<String> {
+        update
+            .get("rawOutput")
+            .and_then(|r| r.get("metadata"))
+            .and_then(|m| m.get("sessionId"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                update
+                    .get("rawOutput")
+                    .and_then(|r| r.get("output"))
+                    .and_then(Value::as_str)
+                    .and_then(Self::task_id_in_text)
+            })
+            .or_else(|| {
+                content.iter().find_map(|c| {
+                    c.get("content")
+                        .and_then(|c| c.get("text"))
+                        .and_then(Value::as_str)
+                        .and_then(Self::task_id_in_text)
+                })
+            })
+    }
+
     fn on_request(&mut self, id: Value, method: String, params: Value) -> Step {
         if method != "session/request_permission" {
             // We declare no client capabilities (fs, terminal), so these are
@@ -1553,14 +1591,20 @@ impl AcpProtocol {
             });
         }
         if self.bridged {
-            // The call's description is what names its child: pair them once it is known.
-            if let Some(description) = opt_s(&raw_input, "description") {
-                let background = raw_input.get("background").and_then(Value::as_bool) == Some(true);
-                let subagent_type = opt_s(&raw_input, "subagent_type");
-                out.extend(
-                    self.tasks
-                        .task_call(id, &description, background, subagent_type),
-                );
+            let child = self.task_child_session(update, &content);
+            let description = opt_s(&raw_input, "description")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let background = self.task_background(&raw_input, update);
+            let subagent_type = opt_s(&raw_input, "subagent_type").map(|s| s.to_string());
+            if child.is_some() || !description.is_empty() {
+                out.extend(self.tasks.task_call(
+                    id,
+                    &description,
+                    background,
+                    subagent_type,
+                    child.as_deref(),
+                ));
             }
             if terminal {
                 out.extend(self.tasks.task_result(id, status == "completed"));
@@ -1598,6 +1642,14 @@ impl AcpProtocol {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn task_id_in_text(text: &str) -> Option<String> {
+        let marker = "<task id=\"";
+        let start = text.find(marker)? + marker.len();
+        let rest = &text[start..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
     }
 
     /// The [`ToolKind`] of a call. `tool` is the call's identity: the tool name OpenCode/Kilo

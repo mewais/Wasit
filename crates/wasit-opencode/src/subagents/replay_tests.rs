@@ -407,6 +407,48 @@ pub(super) fn run(scenario: &str, opts: Opts) -> Run {
     feeder.run
 }
 
+fn run_with(
+    scenario: &str,
+    opts: Opts,
+    transform: impl FnOnce(Vec<(u64, Item)>) -> Vec<(u64, Item)>,
+) -> Run {
+    let rec = Recording::of(scenario);
+    let client = client_methods(&rec);
+    let recorded_loads = rec.acp.iter().any(|r| {
+        r["dir"] == "out"
+            && r["msg"]["id"]
+                .as_u64()
+                .and_then(|id| client.get(&id))
+                .is_some_and(|m| m == "session/load")
+    });
+    let mut feeder = Feeder {
+        p: AcpProtocol::with_bridge("wasit-kilo"),
+        recorded_loads,
+        client,
+        pending: VecDeque::new(),
+        run: Run {
+            events: Vec::new(),
+            writes: Vec::new(),
+            controls: Vec::new(),
+            refused: Vec::new(),
+        },
+        input: 0,
+        opts,
+    };
+    let spec = SpawnSpec {
+        model: Some(MODEL.into()),
+        ..SpawnSpec::default()
+    };
+    let start = feeder.p.start(&spec);
+    feeder.apply(start);
+    let commands = std::mem::take(&mut feeder.opts.commands);
+    let items = transform(timeline(scenario, &commands));
+    for (_, item) in items {
+        feeder.item(item);
+    }
+    feeder.run
+}
+
 // ── checks ────────────────────────────────────────────────────────────────
 
 /// One line per event that matters to the subagents: a short name, and its ids.
@@ -510,6 +552,66 @@ fn prompt_only() -> Opts {
         commands: vec![first_prompt()],
         ..Opts::default()
     }
+}
+
+fn strip_task_inputs(items: Vec<(u64, Item)>) -> Vec<(u64, Item)> {
+    items
+        .into_iter()
+        .map(|(t, mut item)| {
+            if let Item::Acp(ref mut msg) = item {
+                if msg["method"] == "session/update" {
+                    if let Some(update) = msg
+                        .get_mut("params")
+                        .and_then(|p| p.get_mut("update"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        if update.get("toolCallId").is_some() {
+                            if let Some(raw) =
+                                update.get_mut("rawInput").and_then(Value::as_object_mut)
+                            {
+                                raw.remove("description");
+                                raw.remove("prompt");
+                            }
+                        }
+                    }
+                }
+            }
+            (t, item)
+        })
+        .collect()
+}
+
+fn retime_call(items: Vec<(u64, Item)>, call_id: &str, start: u64) -> Vec<(u64, Item)> {
+    let mut next = start;
+    let mut items: Vec<(u64, Item)> = items
+        .into_iter()
+        .map(|(t, item)| match item {
+            Item::Acp(msg)
+                if msg["method"] == "session/update"
+                    && msg["params"]["update"]["toolCallId"] == call_id =>
+            {
+                let out = (next, Item::Acp(msg));
+                next += 1;
+                out
+            }
+            other => (t, other),
+        })
+        .collect();
+    items.sort_by_key(|(t, _)| *t);
+    items
+}
+
+fn drop_update(items: Vec<(u64, Item)>, call_id: &str, status: &str) -> Vec<(u64, Item)> {
+    items
+        .into_iter()
+        .filter(|(_, item)| match item {
+            Item::Acp(msg) if msg["method"] == "session/update" => {
+                let update = &msg["params"]["update"];
+                !(update["toolCallId"] == call_id && update["status"] == status)
+            }
+            _ => true,
+        })
+        .collect()
 }
 
 /// The story without the progress lines (they come at each of the child's model responses).
@@ -655,6 +757,105 @@ fn a_backgrounded_task_call_starts_a_background_task() {
 }
 
 #[test]
+fn pairs_without_description() {
+    let child = child_ids("bg")[0].clone();
+    let call = "call_2e157d60205a4cf6";
+    let r = run_with("bg", prompt_only(), strip_task_inputs);
+    let started = r.events.iter().find_map(|e| match e {
+        AgentEvent::TaskStarted {
+            task_id,
+            call_id,
+            background,
+            run_id,
+            ..
+        } => Some((
+            task_id.clone(),
+            call_id.clone(),
+            *background,
+            run_id.clone(),
+        )),
+        _ => None,
+    });
+    assert_eq!(
+        started,
+        Some((child.clone(), Some(call.into()), true, Some(child.clone()),))
+    );
+    let scoped = r
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AgentEvent::Scoped { scope, .. }
+                    if scope.agent_id.as_deref() == Some(child.as_str())
+            )
+        })
+        .count();
+    assert!(scoped > 0, "child events scoped: {scoped}");
+    assert_eq!(task_ends(&r.events), [(child, "completed".into(), true)]);
+}
+
+#[test]
+fn pairs_by_session_id_when_child_arrives_first() {
+    let child = child_ids("bg")[0].clone();
+    let call = "call_2e157d60205a4cf6";
+    let r = run_with("bg", prompt_only(), |items| {
+        let items = strip_task_inputs(items);
+        drop_update(items, call, "in_progress")
+    });
+    let started = r.events.iter().find_map(|e| match e {
+        AgentEvent::TaskStarted {
+            task_id,
+            call_id,
+            background,
+            run_id,
+            ..
+        } => Some((
+            task_id.clone(),
+            call_id.clone(),
+            *background,
+            run_id.clone(),
+        )),
+        _ => None,
+    });
+    assert_eq!(
+        started,
+        Some((child.clone(), Some(call.into()), true, Some(child.clone()),))
+    );
+    assert_eq!(task_ends(&r.events), [(child, "completed".into(), true)]);
+}
+
+#[test]
+fn pairs_by_session_id_when_call_arrives_first() {
+    let child = child_ids("bg")[0].clone();
+    let call = "call_2e157d60205a4cf6";
+    let r = run_with("bg", prompt_only(), |items| {
+        let items = strip_task_inputs(items);
+        retime_call(items, call, 1)
+    });
+    let started = r.events.iter().find_map(|e| match e {
+        AgentEvent::TaskStarted {
+            task_id,
+            call_id,
+            background,
+            run_id,
+            ..
+        } => Some((
+            task_id.clone(),
+            call_id.clone(),
+            *background,
+            run_id.clone(),
+        )),
+        _ => None,
+    });
+    assert_eq!(
+        started,
+        Some((child.clone(), Some(call.into()), true, Some(child.clone()),))
+    );
+    assert_eq!(task_ends(&r.events), [(child, "completed".into(), true)]);
+}
+
+#[test]
 fn background_children_are_paired_with_the_calls_that_completed_them() {
     let r = run("bg_multi", prompt_only());
     let h = http("bg_multi");
@@ -691,6 +892,91 @@ fn background_children_are_paired_with_the_calls_that_completed_them() {
     assert!(task_ends(&r.events)
         .iter()
         .all(|(_, s, ok)| s == "completed" && *ok));
+}
+
+#[test]
+fn two_background_tasks_started_together_pair_correctly() {
+    let calls = [
+        "call_72259a5a536842d2",
+        "call_8add2b18bfde4026",
+        "call_92f14ad4447e4b0b",
+    ];
+    let r = run_with("bg_multi", prompt_only(), |mut items| {
+        for (call, start) in [(calls[0], 1), (calls[1], 2), (calls[2], 3)] {
+            items = retime_call(items, call, start);
+        }
+        items
+    });
+    let mut reported: HashMap<String, String> = HashMap::new();
+    for line in lines("bg_multi", "acp.jsonl") {
+        let u = &line["msg"]["params"]["update"];
+        if u["sessionUpdate"] == "tool_call_update" && u["status"] == "completed" {
+            if let (Some(call), Some(sid)) = (
+                u["toolCallId"].as_str(),
+                u["rawOutput"]["metadata"]["sessionId"].as_str(),
+            ) {
+                reported.insert(call.to_string(), sid.to_string());
+            }
+        }
+    }
+    let starts: Vec<(String, String)> = r
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TaskStarted {
+                task_id, call_id, ..
+            } => Some((call_id.clone()?, task_id.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 3);
+    for (call, task) in &starts {
+        assert_eq!(reported.get(call), Some(task), "call {call} ran {task}");
+    }
+    assert_eq!(task_ends(&r.events).len(), 3);
+}
+
+#[test]
+fn short_background_task_ending_before_pairing_still_reports() {
+    let child = child_ids("bg")[0].clone();
+    let call = "call_2e157d60205a4cf6";
+    let r = run_with("bg", prompt_only(), |items| {
+        let items = strip_task_inputs(items);
+        let mut items: Vec<(u64, Item)> = items
+            .into_iter()
+            .map(|(t, item)| match item {
+                Item::Acp(msg)
+                    if msg["method"] == "session/update"
+                        && msg["params"]["update"]["toolCallId"] == call =>
+                {
+                    (7000 + t, Item::Acp(msg))
+                }
+                other => (t, other),
+            })
+            .collect();
+        items.sort_by_key(|(t, _)| *t);
+        items
+    });
+    let started = r.events.iter().find_map(|e| match e {
+        AgentEvent::TaskStarted {
+            task_id,
+            call_id,
+            background,
+            run_id,
+            ..
+        } => Some((
+            task_id.clone(),
+            call_id.clone(),
+            *background,
+            run_id.clone(),
+        )),
+        _ => None,
+    });
+    assert_eq!(
+        started,
+        Some((child.clone(), Some(call.into()), true, Some(child.clone()),))
+    );
+    assert_eq!(task_ends(&r.events), [(child, "completed".into(), true)]);
 }
 
 #[test]

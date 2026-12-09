@@ -3,9 +3,10 @@
 //! A subagent is a child session of the owner: the bridge reports its `session.created` with the
 //! owner as `parent`. It is learned at that moment and loaded on the owner's ACP connection at
 //! once, so its own tool calls, text and permission requests reach the protocol with the child's
-//! session id. It is paired with the `task` tool call that spawned it. The pairing is first in,
-//! first out: the calls of a turn are announced in the order their children are created (the
-//! `bg_multi` recording), and the completed call's `metadata.sessionId` confirms it there.
+//! session id. It is paired with the `task` tool call that spawned it. The pairing is by Kilo's
+//! `rawOutput.metadata.sessionId` (or the `<task id="...">` text) whenever that is present; when
+//! it is not, the pairing falls back to first-in-first-out: the calls of a turn are announced in
+//! the order their children are created (the `bg_multi` recording).
 //!
 //! Ends. A background child ends when its background job does (`completed` → completed, `error` →
 //! failed, `cancelled` → stopped). A foreground child ends when its `task` call does. A lost event
@@ -37,6 +38,13 @@ struct Call {
     description: String,
     subagent_type: Option<String>,
     background: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PendingCall {
+    call: Call,
+    /// The child session id this call belongs to, when Kilo says so.
+    child: Option<String>,
 }
 
 /// One assistant message's tokens and cost, as the bridge last reported them.
@@ -126,10 +134,12 @@ pub(crate) struct Tasks {
     children: Vec<Child>,
     /// Children created and not yet paired with a call, in creation order.
     unpaired_children: VecDeque<String>,
-    /// Calls whose description is known and whose child has not been seen yet.
-    unpaired_calls: VecDeque<Call>,
-    /// Every task call whose description was seen, by call id.
-    seen_calls: HashSet<String>,
+    /// Calls whose child is not yet known, in arrival order (FIFO fallback).
+    unpaired_calls: VecDeque<String>,
+    /// Calls not yet paired, by call id.
+    pending_calls: HashMap<String, PendingCall>,
+    /// Calls Kilo named for a specific child session id, by child id.
+    call_for_child: HashMap<String, String>,
     /// Background job statuses by job id, as last reported.
     job_status: HashMap<String, String>,
     /// Permission requests raised from the bridge and not yet answered: (request id, child id).
@@ -222,31 +232,96 @@ impl Tasks {
         }
     }
 
-    /// A `task` tool call whose description is known (first seen once; later sightings are
-    /// ignored). Returns the events of its pairing with a child, if one is waiting.
+    /// A `task` tool call whose description is known (first seen once; later sightings update the
+    /// call when they add detail). Returns the events of its pairing with a child, if one is
+    /// waiting.
     pub fn task_call(
         &mut self,
         call_id: &str,
         description: &str,
         background: bool,
         subagent_type: Option<String>,
+        child: Option<&str>,
     ) -> Vec<AgentEvent> {
-        if !self.seen_calls.insert(call_id.to_string()) {
+        if self
+            .children
+            .iter()
+            .any(|c| c.call.as_ref().is_some_and(|k| k.id == call_id))
+        {
             return Vec::new();
         }
-        let call = Call {
-            id: call_id.to_string(),
-            description: description.to_string(),
-            subagent_type,
-            background,
-        };
-        match self.unpaired_children.pop_front() {
-            Some(child) => self.pair(&child, call),
-            None => {
-                self.unpaired_calls.push_back(call);
-                Vec::new()
+
+        let call_id = call_id.to_string();
+        let child = child.map(str::to_string);
+        let mut subagent_type = subagent_type;
+        let mut add_child_mapping = None;
+        {
+            let pending = self
+                .pending_calls
+                .entry(call_id.clone())
+                .or_insert_with(|| {
+                    if let Some(child) = &child {
+                        self.call_for_child.insert(child.clone(), call_id.clone());
+                    } else {
+                        self.unpaired_calls.push_back(call_id.clone());
+                    }
+                    PendingCall {
+                        call: Call {
+                            id: call_id.clone(),
+                            description: description.to_string(),
+                            subagent_type: subagent_type.clone(),
+                            background,
+                        },
+                        child: child.clone(),
+                    }
+                });
+
+            // Keep the most descriptive text we have; later updates can fill in what earlier ones
+            // lacked. Background is sticky once true.
+            if !description.is_empty() && description != pending.call.description {
+                pending.call.description = description.to_string();
+            }
+            if background {
+                pending.call.background = true;
+            }
+            if let Some(kind) = subagent_type.take() {
+                pending.call.subagent_type = Some(kind);
+            }
+            if let Some(c) = child.clone() {
+                if pending.child.as_deref() != Some(c.as_str()) {
+                    add_child_mapping = Some(c);
+                }
             }
         }
+
+        if let Some(child) = add_child_mapping {
+            self.drop_unpaired_call(&call_id);
+            self.call_for_child.insert(child.clone(), call_id.clone());
+            if let Some(pending) = self.pending_calls.get_mut(&call_id) {
+                pending.child = Some(child);
+            }
+        }
+
+        let target_child = self
+            .pending_calls
+            .get(&call_id)
+            .and_then(|p| p.child.clone());
+
+        if let Some(child) = target_child {
+            if self.is_child(&child) {
+                self.call_for_child.remove(&child);
+                self.drop_unpaired_call(&call_id);
+                let pending = self.pending_calls.remove(&call_id).unwrap();
+                self.drop_unpaired_child(&child);
+                return self.pair(&child, pending.call);
+            }
+        } else if let Some(child) = self.unpaired_children.pop_front() {
+            self.drop_unpaired_call(&call_id);
+            let pending = self.pending_calls.remove(&call_id).unwrap();
+            return self.pair(&child, pending.call);
+        }
+
+        Vec::new()
     }
 
     /// The `task` tool call `call_id` finished. A foreground child's end is this; a background
@@ -400,17 +475,39 @@ impl Tasks {
             })
     }
 
+    fn drop_unpaired_call(&mut self, call_id: &str) {
+        if let Some(pos) = self.unpaired_calls.iter().position(|c| c == call_id) {
+            self.unpaired_calls.remove(pos);
+        }
+    }
+
+    fn drop_unpaired_child(&mut self, session: &str) {
+        if let Some(pos) = self.unpaired_children.iter().position(|c| c == session) {
+            self.unpaired_children.remove(pos);
+        }
+    }
+
     fn created(&mut self, session: String, parent: Option<String>) -> Effects {
         if parent.is_none() || parent != self.parent || self.index(&session).is_some() {
             return Effects::default();
         }
         self.children.push(Child::new(session.clone()));
-        let events = match self.unpaired_calls.pop_front() {
-            Some(call) => self.pair(&session, call),
-            None => {
-                self.unpaired_children.push_back(session.clone());
+        let events = if let Some(call_id) = self.call_for_child.remove(&session) {
+            if let Some(pending) = self.pending_calls.remove(&call_id) {
+                self.drop_unpaired_call(&call_id);
+                self.pair(&session, pending.call)
+            } else {
                 Vec::new()
             }
+        } else if let Some(call_id) = self.unpaired_calls.pop_front() {
+            if let Some(pending) = self.pending_calls.remove(&call_id) {
+                self.pair(&session, pending.call)
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.unpaired_children.push_back(session.clone());
+            Vec::new()
         };
         Effects {
             events,
@@ -635,7 +732,7 @@ mod tests {
         let fx = t.note(created("ses_child", "ses_owner"));
         assert_eq!(fx.load, ["ses_child"]);
         assert!(fx.events.is_empty(), "no call yet: nothing to start");
-        let events = t.task_call("call_1", "probe", false, Some("general".into()));
+        let events = t.task_call("call_1", "probe", false, Some("general".into()), None);
         assert!(matches!(
             &events[0],
             AgentEvent::TaskStarted { task_id, call_id: Some(c), background: false, run_id: None, .. }
@@ -647,7 +744,7 @@ mod tests {
     fn a_call_seen_before_its_child_pairs_with_the_child_when_it_appears() {
         let mut t = Tasks::default();
         t.set_parent("ses_owner");
-        assert!(t.task_call("call_1", "probe", true, None).is_empty());
+        assert!(t.task_call("call_1", "probe", true, None, None).is_empty());
         let fx = t.note(created("ses_child", "ses_owner"));
         assert!(matches!(
             &fx.events[0],
@@ -662,11 +759,11 @@ mod tests {
         t.set_parent("ses_owner");
         t.note(created("ses_a", "ses_owner"));
         t.note(created("ses_b", "ses_owner"));
-        let first = t.task_call("call_1", "same", true, None);
-        let second = t.task_call("call_2", "same", true, None);
+        let first = t.task_call("call_1", "same", true, None, None);
+        let second = t.task_call("call_2", "same", true, None, None);
         assert!(matches!(&first[0], AgentEvent::TaskStarted{ task_id, .. } if task_id == "ses_a"));
         assert!(matches!(&second[0], AgentEvent::TaskStarted{ task_id, .. } if task_id == "ses_b"));
-        assert!(t.task_call("call_1", "same", true, None).is_empty());
+        assert!(t.task_call("call_1", "same", true, None, None).is_empty());
     }
 
     #[test]
@@ -674,9 +771,9 @@ mod tests {
         let mut t = Tasks::default();
         t.set_parent("ses_owner");
         t.note(created("ses_bg", "ses_owner"));
-        t.task_call("call_bg", "bg", true, None);
+        t.task_call("call_bg", "bg", true, None, None);
         t.note(created("ses_fg", "ses_owner"));
-        t.task_call("call_fg", "fg", false, None);
+        t.task_call("call_fg", "fg", false, None, None);
         // A foreground call's completion does not end a background child.
         assert!(t.task_result("call_bg", true).is_empty());
         let running = t.note(Note::BackgroundJobs {
@@ -714,7 +811,7 @@ mod tests {
         t.set_parent("ses_owner");
         for (session, call) in [("ses_a", "call_a"), ("ses_b", "call_b")] {
             t.note(created(session, "ses_owner"));
-            t.task_call(call, "same", true, None);
+            t.task_call(call, "same", true, None, None);
         }
         let job = |id: &str, status: &str| Job {
             id: id.into(),
@@ -746,7 +843,7 @@ mod tests {
         let mut t = Tasks::default();
         t.set_parent("ses_owner");
         t.note(created("ses_fg", "ses_owner"));
-        t.task_call("call_fg", "fg", false, None);
+        t.task_call("call_fg", "fg", false, None, None);
         let cmd = t.stop_task("ses_fg").unwrap();
         assert_eq!(
             cmd,
@@ -766,7 +863,7 @@ mod tests {
         let mut t = Tasks::default();
         t.set_parent("ses_owner");
         t.note(created("ses_a", "ses_owner"));
-        t.task_call("call_a", "a", true, None);
+        t.task_call("call_a", "a", true, None, None);
         t.note(created("ses_waiting", "ses_owner"));
         let ended = t.note(Note::StateLost {
             reason: "stream_error".into(),
@@ -796,7 +893,7 @@ mod tests {
             }],
         );
         assert!(before.is_empty(), "held until the child has a call");
-        let started = t.task_call("call_c", "c", false, None);
+        let started = t.task_call("call_c", "c", false, None, None);
         assert!(matches!(&started[0], AgentEvent::TaskStarted { .. }));
         let scoped = |t: &mut Tasks, events| t.child_events("ses_c", events);
         let out = scoped(
@@ -860,7 +957,7 @@ mod tests {
         let mut t = Tasks::default();
         t.set_parent("ses_owner");
         t.note(created("ses_c", "ses_owner"));
-        t.task_call("call_c", "c", false, None);
+        t.task_call("call_c", "c", false, None, None);
         let tok = |msg: &str, input: u64| Note::Tokens {
             session: "ses_c".into(),
             message: msg.into(),
@@ -887,7 +984,7 @@ mod tests {
         let mut t = Tasks::default();
         t.set_parent("ses_owner");
         t.note(created("ses_c", "ses_owner"));
-        t.task_call("call_c", "c", false, None);
+        t.task_call("call_c", "c", false, None, None);
         let refused = t.load_result("ses_c", Some("not found"));
         assert!(
             matches!(&refused[0], AgentEvent::CommandRejected { command, .. } if command == "session/load")
@@ -938,7 +1035,7 @@ mod tests {
             t.steer("ses_c", "x"),
             Err(DriverError::NotFound { .. })
         ));
-        t.task_call("call_c", "c", true, None);
+        t.task_call("call_c", "c", true, None, None);
         assert_eq!(
             t.steer("ses_c", "use the other file"),
             Ok(Command::Steer {
