@@ -3,9 +3,10 @@
 //! * **Blobs.** A protocol reports inline media as [`MediaSource::Inline`]. The pure core
 //!   ([`externalize`]) decodes it, names it by the SHA-256 of its bytes and replaces it with
 //!   [`MediaSource::Blob`] before the event is published, so events, snapshots and history pages
-//!   never hold the bytes. The actor writes each blob once to `<session dir>/blobs/<id>`
-//!   ([`write_blob`]). The journal stays the source of truth: a replay derives the same ids,
-//!   and the actor's re-read of the journal after a restart rewrites any missing blob.
+//!   never hold the bytes. The actor writes each blob once to `<session dir>/blobs/<id>.<ext>`
+//!   ([`write_blob`]), where `<ext>` is sniffed from the bytes, so the OS can open it. The
+//!   journal stays the source of truth: a replay derives the same ids, and the actor's re-read
+//!   of the journal after a restart rewrites any missing blob.
 //! * **Attachments.** `session.attachment.put` uploads a file in chunks to
 //!   `<session dir>/attachments/<upload>/<name>`; the answer is the [`Attachment`] a prompt
 //!   carries. Before a prompt is journaled the runtime loads the bytes a driver embeds.
@@ -273,38 +274,126 @@ pub(crate) fn attachments_dir(session_dir: &Path) -> PathBuf {
     session_dir.join("attachments")
 }
 
+/// The extension of blob `bytes`, from its first 512 bytes alone (the id is their hash, so the
+/// name must depend on nothing else). Unknown binary data is `bin`.
+pub(crate) fn blob_ext(bytes: &[u8]) -> &'static str {
+    let head = &bytes[..bytes.len().min(512)];
+    match sniff_mime(head, "").as_str() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "text/html" => "html",
+        "text/markdown" => "md",
+        "application/json" => "json",
+        "text/csv" => "csv",
+        "application/zip" => "zip",
+        "application/gzip" => "gz",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "audio/wav" => "wav",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => "bin",
+    }
+}
+
 /// Write a blob in the background (once; an existing blob is left alone). Readers of a blob
-/// that is still being written wait for it.
+/// that is still being written wait for it. The in-flight key is the blob's id, whatever its
+/// extension turns out to be.
 pub(crate) fn write_blob(session_dir: &Path, id: String, bytes: Vec<u8>) {
-    let path = blobs_dir(session_dir).join(&id);
+    let blobs = blobs_dir(session_dir);
+    let key = blobs.join(&id);
     let (tx, rx) = watch::channel(false);
     {
         let mut m = inflight_lock();
-        if m.contains_key(&path) {
+        if m.contains_key(&key) {
             return;
         }
-        m.insert(path.clone(), rx);
+        m.insert(key.clone(), rx);
     }
     tokio::spawn(async move {
-        if let Err(e) = store_blob(&path, &bytes).await {
+        if let Err(e) = store_blob(&blobs, &id, &bytes).await {
             crate::diag::blob_write_failed(&id, &e);
         }
-        inflight_lock().remove(&path);
+        inflight_lock().remove(&key);
         // Waiting readers may have gone away.
         let _ = tx.send(true);
     });
 }
 
-async fn store_blob(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if tokio::fs::try_exists(path).await? {
+/// A stored blob file of `id` with any extension. Blobs written before extensions were added
+/// have the bare id as their name; those are reported as such (see [`is_legacy`]).
+async fn find_blob(blobs: &Path, id: &str) -> std::io::Result<Option<PathBuf>> {
+    let mut entries = match tokio::fs::read_dir(blobs).await {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut legacy = None;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        // Ids are hex, so `<id>.<ext>` splits at the first dot. Temporary files start with a
+        // dot and never match.
+        let extended = name
+            .strip_prefix(id)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|ext| !ext.is_empty());
+        if extended {
+            return Ok(Some(entry.path()));
+        }
+        if name == id {
+            legacy = Some(entry.path());
+        }
+    }
+    Ok(legacy)
+}
+
+fn is_legacy(path: &Path, id: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some(id)
+}
+
+/// Rename a legacy (extension-less) blob to `<id>.<ext>`. Atomic. When the rename fails the
+/// file is looked up again (another reader may have renamed it first); failing that, the
+/// legacy path is still served.
+async fn settle(blobs: &Path, id: &str, path: PathBuf, ext: &str) -> PathBuf {
+    let target = blobs.join(format!("{id}.{ext}"));
+    match tokio::fs::rename(&path, &target).await {
+        Ok(()) => target,
+        Err(_) => match find_blob(blobs, id).await {
+            Ok(Some(found)) if !is_legacy(&found, id) => found,
+            _ => path,
+        },
+    }
+}
+
+async fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
+    let f = tokio::fs::File::open(path).await?;
+    let mut head = Vec::with_capacity(512);
+    tokio::io::AsyncReadExt::take(f, 512)
+        .read_to_end(&mut head)
+        .await?;
+    Ok(head)
+}
+
+/// Store blob `id` (whose bytes hash to it) as `<id>.<ext>`, unless some file of it exists.
+async fn store_blob(blobs: &Path, id: &str, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(path) = find_blob(blobs, id).await? {
+        if is_legacy(&path, id) {
+            settle(blobs, id, path, blob_ext(bytes)).await;
+        }
         return Ok(());
     }
-    let dir = path.parent().unwrap_or(Path::new("."));
-    store::private_dir_all(dir).await?;
+    store::private_dir_all(blobs).await?;
     // Unique temporary name: a restore and the actor may store the same blob at once.
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+    let tmp = blobs.join(format!(".{id}.{}-{n}.tmp", std::process::id()));
     let mut f = store::open_private(&tmp, |o| {
         o.write(true).truncate(true);
     })
@@ -312,10 +401,11 @@ async fn store_blob(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.write_all(bytes).await?;
     f.sync_all().await?;
     drop(f);
-    match tokio::fs::rename(&tmp, path).await {
+    let dest = blobs.join(format!("{id}.{}", blob_ext(bytes)));
+    match tokio::fs::rename(&tmp, &dest).await {
         Ok(()) => Ok(()),
         // Content-addressed: whoever stored it first stored the same bytes.
-        Err(_) if tokio::fs::try_exists(path).await.unwrap_or(false) => {
+        Err(_) if find_blob(blobs, id).await.unwrap_or(None).is_some() => {
             // Best effort: a leftover temporary file is harmless.
             let _ = tokio::fs::remove_file(&tmp).await;
             Ok(())
@@ -324,8 +414,9 @@ async fn store_blob(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-async fn wait_blob(path: &Path) {
-    let rx = inflight_lock().get(path).cloned();
+/// Wait (bounded) for a write of blob `id` in progress. `key` is `<blobs>/<id>`.
+async fn wait_blob(key: &Path) {
+    let rx = inflight_lock().get(key).cloned();
     if let Some(mut rx) = rx {
         // A bounded wait: a stuck writer must not hold a reader forever.
         let wait = rx.wait_for(|done| *done);
@@ -333,7 +424,7 @@ async fn wait_blob(path: &Path) {
             .await
             .is_err()
         {
-            crate::diag::blob_wait_timeout(path);
+            crate::diag::blob_wait_timeout(key);
         }
     }
 }
@@ -413,8 +504,8 @@ impl Roots {
     }
 }
 
-/// The path of blob `id` if it is stored (waiting for a write in progress); an invalid id is
-/// an error.
+/// The path of blob `id` if it is stored, with its extension (waiting for a write in progress);
+/// an invalid id is an error. A legacy extension-less file is renamed on this first access.
 pub(crate) async fn stored_blob(
     session_dir: &Path,
     id: &str,
@@ -422,12 +513,19 @@ pub(crate) async fn stored_blob(
     if !valid_blob_id(id) {
         return Err(invalid("bad blob id"));
     }
-    let p = blobs_dir(session_dir).join(id);
-    wait_blob(&p).await;
-    Ok(tokio::fs::try_exists(&p)
-        .await
-        .unwrap_or(false)
-        .then_some(p))
+    let blobs = blobs_dir(session_dir);
+    wait_blob(&blobs.join(id)).await;
+    let Some(path) = find_blob(&blobs, id).await.unwrap_or(None) else {
+        return Ok(None);
+    };
+    if !is_legacy(&path, id) {
+        return Ok(Some(path));
+    }
+    let Ok(head) = read_head(&path).await else {
+        // Gone between the listing and the read.
+        return Ok(None);
+    };
+    Ok(Some(settle(&blobs, id, path, blob_ext(&head)).await))
 }
 
 /// Store a blob found again in the journal (awaited, unlike [`write_blob`]).
@@ -441,7 +539,7 @@ pub(crate) async fn restore_blob(
             "the journal's blob does not match its id".into(),
         ));
     }
-    store_blob(&blobs_dir(session_dir).join(id), bytes)
+    store_blob(&blobs_dir(session_dir), id, bytes)
         .await
         .map_err(|e| io("store blob", e))
 }
@@ -449,21 +547,18 @@ pub(crate) async fn restore_blob(
 /// Read a range of a blob or file.
 pub(crate) async fn read(roots: &Roots, r: &FileReadRequest) -> Result<FileChunk, RuntimeError> {
     let path = match (&r.blob, &r.path) {
-        (Some(b), None) => {
-            if !valid_blob_id(b) {
-                return Err(invalid("bad blob id"));
-            }
-            let p = blobs_dir(&roots.session_dir).join(b);
-            wait_blob(&p).await;
-            if !tokio::fs::try_exists(&p).await.unwrap_or(false) {
-                return Err(invalid(format!("no such blob: {b}")));
-            }
-            p
-        }
+        (Some(b), None) => stored_blob(&roots.session_dir, b)
+            .await?
+            .ok_or_else(|| invalid(format!("no such blob: {b}")))?,
         (None, Some(p)) => roots.resolve(p, r.outside).await?,
         _ => return Err(invalid("give exactly one of blob, path")),
     };
-    let mut f = tokio::fs::File::open(&path)
+    read_range(&path, r).await
+}
+
+/// The range `r` of the file at `path` (already resolved and checked).
+async fn read_range(path: &Path, r: &FileReadRequest) -> Result<FileChunk, RuntimeError> {
+    let mut f = tokio::fs::File::open(path)
         .await
         .map_err(|e| io(&format!("open {}", path.display()), e))?;
     let meta = f.metadata().await.map_err(|e| io("stat", e))?;
@@ -814,5 +909,88 @@ mod tests {
         assert_eq!(safe_name("a:b?.png").unwrap(), "a_b_.png");
         assert!(safe_name("..").is_err());
         assert!(safe_name("").is_err());
+    }
+
+    #[tokio::test]
+    async fn stored_blob_has_extension_from_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases: [(&[u8], &str); 4] = [
+            (b"\x89PNG\r\n\x1a\nrest", "png"),
+            (b"\xff\xd8\xff\xe0 jfif", "jpg"),
+            (b"%PDF-1.7 body", "pdf"),
+            (b"\x00\x01\x02\x03 opaque", "bin"),
+        ];
+        for (bytes, ext) in cases {
+            let id = blob_id(bytes);
+            restore_blob(dir.path(), &id, bytes).await.unwrap();
+            let p = stored_blob(dir.path(), &id)
+                .await
+                .unwrap()
+                .expect("the blob is stored");
+            assert_eq!(p, blobs_dir(dir.path()).join(format!("{id}.{ext}")));
+            assert_eq!(tokio::fs::read(&p).await.unwrap(), bytes);
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_extensionless_blob_is_found_and_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\nlegacy";
+        let id = blob_id(bytes);
+        let blobs = blobs_dir(dir.path());
+        tokio::fs::create_dir_all(&blobs).await.unwrap();
+        tokio::fs::write(blobs.join(&id), bytes).await.unwrap();
+
+        let p = stored_blob(dir.path(), &id).await.unwrap().unwrap();
+        assert_eq!(p, blobs.join(format!("{id}.png")));
+        assert!(!blobs.join(&id).exists(), "the legacy file is renamed away");
+        assert_eq!(tokio::fs::read(&p).await.unwrap(), bytes);
+
+        // Later lookups find the renamed file; a second store does not recreate the legacy name.
+        assert_eq!(stored_blob(dir.path(), &id).await.unwrap().unwrap(), p);
+        restore_blob(dir.path(), &id, bytes).await.unwrap();
+        assert!(!blobs.join(&id).exists());
+    }
+
+    #[tokio::test]
+    async fn file_read_path_has_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"%PDF-1.4 doc";
+        let id = blob_id(bytes);
+        restore_blob(dir.path(), &id, bytes).await.unwrap();
+        let roots = Roots {
+            session_dir: dir.path().to_path_buf(),
+            cwd: None,
+        };
+        let req = FileReadRequest {
+            id: SessionId("s".into()),
+            blob: Some(id.clone()),
+            path: None,
+            offset: 0,
+            length: None,
+            outside: false,
+        };
+        let chunk = read(&roots, &req).await.unwrap();
+        assert!(
+            chunk.path.ends_with(&format!("{id}.pdf")),
+            "path was {}",
+            chunk.path
+        );
+        assert_eq!(chunk.mime, "application/pdf");
+        assert_eq!(chunk.size, bytes.len() as u64);
+        assert!(chunk.eof);
+    }
+
+    #[tokio::test]
+    async fn recovery_writes_with_extension() {
+        // A blob missing from the store is restored from the journal's bytes under its extension.
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\nrecovered";
+        let id = blob_id(bytes);
+        assert!(stored_blob(dir.path(), &id).await.unwrap().is_none());
+        restore_blob(dir.path(), &id, bytes).await.unwrap();
+        let blobs = blobs_dir(dir.path());
+        assert!(blobs.join(format!("{id}.png")).is_file());
+        assert!(!blobs.join(&id).exists());
     }
 }
