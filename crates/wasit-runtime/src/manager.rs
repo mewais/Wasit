@@ -21,7 +21,8 @@ use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 use tokio::task::JoinHandle;
 use wasit_control::TraceId;
 use wasit_core::{DriverDescriptor, ResumeMode, SessionMode, SpawnSpec};
-use wasit_shim::ShimState;
+use wasit_shim::journal::sorted_ndjson;
+use wasit_shim::{Record, ShimState};
 
 use crate::actor::{Actor, ActorInit, GateOp, Msg};
 use crate::config::RuntimeConfig;
@@ -59,6 +60,35 @@ const MAX_SOCKET_PATH: usize = 100;
 pub type SessionEventStream = EventStream<SessionEvent>;
 /// Stream of `host.sessions` events with their cursors.
 pub type HostEventStream = EventStream<(String, HostEvent)>;
+
+fn last_complete_seq(path: &Path) -> io::Result<Option<u64>> {
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let len = f.metadata()?.len();
+    let good = sorted_ndjson::complete_len(&mut f, len)?;
+    if good == 0 {
+        return Ok(None);
+    }
+    let start = sorted_ndjson::line_start_before(&mut f, good)?;
+    let line = sorted_ndjson::read_range(&mut f, start, good.saturating_sub(1))?;
+    let rec: Record = serde_json::from_slice(&line).map_err(crate::eventlog::json_err)?;
+    Ok(Some(rec.seq))
+}
+
+fn refresh_descriptor_fields(
+    snapshot: &mut SessionSnapshot,
+    desc: &dyn DriverDescriptor,
+    mode_hints: &[SessionMode],
+) {
+    snapshot.capabilities = desc.capabilities();
+    snapshot.prompt_input = desc.prompt_input();
+    if !mode_hints.is_empty() {
+        snapshot.available_modes = mode_hints.to_vec();
+    }
+}
 
 /// What [`SessionManager::adopt_all`] found.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -699,9 +729,20 @@ impl SessionManager {
             .await
             .map(|m| m.len())
             .unwrap_or(0);
-        crate::eventlog::EventLog::open(dir, self.inner.cfg.derivation.clone(), journal_len, None)
+        let journal = dir.join("journal.ndjson");
+        let last_seq = tokio::task::spawn_blocking(move || last_complete_seq(&journal))
             .await
             .ok()
+            .and_then(Result::ok)
+            .flatten();
+        crate::eventlog::EventLog::open(
+            dir,
+            self.inner.cfg.derivation.clone(),
+            journal_len,
+            last_seq,
+        )
+        .await
+        .ok()
     }
 
     fn start_actor(
@@ -833,10 +874,11 @@ impl SessionManager {
             .await
             .map(|m| m.len())
             .unwrap_or(0);
-        let derivation = &self.inner.cfg.derivation;
-        if let Some(sealed) = crate::eventlog::sealed_snapshot(dir, derivation, journal_len).await {
+        if let Some(mut sealed) = crate::eventlog::sealed_snapshot(dir, journal_len).await {
             // The log was sealed at the journal's present length: its snapshot is the session's,
             // with no replay and no log opened (the first read opens it).
+            let mode_hints = self.inner.cfg.mode_hints.get(&meta.driver);
+            refresh_descriptor_fields(&mut sealed, desc.as_ref(), &mode_hints);
             let snap = Arc::new(sealed);
             let (snapshot, _) = watch::channel(snap.clone());
             lock(&self.inner.sessions).insert(
@@ -1471,12 +1513,16 @@ impl SessionManager {
             LogFile::Events
         };
         let limit = limit.clamp(1, MAX_HISTORY_PAGE);
-        let (events, has_more) = self
+        let (events, has_more, epoch) = self
             .log_page(id, file, before, limit, max_bytes, move |e| {
                 scope.admits(&e).then_some(e)
             })
             .await?;
-        Ok(HistoryPage { events, has_more })
+        Ok(HistoryPage {
+            events,
+            has_more,
+            epoch: Some(epoch),
+        })
     }
 
     /// The last `limit` entries of the session's trail with `cursor < before` (all when
@@ -1505,7 +1551,7 @@ impl SessionManager {
         max_bytes: Option<u32>,
     ) -> Result<TrailPage, RuntimeError> {
         let limit = limit.clamp(1, MAX_HISTORY_PAGE);
-        let (entries, has_more) = self
+        let (entries, has_more, _) = self
             .log_page(id, LogFile::Events, before, limit, max_bytes, |e| {
                 crate::trail::item(&e)
             })
@@ -1653,8 +1699,9 @@ impl SessionManager {
         limit: usize,
         max_bytes: Option<u32>,
         pick: impl FnMut(SessionEvent) -> Option<T> + Send + 'static,
-    ) -> Result<(Vec<T>, bool), RuntimeError> {
+    ) -> Result<(Vec<T>, bool, String), RuntimeError> {
         let view = self.log_view(id).await?;
+        let epoch = view.epoch().borrow().clone();
         let budget = page_budget(max_bytes);
         let read = async {
             view.settled().await?;
@@ -1664,7 +1711,9 @@ impl SessionManager {
             Err(_) => Err(RuntimeError::Timeout(format!(
                 "session {id}'s event log is not ready"
             ))),
-            Ok(r) => r.map_err(|e| io_err(&format!("read the event log of session {id}"), e)),
+            Ok(r) => r
+                .map(|(items, has_more)| (items, has_more, epoch))
+                .map_err(|e| io_err(&format!("read the event log of session {id}"), e)),
         }
     }
 

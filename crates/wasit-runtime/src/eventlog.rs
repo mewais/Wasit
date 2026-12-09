@@ -23,6 +23,10 @@ const EVENTS_FILE: &str = "events.ndjson";
 const EARLIER_FILE: &str = "earlier.ndjson";
 const CURSOR_PREFIX: &[u8] = b"{\"cursor\":";
 
+fn new_epoch() -> String {
+    format!("{:032x}", fastrand::u128(..))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogState {
     Building,
@@ -35,6 +39,7 @@ pub struct EventLog {
     tx: mpsc::UnboundedSender<LogMsg>,
     state: watch::Receiver<LogState>,
     written: watch::Receiver<u64>,
+    epoch: watch::Receiver<String>,
     submitted: Arc<AtomicU64>,
     writer: Option<tokio::task::JoinHandle<()>>,
     /// The snapshot of the seal the log was opened with, when that seal is valid.
@@ -47,6 +52,7 @@ pub struct LogView {
     paths: Paths,
     state: watch::Receiver<LogState>,
     written: watch::Receiver<u64>,
+    epoch: watch::Receiver<String>,
     submitted: Arc<AtomicU64>,
 }
 
@@ -127,6 +133,10 @@ impl LogView {
                 }
             }
         }
+    }
+
+    pub(crate) fn epoch(&self) -> watch::Receiver<String> {
+        self.epoch.clone()
     }
 
     /// The events of the log with `after < cursor` (all when `after` is `None`) and, with
@@ -228,6 +238,8 @@ struct Meta {
     format: u32,
     build: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     seal: Option<Seal>,
 }
 
@@ -275,6 +287,8 @@ impl EventLog {
         let submitted = Arc::new(AtomicU64::new(outcome.written));
         let (state_tx, state) = watch::channel(outcome.state.clone());
         let (written_tx, written) = watch::channel(outcome.written);
+        let epoch_value = outcome.meta.epoch.clone().expect("recover sets the epoch");
+        let (epoch_tx, epoch) = watch::channel(epoch_value.clone());
         let (tx, rx) = mpsc::unbounded_channel();
         let writer = LogWriter {
             paths: paths.clone(),
@@ -282,6 +296,7 @@ impl EventLog {
             state: state_tx,
             written: written_tx,
             written_count: outcome.written,
+            epoch: epoch_tx,
             submitted: submitted.clone(),
             _lock: outcome.lock,
         };
@@ -292,6 +307,7 @@ impl EventLog {
             tx,
             state,
             written,
+            epoch,
             submitted,
             writer: Some(join),
             sealed,
@@ -324,6 +340,7 @@ impl EventLog {
             paths: self.paths.clone(),
             state: self.state.clone(),
             written: self.written.clone(),
+            epoch: self.epoch.clone(),
             submitted: self.submitted.clone(),
         }
     }
@@ -494,17 +511,16 @@ fn stream_events(
 }
 
 /// The snapshot a sealed log holds for a finished session, read from `meta.json` alone: `None`
-/// unless the log was written under `build` and sealed at `journal_len` bytes of the journal.
+/// unless the log was written in this `FORMAT` and sealed at `journal_len` bytes of the journal.
 /// Takes no lock and changes nothing; a writer that opens the log later recovers it as usual.
 pub(crate) async fn sealed_snapshot(
     session_dir: &Path,
-    build: &str,
     journal_len: u64,
 ) -> Option<SessionSnapshot> {
     let path = Paths::new(session_dir).meta;
     let bytes = fs::read(&path).await.ok()?;
     let meta: Meta = serde_json::from_slice(&bytes).ok()?;
-    if meta.format != FORMAT || meta.build != build {
+    if meta.format != FORMAT {
         return None;
     }
     let seal = meta.seal?;
@@ -517,6 +533,7 @@ struct LogWriter {
     state: watch::Sender<LogState>,
     written: watch::Sender<u64>,
     written_count: u64,
+    epoch: watch::Sender<String>,
     submitted: Arc<AtomicU64>,
     /// Exclusive lock on the log directory, held for the writer's life: the next writer of this
     /// log waits for it (see [`acquire_writer`]).
@@ -621,9 +638,11 @@ impl LogWriter {
     }
 
     async fn reset(&mut self) -> io::Result<()> {
+        let epoch = new_epoch();
         self.meta = Meta {
             format: FORMAT,
             build: self.meta.build.clone(),
+            epoch: Some(epoch.clone()),
             seal: None,
         };
         truncate(&self.paths.events).await?;
@@ -638,6 +657,7 @@ impl LogWriter {
         self.written_count = 0;
         self.submitted.store(0, Ordering::Relaxed);
         let _ = self.written.send_replace(0);
+        let _ = self.epoch.send_replace(epoch);
         let _ = self.state.send_replace(LogState::Building);
         Ok(())
     }
@@ -672,24 +692,45 @@ fn recover(
     lock: std::fs::File,
 ) -> io::Result<RecoverOutcome> {
     let mut wrote_meta = false;
-    let mut meta = match read_meta(&paths.meta)? {
-        Some(m) => m,
-        None => {
+    let mut meta = match read_meta(&paths.meta) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
             wrote_meta = true;
             Meta {
                 format: FORMAT,
                 build: build.to_string(),
+                epoch: Some(new_epoch()),
                 seal: None,
             }
         }
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            reset_files(paths)?;
+            wrote_meta = true;
+            Meta {
+                format: FORMAT,
+                build: build.to_string(),
+                epoch: Some(new_epoch()),
+                seal: None,
+            }
+        }
+        Err(e) => return Err(e),
     };
-    if meta.format != FORMAT || meta.build != build {
+    if meta.format != FORMAT {
         reset_files(paths)?;
         meta = Meta {
             format: FORMAT,
             build: build.to_string(),
+            epoch: Some(new_epoch()),
             seal: None,
         };
+        wrote_meta = true;
+    }
+    if meta.build != build {
+        meta.build = build.to_string();
+        wrote_meta = true;
+    }
+    if meta.epoch.is_none() {
+        meta.epoch = Some(new_epoch());
         wrote_meta = true;
     }
     // Only a seal that matches the journal makes a log complete. Any other log is a partial
@@ -705,6 +746,7 @@ fn recover(
             // offline build (which only appends beyond the log's last cursor) would keep it.
             reset_files(paths)?;
             meta.seal = None;
+            meta.epoch = Some(new_epoch());
             wrote_meta = true;
         } else {
             meta.seal = None;
@@ -1143,15 +1185,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn key_mismatch_resets_log() {
+    async fn other_format_resets_with_new_epoch() {
         let dir = temp();
         let paths = Paths::new(dir.path());
         fs::create_dir_all(&paths.dir).await.unwrap();
         write_meta(
             &paths.meta,
             &Meta {
-                format: FORMAT,
+                format: FORMAT + 1,
                 build: "old".into(),
+                epoch: Some("aaaa".into()),
                 seal: None,
             },
         )
@@ -1164,10 +1207,13 @@ mod tests {
         let log = EventLog::open(dir.path(), "new", 0, Some(1)).await.unwrap();
         assert!(matches!(*log.state.borrow(), LogState::Building));
         assert_eq!(std::fs::read_to_string(&paths.events).unwrap(), "");
+        let meta = read_meta(&paths.meta).unwrap().unwrap();
+        assert_eq!(meta.format, FORMAT);
+        assert_ne!(meta.epoch.unwrap(), "aaaa");
     }
 
     #[tokio::test]
-    async fn seal_validity_checks_journal_len() {
+    async fn shorter_journal_cuts_log_back() {
         let dir = temp();
         let paths = Paths::new(dir.path());
         fs::create_dir_all(&paths.dir).await.unwrap();
@@ -1177,6 +1223,7 @@ mod tests {
             &Meta {
                 format: FORMAT,
                 build: "b".into(),
+                epoch: Some("aaaa".into()),
                 seal: Some(Seal {
                     journal_len: 10,
                     last_seq: 2,
@@ -1185,10 +1232,84 @@ mod tests {
             },
         )
         .unwrap();
-        let log = EventLog::open(dir.path(), "b", 11, Some(2)).await.unwrap();
+        std::fs::write(
+            &paths.events,
+            serde_json::to_string(&ev(1, "a")).unwrap() + "\n",
+        )
+        .unwrap();
+        let log = EventLog::open(dir.path(), "b", 5, Some(2)).await.unwrap();
         assert!(matches!(*log.state.borrow(), LogState::Building));
+        assert_eq!(std::fs::read_to_string(&paths.events).unwrap(), "");
         let meta = read_meta(&paths.meta).unwrap().unwrap();
         assert!(meta.seal.is_none());
+        assert_ne!(meta.epoch.unwrap(), "aaaa");
+    }
+
+    #[tokio::test]
+    async fn unsealed_log_under_another_build_keeps_records() {
+        let dir = temp();
+        let paths = Paths::new(dir.path());
+        fs::create_dir_all(&paths.dir).await.unwrap();
+        write_meta(
+            &paths.meta,
+            &Meta {
+                format: FORMAT,
+                build: "old".into(),
+                epoch: Some("eeee".into()),
+                seal: None,
+            },
+        )
+        .unwrap();
+        std::fs::write(
+            &paths.events,
+            serde_json::to_string(&ev(1, "a")).unwrap() + "\n",
+        )
+        .unwrap();
+        let log = EventLog::open(dir.path(), "new", 0, Some(1)).await.unwrap();
+        assert!(matches!(*log.state.borrow(), LogState::Building));
+        assert_eq!(
+            std::fs::read_to_string(&paths.events).unwrap().trim_end(),
+            serde_json::to_string(&ev(1, "a")).unwrap()
+        );
+        let meta = read_meta(&paths.meta).unwrap().unwrap();
+        assert_eq!(meta.build, "new");
+        assert_eq!(meta.epoch.as_deref(), Some("eeee"));
+        assert_eq!(*log.written.borrow(), 1);
+    }
+
+    #[tokio::test]
+    async fn unparseable_meta_resets() {
+        let dir = temp();
+        let paths = Paths::new(dir.path());
+        fs::create_dir_all(&paths.dir).await.unwrap();
+        std::fs::write(&paths.meta, b"not json").unwrap();
+        std::fs::write(
+            &paths.events,
+            serde_json::to_string(&ev(1, "a")).unwrap() + "\n",
+        )
+        .unwrap();
+        let log = EventLog::open(dir.path(), "b", 0, Some(1)).await.unwrap();
+        assert!(matches!(*log.state.borrow(), LogState::Building));
+        assert_eq!(std::fs::read_to_string(&paths.events).unwrap(), "");
+        let meta = read_meta(&paths.meta).unwrap().unwrap();
+        assert_eq!(meta.format, FORMAT);
+        assert!(meta.epoch.is_some());
+    }
+
+    #[tokio::test]
+    async fn epoch_survives_reopen_and_changes_on_reset() {
+        let dir = temp();
+        let log = EventLog::open(dir.path(), "b", 0, Some(0)).await.unwrap();
+        let first = log.view().epoch().borrow().clone();
+        drop(log);
+        let log = EventLog::open(dir.path(), "b", 0, Some(0)).await.unwrap();
+        let reopened = log.view().epoch().borrow().clone();
+        assert_eq!(first, reopened);
+        log.reset().unwrap();
+        let mut state = log.state();
+        state.changed().await.unwrap();
+        let after_reset = log.view().epoch().borrow().clone();
+        assert_ne!(after_reset, reopened);
     }
 
     #[tokio::test]

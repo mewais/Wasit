@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "id": "wzvzs55fmdrj",
+  "driver": "claude",
+  "created_at_ms": 1796838500802,
+  "labels": {},
+  "cwd": "/tmp/wrt-3644823-0",
+  "spec": {
+    "cwd": "/tmp/wrt-3644823-0",
+    "session_dir": "/tmp/wrt-3644823-0/sessions/wzvzs55fmdrj",
+    "bin": "/work/user/Marsad/Wasit/target/debug/wasit-fake-cli",
+    "env": [
+      [
+        "WASIT_FAKE_PERSONA",
+        "claude"
+      ],
+      [
+        "WASIT_FAKE_STATE_DIR",
+        "/tmp/wrt-3644823-0/agent-state"
+      ],
+      [
+        "WASIT_FAKE_SCENARIO",
+        "/tmp/wrt-3644823-0/scenario-0.json"
+      ]
+    ],
+    "resume": "fresh",
+    "first_prompt": "golden",
+    "native_session_id": "09fcb844-7415-4f6e-ad9e-48847b6e31ae",
+    "session_id": "wzvzs55fmdrj"
+  },
+  "native_session_id": "09fcb844-7415-4f6e-ad9e-48847b6e31ae",
+  "unsupported": [],
+  "config": {
+    "mcp_servers": [],
+    "skills": [],
+    "plugins": [],
+    "extra_instructions": null,
+    "env": [
+      [
+        "WASIT_FAKE_SCENARIO",
+        "/tmp/wrt-3644823-0/scenario-0.json"
+      ]
+    ],
+    "tool_policy": {
+      "disallowed_tools": []
+    }
+  }
+}

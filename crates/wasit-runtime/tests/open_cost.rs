@@ -113,6 +113,62 @@ async fn opening_a_sealed_session_costs_one_page_whatever_its_length() {
 }
 
 #[tokio::test]
+async fn sealed_log_under_another_build_opens_without_replay() {
+    let _serial = SERIAL.lock().await;
+    let d = TempDir::new();
+    let id = record(d.path(), N).await;
+
+    let mut cfg = config(d.path(), timeouts());
+    cfg.derivation = "other".into();
+    let mgr = wasit_runtime::SessionManager::new(cfg).await.unwrap();
+
+    let before = counters();
+    mgr.adopt_all().await.unwrap();
+    let cost = since(counters(), before);
+    assert_eq!(cost.journal_records_replayed, 0);
+    assert_eq!(cost.actors_started, 0);
+    let snap = mgr.snapshot(&id).unwrap();
+    assert!(snap.loaded);
+}
+
+#[tokio::test]
+async fn history_page_carries_epoch() {
+    let _serial = SERIAL.lock().await;
+    let d = TempDir::new();
+    let id = record(d.path(), 100).await;
+    let mgr = manager(d.path()).await;
+    mgr.adopt_all().await.unwrap();
+
+    let page = mgr
+        .history_request(HistoryRequest {
+            id: id.clone(),
+            before: None,
+            limit: 10,
+            scope: HistoryScope::All,
+            earlier: false,
+            max_bytes: None,
+        })
+        .await
+        .unwrap();
+
+    assert!(page.epoch.as_ref().map(|e| !e.is_empty()).unwrap_or(false));
+
+    let next = mgr
+        .history_request(HistoryRequest {
+            id: id.clone(),
+            before: page.events.first().map(|e| e.cursor),
+            limit: 5,
+            scope: HistoryScope::All,
+            earlier: false,
+            max_bytes: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(page.epoch, next.epoch);
+}
+
+#[tokio::test]
 async fn a_subscription_to_an_ended_session_receives_a_later_continue() {
     let _serial = SERIAL.lock().await;
     let d = TempDir::new();

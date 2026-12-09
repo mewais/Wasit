@@ -1159,6 +1159,8 @@ pub struct HistoryPage {
     pub events: Vec<SessionEvent>,
     /// Older events exist (page again with `before = events[0].cursor`).
     pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
 }
 
 /// Which event log a search reads: the session's own events, or the earlier history of the

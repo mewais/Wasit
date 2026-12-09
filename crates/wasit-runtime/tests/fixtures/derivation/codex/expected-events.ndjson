@@ -1,0 +1,24 @@
+{"cursor":65536,"t":1796838501086,"kind":"spawned","generation":1,"pid":3644894,"argv":["/work/user/Marsad/Wasit/target/debug/wasit-fake-cli","app-server","--stdio"]}
+{"cursor":196608,"t":1796838501109,"kind":"started","generation":1,"resume":"fresh","first_input":3}
+{"cursor":196609,"t":1796838501109,"kind":"input","input":3,"command":{"command":"prompt","text":"golden"},"status":{"status":"queued"}}
+{"cursor":589824,"t":1796838501116,"kind":"agent","event":{"type":"models_updated","models":[{"id":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","description":"Fast, go-to model for coding and everyday work.","is_default":true},{"id":"gpt-6.2-astra","display_name":"GPT-6.2-Astra","description":"Our most capable model for complex coding and professional work.","is_default":false},{"id":"gpt-6.1-terra","display_name":"GPT-6.1 Terra","description":"Efficient model that excels at visual understanding and computer use.","is_default":false}]}}
+{"cursor":720896,"t":1796838501118,"kind":"agent","event":{"type":"session_init","native_session_id":"01a25beb-aafc-77bb-a8c8-8fa2ae44f057","model":"fake","cwd":"/tmp/wrt-3644823-2"}}
+{"cursor":720897,"t":1796838501118,"kind":"agent","event":{"type":"input_sent","input":3}}
+{"cursor":720898,"t":1796838501118,"kind":"phase","phase":{"state":"idle"},"cause":{"kind":"handshake_done"}}
+{"cursor":917504,"t":1796838501122,"kind":"agent","event":{"type":"modes_updated","available_modes":[{"id":"plan","label":"Plan","description":""},{"id":"default","label":"Default","description":""}]}}
+{"cursor":917505,"t":1796838501122,"kind":"agent","event":{"type":"slash_commands_updated","commands":[{"name":"compact","description":"Compact the conversation","argument_hint":""},{"name":"review","description":"Review changes","argument_hint":"[instructions]"}]}}
+{"cursor":983040,"t":1796838501123,"kind":"written","input":3}
+{"cursor":1048576,"t":1796838501129,"kind":"agent","event":{"type":"input_acknowledged","input":3}}
+{"cursor":1179648,"t":1796838501129,"kind":"agent","event":{"type":"turn_started","native_turn_id":"01a25beb-ab03-71ce-a325-29d9b62e6420","input":3,"trigger":"input"}}
+{"cursor":1179649,"t":1796838501129,"kind":"phase","phase":{"state":"working"},"cause":{"kind":"turn_started","input":3,"trigger":"input"}}
+{"cursor":1441792,"t":1796838501132,"kind":"agent","event":{"type":"assistant_delta","text":"hello","message_id":"msg_1"}}
+{"cursor":1638400,"t":1796838501132,"kind":"agent","event":{"type":"thinking_delta","text":"thinking","message_id":"rs_N2hF0EpNwL7lTck7"}}
+{"cursor":1769472,"t":1796838501135,"kind":"agent","event":{"type":"tool_call_started","name":"/bin/bash -lc 'echo hi'","call_id":"call_t4hrUsJ6zFMX","summary":"/bin/bash -lc 'echo hi'","kind":"execute","input":null,"is_subagent":false}}
+{"cursor":1835008,"t":1796838501135,"kind":"agent","event":{"type":"tool_call_finished","call_id":"call_t4hrUsJ6zFMX","name":"/bin/bash -lc 'echo hi'","ok":true,"result":"hi"}}
+{"cursor":1966080,"t":1796838501136,"kind":"agent","event":{"type":"assistant_delta","text":"done","message_id":"msg_2"}}
+{"cursor":2097152,"t":1796838501136,"kind":"agent","event":{"type":"usage_update","usage":{"input_tokens":10,"output_tokens":5,"cache_read_tokens":0,"cache_creation_tokens":0,"cost_usd":0.0},"context_pct":0.0075}}
+{"cursor":2228224,"t":1796838501140,"kind":"agent","event":{"type":"turn_completed","was_interrupted":false,"num_turns":0,"usage":{"input_tokens":10,"output_tokens":5,"cache_read_tokens":0,"cache_creation_tokens":0,"cost_usd":0.0},"turn_usage":{"input_tokens":10,"output_tokens":5,"cache_read_tokens":0,"cache_creation_tokens":0,"cost_usd":0.0},"reply":"done"}}
+{"cursor":2228225,"t":1796838501140,"kind":"phase","phase":{"state":"idle"},"cause":{"kind":"turn_completed","interrupted":false}}
+{"cursor":2293760,"t":1796838501142,"kind":"notice","message":"stop requested","code":"stop_requested"}
+{"cursor":2424832,"t":1796838501148,"kind":"exited","code":0}
+{"cursor":2424833,"t":1796838501148,"kind":"phase","phase":{"state":"exited","code":0},"cause":{"kind":"exited","code":0,"requested":true,"handshake_timeout":false}}

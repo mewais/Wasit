@@ -1,0 +1,23 @@
+{"cursor":65536,"t":1796838501257,"kind":"spawned","generation":1,"pid":3644935,"argv":["/work/user/Marsad/Wasit/target/debug/wasit-fake-cli","acp"]}
+{"cursor":196608,"t":1796838501281,"kind":"started","generation":1,"resume":"fresh","first_input":3}
+{"cursor":196609,"t":1796838501281,"kind":"input","input":3,"command":{"command":"prompt","text":"golden"},"status":{"status":"queued"}}
+{"cursor":458752,"t":1796838501288,"kind":"agent","event":{"type":"session_init","native_session_id":"ses_S1bbj37g1GFftUvctjRQSaqHX1","model":"opencode/big-pickle","cwd":"/tmp/wrt-3644823-4","available_modes":[{"id":"build","label":"build","description":"The default agent. Executes tools based on configured permissions."},{"id":"plan","label":"plan","description":"Plan mode. Disallows all edit tools."}],"current_mode":"build"}}
+{"cursor":458753,"t":1796838501288,"kind":"agent","event":{"type":"models_updated","models":[{"id":"opencode/big-pickle","display_name":"OpenCode Zen/Big Pickle","description":"","is_default":false},{"id":"opencode/deepseek-v4.1-flash-free","display_name":"OpenCode Zen/DeepSeek V4.1 Flash Free","description":"","is_default":false}],"current":"opencode/big-pickle"}}
+{"cursor":458754,"t":1796838501288,"kind":"agent","event":{"type":"input_sent","input":3}}
+{"cursor":458755,"t":1796838501288,"kind":"agent","event":{"type":"turn_started","input":3,"trigger":"input"}}
+{"cursor":458756,"t":1796838501288,"kind":"phase","phase":{"state":"working"},"cause":{"kind":"handshake_done"}}
+{"cursor":524288,"t":1796838501289,"kind":"agent","event":{"type":"slash_commands_updated","commands":[]}}
+{"cursor":589824,"t":1796838501291,"kind":"written","input":3}
+{"cursor":655360,"t":1796838501292,"kind":"agent","event":{"type":"input_acknowledged","input":3}}
+{"cursor":655361,"t":1796838501292,"kind":"agent","event":{"type":"assistant_delta","text":"hello","message_id":"msg_abebdca1f849672f25042b9a7a"}}
+{"cursor":720896,"t":1796838501292,"kind":"agent","event":{"type":"thinking_delta","text":"thinking","message_id":"prt_bb0d719aae2fc76d3ab4e36b6f"}}
+{"cursor":786432,"t":1796838501292,"kind":"agent","event":{"type":"tool_call_started","name":"Bash","call_id":"call_d78f405a8204a59a3b943ed3","kind":"execute","locations":["/tmp/wrt-3644823-4"],"input":{"cwd":"/tmp/wrt-3644823-4"},"is_subagent":false}}
+{"cursor":851968,"t":1796838501292,"kind":"agent","event":{"type":"tool_call_updated","call_id":"call_d78f405a8204a59a3b943ed3","name":"Bash","summary":"echo hi","kind":"execute","locations":["/tmp/wrt-3644823-4"],"status":"in_progress","input":{"command":"echo hi","cwd":"/tmp/wrt-3644823-4"}}}
+{"cursor":917504,"t":1796838501292,"kind":"agent","event":{"type":"tool_call_finished","call_id":"call_d78f405a8204a59a3b943ed3","name":"Bash","ok":true,"result":[{"content":{"text":"hi","type":"text"},"type":"content"}]}}
+{"cursor":983040,"t":1796838501292,"kind":"agent","event":{"type":"assistant_delta","text":"done","message_id":"msg_c3f55cd6cbb60012f80c6ef136"}}
+{"cursor":1048576,"t":1796838501293,"kind":"agent","event":{"type":"usage_update","usage":{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_creation_tokens":0,"cost_usd":0.0},"context_pct":0.0075}}
+{"cursor":1114112,"t":1796838501293,"kind":"agent","event":{"type":"turn_completed","was_interrupted":false,"num_turns":0,"usage":{"input_tokens":10,"output_tokens":5,"cache_read_tokens":0,"cache_creation_tokens":0,"cost_usd":0.0},"turn_usage":{"input_tokens":10,"output_tokens":5,"cache_read_tokens":0,"cache_creation_tokens":0,"cost_usd":0.0}}}
+{"cursor":1114113,"t":1796838501293,"kind":"phase","phase":{"state":"idle"},"cause":{"kind":"turn_completed","interrupted":false}}
+{"cursor":1179648,"t":1796838501294,"kind":"notice","message":"stop requested","code":"stop_requested"}
+{"cursor":1310720,"t":1796838501299,"kind":"exited","code":0}
+{"cursor":1310721,"t":1796838501299,"kind":"phase","phase":{"state":"exited","code":0},"cause":{"kind":"exited","code":0,"requested":true,"handshake_timeout":false}}

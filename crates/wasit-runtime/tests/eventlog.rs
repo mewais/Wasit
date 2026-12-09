@@ -8,10 +8,12 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use common::*;
 use serde::Deserialize;
 use serde_json::json;
+use serde_json::Value;
 use wasit_core::Command;
 use wasit_fake_cli::scenario::{BackgroundStep, Scenario, Step, Turn};
 use wasit_fake_cli::transcript::{Content, SubagentSpec, Transcript};
@@ -333,6 +335,90 @@ fn assert_journal_len(meta: &Meta, journal: &Path) {
     assert_eq!(seal.journal_len, journal_len);
 }
 
+const GOLDEN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/derivation");
+const REGEN_ENV: &str = "WASIT_REGEN_DERIVED";
+const EXPECT_EVENTS: &str = "expected-events.ndjson";
+const EXPECT_EARLIER: &str = "expected-earlier.ndjson";
+const FIXTURE_JOURNAL: &str = "journal.ndjson";
+const FIXTURE_SESSION: &str = "session.json";
+
+static REGEN: OnceLock<bool> = OnceLock::new();
+
+fn should_regen() -> bool {
+    *REGEN.get_or_init(|| std::env::var(REGEN_ENV).is_ok())
+}
+
+fn fixture_dir(driver: &str) -> PathBuf {
+    PathBuf::from(GOLDEN_DIR).join(driver)
+}
+
+fn fixture_id(dir: &Path) -> String {
+    let text = std::fs::read_to_string(dir.join(FIXTURE_SESSION))
+        .unwrap_or_else(|e| panic!("read session.json in {:?}: {e}", dir));
+    let v: Value = serde_json::from_str(&text).expect("parse session.json");
+    v.get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .expect("session id string")
+}
+
+async fn regen_fixture(driver: &str) {
+    let out = fixture_dir(driver);
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).expect("create fixture dir");
+
+    let data = TempDir::new();
+    let mgr = manager(data.path()).await;
+    let scenario = Scenario::builder().turn(base_turn(driver)).build();
+    let mut req = create(data.path(), driver, &scenario);
+    req.first_prompt = Some("golden".into());
+    let id = mgr.create(req).await.unwrap().id;
+    wait_turns(&mgr, &id, 1).await;
+    mgr.stop(&id).await.unwrap();
+    wait_snapshot(&mgr, &id, "stopped", |s| !s.phase.is_live()).await;
+    mgr.close_log(&id).await.unwrap();
+
+    let session_dir = data.path().join("sessions").join(id.as_str());
+    let expected_events = session_dir.join("derived").join("events.ndjson");
+    let expected_earlier = session_dir.join("derived").join("earlier.ndjson");
+    for (src, dst) in [
+        (
+            session_dir.join("journal.ndjson"),
+            out.join(FIXTURE_JOURNAL),
+        ),
+        (session_dir.join("session.json"), out.join(FIXTURE_SESSION)),
+        (expected_events, out.join(EXPECT_EVENTS)),
+        (expected_earlier, out.join(EXPECT_EARLIER)),
+    ] {
+        std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("copy {:?} -> {:?}: {e}", src, dst));
+    }
+}
+
+async fn derive_from_fixture(driver: &str) -> (Vec<u8>, Vec<u8>) {
+    let dir = fixture_dir(driver);
+    if should_regen() {
+        regen_fixture(driver).await;
+    }
+    let id = fixture_id(&dir);
+    let temp = TempDir::new();
+    let session_dir = temp.path().join("sessions").join(id.as_str());
+    std::fs::create_dir_all(&session_dir).unwrap();
+    for (src, dst) in [
+        (FIXTURE_SESSION, "session.json"),
+        (FIXTURE_JOURNAL, "journal.ndjson"),
+    ] {
+        std::fs::copy(dir.join(src), session_dir.join(dst)).unwrap();
+    }
+    let out = temp.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let cfg = config(temp.path(), timeouts());
+    build_event_log(&cfg, &session_dir, &out).await.unwrap();
+    let derived = out.join("derived");
+    let events = std::fs::read(derived.join("events.ndjson")).unwrap_or_default();
+    let earlier = std::fs::read(derived.join("earlier.ndjson")).unwrap_or_default();
+    (events, earlier)
+}
+
 async fn resume_and_verify(driver: &str) {
     let d = TempDir::new();
 
@@ -379,6 +465,24 @@ async fn resume_and_verify(driver: &str) {
     assert_journal_len(&sealed, &paths.journal);
 
     assert_logs_match(&format!("{driver}-continued"), &mgr, d.path(), &resumed).await;
+}
+
+#[tokio::test]
+async fn golden_derivation_pin() {
+    for driver in DRIVERS {
+        let (events, earlier) = derive_from_fixture(driver).await;
+        let dir = fixture_dir(driver);
+        let expect_events = std::fs::read(dir.join(EXPECT_EVENTS)).unwrap_or_default();
+        let expect_earlier = std::fs::read(dir.join(EXPECT_EARLIER)).unwrap_or_default();
+        assert_eq!(
+            events, expect_events,
+            "{driver}: derived events changed; bump FORMAT and regenerate with {REGEN_ENV}=1"
+        );
+        assert_eq!(
+            earlier, expect_earlier,
+            "{driver}: derived earlier changed; bump FORMAT and regenerate with {REGEN_ENV}=1"
+        );
+    }
 }
 
 #[tokio::test]
