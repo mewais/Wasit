@@ -84,6 +84,9 @@ struct State {
     /// Entries asked to refresh while a refresh was running: it runs again when that one ends
     /// (its results came from an environment or command that has changed since).
     again: std::collections::BTreeSet<Key>,
+    /// Project entries waiting for the host-wide refresh of their driver to complete. Their
+    /// `refreshing` flag stays true until the host entry finishes and copies its facts over.
+    waiting_on_host: std::collections::BTreeSet<Key>,
     /// Live subscriptions per project. A project nobody subscribes to any more has its entries
     /// evicted (see [`Interest`]).
     subscribers: BTreeMap<Option<String>, usize>,
@@ -105,8 +108,17 @@ impl Drop for Interest {
         });
         if left == Some(0) {
             st.subscribers.remove(&self.project);
-            st.entries.retain(|(p, _), _| *p != self.project);
-            st.again.retain(|(p, _)| *p != self.project);
+            let remove_entries = self.project.is_some() || st.subscribers.is_empty();
+            if remove_entries {
+                st.entries.retain(|(p, _), _| *p != self.project);
+                st.again.retain(|(p, _)| *p != self.project);
+                st.waiting_on_host.retain(|(p, _)| *p != self.project);
+            }
+        }
+        if st.subscribers.is_empty() {
+            st.entries.clear();
+            st.again.clear();
+            st.waiting_on_host.clear();
         }
     }
 }
@@ -140,6 +152,7 @@ impl Discovery {
                 state: Mutex::new(State {
                     entries: BTreeMap::new(),
                     again: Default::default(),
+                    waiting_on_host: Default::default(),
                     subscribers: BTreeMap::new(),
                 }),
                 version: watch::channel(0).0,
@@ -152,6 +165,23 @@ impl Discovery {
     /// The cached inventory for `project` (every registered driver, registry order). Drivers
     /// never probed for this project start a refresh and are returned with `refreshing: true`.
     pub fn inventory(&self, project: Option<&str>) -> InventoryReply {
+        // Host-wide facts (binary, version, models, modes) are cached under the driver key
+        // alone. Make sure they exist before the project-specific refresh so it can copy them.
+        if project.is_some() {
+            let missing_global: Vec<DriverId> = {
+                let st = lock(&self.inner.state);
+                self.inner
+                    .cfg
+                    .registry
+                    .ids()
+                    .into_iter()
+                    .filter(|d| !st.entries.contains_key(&(None, d.clone())))
+                    .collect()
+            };
+            for d in missing_global {
+                self.refresh_driver(&d, None);
+            }
+        }
         let missing: Vec<DriverId> = {
             let st = lock(&self.inner.state);
             self.inner
@@ -306,8 +336,10 @@ impl Discovery {
             return;
         };
         let key: Key = (project.map(str::to_string), driver.clone());
+        let mut wait_on_host: Vec<Key> = Vec::new();
         {
             let mut st = lock(&self.inner.state);
+            st.waiting_on_host.remove(&key);
             let e = st
                 .entries
                 .entry(key.clone())
@@ -336,10 +368,59 @@ impl Discovery {
                 return;
             }
             e.refreshing = true;
+            if key.0.is_none() {
+                wait_on_host = st
+                    .entries
+                    .keys()
+                    .filter(|(p, d)| p.is_some() && *d == key.1)
+                    .cloned()
+                    .collect();
+            }
+        }
+        if !wait_on_host.is_empty() {
+            let mut st = lock(&self.inner.state);
+            for k in wait_on_host {
+                if let Some(e) = st.entries.get_mut(&k) {
+                    if !e.refreshing {
+                        e.refreshing = true;
+                        st.waiting_on_host.insert(k.clone());
+                    }
+                }
+            }
         }
         self.inner.version.send_modify(|v| *v += 1);
         let this = self.clone();
         tokio::spawn(async move { this.run_refresh(desc, key).await });
+    }
+
+    /// True when `kind` is a host-wide fact (binary resolution, version, models, modes).
+    /// These are cached under the driver key alone and reused across projects.
+    fn is_host_wide(kind: DiscoveryKind) -> bool {
+        matches!(
+            kind,
+            DiscoveryKind::Version | DiscoveryKind::Models | DiscoveryKind::Modes
+        )
+    }
+
+    /// True when `kind` depends on the project directory (sessions, and config because several
+    /// config probes read project-local files or run in the project cwd).
+    fn is_project_dependent(kind: DiscoveryKind) -> bool {
+        matches!(kind, DiscoveryKind::Sessions | DiscoveryKind::Config)
+    }
+
+    fn copy_host_facts(dst: &mut DriverInventory, src: &DriverInventory) {
+        dst.command = src.command.clone();
+        dst.installed = src.installed;
+        dst.binary_path = src.binary_path.clone();
+        if dst.warning.is_none() {
+            dst.warning = src.warning.clone();
+        }
+        if dst.error.is_none() {
+            dst.error = src.error.clone();
+        }
+        dst.version = src.version.clone();
+        dst.models = src.models.clone();
+        dst.modes = src.modes.clone();
     }
 
     async fn run_refresh(&self, desc: Arc<dyn DriverDescriptor>, key: Key) {
@@ -410,6 +491,16 @@ impl Discovery {
                         e.not_listed = None;
                         e.config.clear();
                     });
+                    let waiting_on_host = global.as_ref().map(|g| g.refreshing).unwrap_or(true);
+                    if waiting_on_host {
+                        if global.is_none() {
+                            self.refresh_driver(&key.1, None);
+                        }
+                        self.update(&key, |e| e.refreshing = true);
+                        lock(&self.inner.state).waiting_on_host.insert(key.clone());
+                    } else {
+                        lock(&self.inner.state).waiting_on_host.remove(&key);
+                    }
                     return;
                 }
             }
@@ -420,9 +511,23 @@ impl Discovery {
             e.error = None;
             e.binary_path = Some(path_s.clone());
         });
+
+        // Split the probe set: host-wide facts are cached under the driver key alone and
+        // reused across projects; project-dependent facts are cached per (project, driver).
+        let is_global = key.0.is_none();
         let ctx = probe_context(&ov.env, &[], Some(path_s), project);
         let probes = desc.discovery(&ctx);
-        let runs = probes.iter().map(|p| {
+        let selected: Vec<&DiscoveryProbe> = probes
+            .iter()
+            .filter(|p| {
+                if is_global {
+                    Self::is_host_wide(p.kind) || Self::is_project_dependent(p.kind)
+                } else {
+                    Self::is_project_dependent(p.kind)
+                }
+            })
+            .collect();
+        let runs = selected.iter().map(|p| {
             let desc = desc.clone();
             let ov = ov.clone();
             let gate = self.inner.probes.clone();
@@ -495,24 +600,92 @@ impl Discovery {
                 Some(format!("`{c}` does not answer like {display}: {why}"))
             });
         });
+
+        // For a project entry, copy the host-wide facts from the global entry now that they
+        // are known (the global refresh may have finished earlier, or we are it). Keep
+        // `refreshing` true while the host entry is still refreshing or has yet to start.
+        if key.0.is_some() {
+            let (global, waiting_on_host) = {
+                let st = lock(&self.inner.state);
+                let g = st.entries.get(&(None, key.1.clone())).cloned();
+                let waiting = g.as_ref().map(|e| e.refreshing).unwrap_or(true);
+                (g, waiting)
+            };
+            if global.is_none() {
+                self.refresh_driver(&key.1, None);
+            }
+            if let Some(global) = global.as_ref() {
+                self.update(&key, |e| {
+                    Self::copy_host_facts(e, global);
+                    if waiting_on_host {
+                        e.refreshing = true;
+                    }
+                });
+            } else if waiting_on_host {
+                self.update(&key, |e| e.refreshing = true);
+            }
+
+            let mut st = lock(&self.inner.state);
+            if waiting_on_host {
+                st.waiting_on_host.insert(key.clone());
+            } else {
+                st.waiting_on_host.remove(&key);
+            }
+        }
     }
 
     /// The last update of a refresh: clears `refreshing`, unless a refresh was asked for
     /// meanwhile, which then starts at once (in the same update, so nobody sees the entry as
     /// settled in between).
     fn finish(&self, key: &Key, f: impl FnOnce(&mut DriverInventory)) {
-        let again = {
+        let (again, propagate) = {
             let mut st = lock(&self.inner.state);
             let again = st.again.remove(key);
+            let mut propagate: Option<(DriverInventory, Vec<Key>, bool)> = None;
+            let mut host_snapshot: Option<(DriverInventory, bool)> = None;
             if let Some(e) = st.entries.get_mut(key) {
                 f(e);
                 let shed = bound_entry(e);
                 record_sizes(e, &shed);
                 e.refreshing = again;
+                if key.0.is_none() {
+                    host_snapshot = Some((e.clone(), e.refreshing));
+                }
             }
-            again
+            if let Some((global, host_refreshing_after)) = host_snapshot {
+                let waiting: Vec<Key> = st
+                    .waiting_on_host
+                    .iter()
+                    .filter(|(p, d)| p.is_some() && *d == key.1)
+                    .cloned()
+                    .collect();
+                if !waiting.is_empty() || host_refreshing_after {
+                    propagate = Some((global, waiting, host_refreshing_after));
+                }
+            }
+            (again, propagate)
         };
         self.inner.version.send_modify(|v| *v += 1);
+        if let Some((global, waiting, host_refreshing_after)) = propagate {
+            if !waiting.is_empty() {
+                let mut st = lock(&self.inner.state);
+                for key in waiting {
+                    let keep_refreshing = host_refreshing_after || st.again.contains(&key);
+                    if let Some(e) = st.entries.get_mut(&key) {
+                        Self::copy_host_facts(e, &global);
+                        e.refreshing = keep_refreshing;
+                        if keep_refreshing {
+                            st.waiting_on_host.insert(key.clone());
+                        } else {
+                            st.waiting_on_host.remove(&key);
+                        }
+                    } else {
+                        st.waiting_on_host.remove(&key);
+                    }
+                }
+                self.inner.version.send_modify(|v| *v += 1);
+            }
+        }
         if again {
             if let Ok(desc) = self.inner.cfg.registry.get(&key.1) {
                 let this = self.clone();

@@ -3,11 +3,15 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use wasit_core::{DiscoveryKind, DriverId};
-use wasit_fake_cli::scenario::Scenario;
+use wasit_core::{
+    DiscoveryContext, DiscoveryKind, DiscoveryProbe, DriverDescriptor, DriverId, DriverRegistry,
+};
+use wasit_fake_cli::scenario::{Scenario, SessionInfo};
 use wasit_runtime::wire::InventoryReply;
 use wasit_runtime::{default_registry, Discovery, DiscoveryConfig, DriverOverride};
 
@@ -16,7 +20,8 @@ async fn settled(disc: &Discovery, project: Option<&str>) -> InventoryReply {
     let r = tokio::time::timeout(T, async {
         loop {
             let inv = disc.inventory(project);
-            if inv.drivers.len() == 4 && inv.drivers.iter().all(|d| !d.refreshing) {
+            let expected = inv.drivers.len();
+            if expected > 0 && inv.drivers.iter().all(|d| !d.refreshing) {
                 return inv;
             }
             changes.changed().await.unwrap();
@@ -177,4 +182,196 @@ async fn a_folder_that_does_not_exist_runs_no_probes() {
         );
         assert!(e.models.iter().any(|m| m.id == "p/alpha"), "{e:?}");
     }
+}
+
+/// A descriptor whose only probe is a version probe that increments a counter each time it runs.
+struct CountingDescriptor {
+    id: DriverId,
+    counter: Arc<AtomicU64>,
+}
+
+impl wasit_core::ConfigRenderer for CountingDescriptor {
+    fn render_config(
+        &self,
+        _config: &wasit_core::AgentConfig,
+        _spec: &mut wasit_core::SpawnSpec,
+    ) -> Vec<wasit_core::Unsupported> {
+        vec![]
+    }
+}
+
+impl DriverDescriptor for CountingDescriptor {
+    fn id(&self) -> DriverId {
+        self.id.clone()
+    }
+    fn display_name(&self) -> &str {
+        "counting"
+    }
+    fn default_binary(&self) -> &str {
+        "counting"
+    }
+    fn argv(&self, spec: &wasit_core::SpawnSpec) -> Vec<String> {
+        vec![spec.binary_or(self.default_binary()).to_string()]
+    }
+    fn env(&self, _spec: &wasit_core::SpawnSpec) -> Vec<(String, String)> {
+        vec![]
+    }
+    fn capabilities(&self) -> wasit_core::DriverCapabilities {
+        wasit_core::DriverCapabilities {
+            interrupt: false,
+            set_model: false,
+            set_mode: false,
+            slash_commands: false,
+            permission_gates: false,
+            questions: false,
+            plan_gate: false,
+            usage: false,
+            cost: false,
+            resume: false,
+            continue_latest: false,
+            streaming_output: false,
+            prompt_while_busy: wasit_core::BusyPrompt::QueuedByProtocol,
+            stop_task: false,
+            earlier_history: wasit_core::HistoryDelivery::None,
+            fork: false,
+            compact: false,
+            run_shell_mode: wasit_core::RunShellMode::Native,
+            subagents: wasit_core::SubagentSupport::default(),
+        }
+    }
+    fn new_protocol(&self) -> Box<dyn wasit_core::Protocol> {
+        unimplemented!("not used for discovery")
+    }
+    fn discovery(&self, _ctx: &DiscoveryContext) -> Vec<DiscoveryProbe> {
+        let counter = self.counter.clone();
+        vec![DiscoveryProbe::new(
+            DiscoveryKind::Version,
+            wasit_core::ProbeAction::Exec {
+                argv: vec!["/usr/bin/true".into()],
+                env: vec![],
+                cwd: None,
+            },
+            move |out| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                match out {
+                    wasit_core::ProbeOutput::Exec { stdout, .. } => {
+                        Ok(wasit_core::Discovered::Version(stdout.clone()))
+                    }
+                    _ => Err("unexpected output".into()),
+                }
+            },
+        )]
+    }
+}
+
+fn counting_config(counter: Arc<AtomicU64>) -> DiscoveryConfig {
+    let mut cfg = DiscoveryConfig::new(DriverRegistry::new());
+    let mut reg = DriverRegistry::new();
+    reg.register(Arc::new(CountingDescriptor {
+        id: DriverId::new("counter"),
+        counter: counter.clone(),
+    }))
+    .unwrap();
+    cfg.registry = reg;
+    cfg.overrides.insert(
+        DriverId::new("counter"),
+        DriverOverride {
+            binary: Some("/usr/bin/true".into()),
+            env: vec![],
+        },
+    );
+    cfg
+}
+
+#[tokio::test]
+async fn changing_project_does_not_reprobe_version() {
+    let counter = Arc::new(AtomicU64::new(0));
+    let cfg = counting_config(counter.clone());
+    let disc = Discovery::new(cfg);
+
+    let _ = settled(&disc, Some("/tmp/p1")).await;
+    let after_first = counter.load(Ordering::SeqCst);
+    assert_eq!(after_first, 1, "version should be probed once for the host");
+
+    let _ = settled(&disc, Some("/tmp/p2")).await;
+    let after_second = counter.load(Ordering::SeqCst);
+    assert_eq!(
+        after_second, after_first,
+        "a new project must not re-run the host-wide version probe"
+    );
+}
+
+#[tokio::test]
+async fn new_project_still_lists_its_sessions() {
+    let d = TempDir::new();
+    let sc = Scenario::builder()
+        .version("9.9.9")
+        .model("p/alpha", "Alpha")
+        .session(SessionInfo {
+            id: "ses-in-p1".into(),
+            title: Some("p1 session".into()),
+            cwd: Some(d.path().join("p1").to_string_lossy().into_owned()),
+            history: vec![],
+        })
+        .build();
+    let path = d.path().join("sc.json");
+    sc.write_to(&path).unwrap();
+
+    let p1 = d.path().join("p1");
+    std::fs::create_dir_all(&p1).unwrap();
+    let p2 = d.path().join("p2");
+    std::fs::create_dir_all(&p2).unwrap();
+
+    let mut cfg = DiscoveryConfig::new(default_registry());
+    for drv in ["opencode", "kilo"] {
+        cfg.overrides.insert(
+            DriverId::new(drv),
+            DriverOverride {
+                binary: Some(fake().to_string_lossy().into_owned()),
+                env: vec![
+                    ("WASIT_FAKE_PERSONA".into(), drv.into()),
+                    ("WASIT_FAKE_SCENARIO".into(), path.to_string_lossy().into()),
+                ],
+            },
+        );
+    }
+    let disc = Discovery::new(cfg);
+
+    let inv1 = settled(&disc, Some(&p1.to_string_lossy())).await;
+    for e in &inv1.drivers {
+        if e.driver.as_str() == "opencode" || e.driver.as_str() == "kilo" {
+            assert!(e.sessions.iter().any(|s| s.id == "ses-in-p1"), "{:#?}", e);
+        }
+    }
+
+    let inv2 = settled(&disc, Some(&p2.to_string_lossy())).await;
+    for e in &inv2.drivers {
+        if e.driver.as_str() == "opencode" || e.driver.as_str() == "kilo" {
+            assert!(
+                !e.sessions.iter().any(|s| s.id == "ses-in-p1"),
+                "p2 must not list p1's session: {:#?}",
+                e
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_refresh_reprobes_version() {
+    let counter = Arc::new(AtomicU64::new(0));
+    let cfg = counting_config(counter.clone());
+    let disc = Discovery::new(cfg);
+
+    let _ = settled(&disc, Some("/tmp/p")).await;
+    let after_first = counter.load(Ordering::SeqCst);
+    assert_eq!(after_first, 1);
+
+    disc.refresh(None, None).unwrap();
+    let _ = settled(&disc, Some("/tmp/p")).await;
+    let after_refresh = counter.load(Ordering::SeqCst);
+    assert_eq!(
+        after_refresh,
+        after_first + 1,
+        "explicit refresh must re-run the host-wide version probe"
+    );
 }
