@@ -1027,10 +1027,9 @@ impl Actor {
         if !self.snapshot_dirty {
             return;
         }
-        if self.loading && !self.snapshot_tx.borrow().loaded {
-            // An adopted session is still being rebuilt from its journal: what the core shows
-            // now is a placeholder (and says `loaded`). The snapshot stays as it is, `loaded:
-            // false`, until `finish_loading` publishes the rebuilt one.
+        if self.loading {
+            // A session being rebuilt is silent: the snapshot stays as the offline/adopted one
+            // until `finish_loading` publishes the rebuilt state.
             return;
         }
         self.snapshot_dirty = false;
@@ -1997,6 +1996,7 @@ mod tests {
     use crate::wire::CommandOutcome;
     #[cfg(unix)]
     use crate::wire::LocalShellRecord;
+    use wasit_core::{GateChoice, GateChoiceKind, GateOwner, GateReason, GateRequest};
     use wasit_shim::{ExitInfo, Kind};
 
     const U: &str = "3b241101-e2bb-4255-8caf-4136c566a962";
@@ -2388,6 +2388,117 @@ mod tests {
             "{:?}",
             shown.phase
         );
+    }
+
+    /// A session restarted over a snapshot that already says `loaded: true` must not publish the
+    /// intermediate states it rebuilds from the journal: pending gates and earlier phases must
+    /// never flash while loading.
+    #[tokio::test]
+    async fn replay_over_a_loaded_snapshot_is_silent() {
+        let (mut a, _s) = ended();
+        let meta = a.file.meta();
+
+        let request_id = "g1".to_string();
+        let gate = GateRequest::Permission {
+            request_id: request_id.clone(),
+            tool_name: "shell".into(),
+            kind: None,
+            command: "echo hi".into(),
+            cwd: "/tmp".into(),
+            explanation: "needs approval".into(),
+            choices: vec![GateChoice::agent(
+                "allow_once",
+                "Allow once",
+                GateChoiceKind::AllowOnce,
+            )],
+            raw_input: serde_json::Value::Null,
+            owner: GateOwner::default(),
+        };
+        let token = token();
+        let records = vec![
+            Record {
+                seq: 1,
+                t: 1,
+                kind: Kind::Spawned,
+                data: serde_json::json!({"pid": 7, "argv": ["claude"]}),
+                partial: false,
+            },
+            Record {
+                seq: 2,
+                t: 2,
+                kind: Kind::Note,
+                data: RuntimeNote::RaiseGate {
+                    token: token.clone(),
+                    gate: Box::new(gate.clone()),
+                    binding: None,
+                }
+                .to_value(),
+                partial: false,
+            },
+            Record {
+                seq: 3,
+                t: 3,
+                kind: Kind::Note,
+                data: RuntimeNote::ResolveGate {
+                    token: token.clone(),
+                    request_id,
+                    reason: GateReason::new("answered"),
+                }
+                .to_value(),
+                partial: false,
+            },
+            Record {
+                seq: 4,
+                t: 4,
+                kind: Kind::Exited,
+                data: serde_json::json!({"code": 0}),
+                partial: false,
+            },
+        ];
+
+        let mut expected_core = Core::for_session(
+            a.desc.clone(),
+            &meta,
+            Some(a.cfg.mode_hints.get(&meta.driver)),
+        );
+        for rec in &records {
+            expected_core.apply(rec);
+        }
+        let expected = Arc::new(expected_core.snapshot().clone());
+
+        // The actor restarts with the offline snapshot already loaded, and rebuilds from the
+        // journal.
+        a.core = Core::for_session(
+            a.desc.clone(),
+            &meta,
+            Some(a.cfg.mode_hints.get(&meta.driver)),
+        );
+        a.snapshot_tx.send_replace(expected.clone());
+        a.loading = true;
+        a.snapshot_dirty = true;
+
+        let shown = a.snapshot_tx.subscribe();
+
+        a.publish_snapshot();
+        assert_eq!(shown.borrow().phase, expected.phase);
+
+        for (i, rec) in records.into_iter().enumerate() {
+            a.on_record(rec);
+            if i == 1 {
+                // The replay builds a pending gate that must not be published while loading.
+                assert!(!a.core.snapshot().pending_gates.is_empty());
+                assert!(shown.borrow().pending_gates.is_empty());
+            }
+            a.publish_snapshot();
+            assert!(shown.borrow().pending_gates.is_empty());
+        }
+
+        a.finish_loading();
+        a.publish_snapshot();
+
+        let final_snapshot = shown.borrow().clone();
+        assert_eq!(*final_snapshot, *expected);
+        assert!(final_snapshot.pending_gates.is_empty());
     }
 
     /// A prompt journaled into the window of a continue whose process ends at once is refused by
