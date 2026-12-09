@@ -1582,9 +1582,10 @@ fn two_turns_report_the_cumulative_session_cost() {
     assert_eq!(finish_turn(&mut p, 3, "c", END_TURN), 0.4);
 }
 
-/// A zero, absent or non-USD cost does not erase the cost already known for the session.
+/// An absent or non-USD cost does not erase the cost already known for the session. (A reported
+/// zero is a report, not an absence: see `reported_zero_cost_keeps_turn_tokens`.)
 #[test]
-fn zero_or_absent_cost_keeps_the_known_cost() {
+fn absent_or_non_usd_cost_keeps_the_known_cost() {
     let mut p = ready();
     cost_update(
         &mut p,
@@ -1592,13 +1593,42 @@ fn zero_or_absent_cost_keeps_the_known_cost() {
     );
     assert_eq!(finish_turn(&mut p, 1, "a", END_TURN), 0.25);
     for update in [
-        r#"{"sessionUpdate":"usage_update","used":60,"size":200,"cost":{"amount":0,"currency":"USD"}}"#,
         r#"{"sessionUpdate":"usage_update","used":60,"size":200}"#,
         r#"{"sessionUpdate":"usage_update","used":60,"size":200,"cost":{"amount":9,"currency":"EUR"}}"#,
     ] {
         cost_update(&mut p, update);
         assert_eq!(finish_turn(&mut p, 2, "b", END_TURN), 0.25, "{update}");
     }
+}
+
+/// A reported zero cost is a known cost: the turn keeps its tokens and reports $0, on the bridged
+/// (kilo) path and on the direct one. Without any cost report, the bridged turn's usage is unknown.
+#[test]
+fn reported_zero_cost_keeps_turn_tokens() {
+    fn turn_usage(p: &mut AcpProtocol, update: Option<&str>) -> Option<wasit_core::Usage> {
+        if let Some(update) = update {
+            cost_update(p, update);
+        }
+        let step = sent(p.encode(InputId(1), Command::prompt("a")));
+        let id = w(&step)[0]["id"].clone();
+        let step = p.on_line(&END_TURN.replace("ID", &id.to_string()));
+        step.events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::TurnCompleted { turn_usage, .. } => Some(turn_usage.clone()),
+                _ => None,
+            })
+            .expect("a TurnCompleted")
+    }
+    let zero = r#"{"sessionUpdate":"usage_update","used":50,"size":200,"cost":{"amount":0,"currency":"USD"}}"#;
+    for mut p in [ready(), ready_with_bridge()] {
+        let usage = turn_usage(&mut p, Some(zero)).expect("a reported zero cost is a known cost");
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens, usage.cost_usd),
+            (10, 2, 0.0)
+        );
+    }
+    assert!(turn_usage(&mut ready_with_bridge(), None).is_none());
 }
 
 /// A turn that fails still reports the session's known cost, not zero.

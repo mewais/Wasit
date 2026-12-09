@@ -390,7 +390,8 @@ impl AcpProtocol {
             self.session_cost = Some(0.0);
         }
         self.session_usage = None;
-        self.turn_usage_base = None;
+        // A new session's first turn spent from zero; a loaded session's baseline is unknown.
+        self.turn_usage_base = (!self.loading).then(Usage::default);
         self.session_tokens = Usage::default();
         self.loading = false;
         if let Some(id) = opt_s(result, "sessionId") {
@@ -591,7 +592,11 @@ impl AcpProtocol {
         self.turn_interrupted = false;
         self.awaiting_ack = Some(input);
         self.cancel_sent = false;
-        self.turn_usage_base = self.session_usage.clone();
+        // A figure Kilo has not reported yet keeps the baseline the session started with (zero
+        // for a new session), so the turn's cost is measured from the start, not unknown.
+        if self.session_usage.is_some() {
+            self.turn_usage_base = self.session_usage.clone();
+        }
         let blocks = prompt_blocks(text, attachments, self.prompt_image, self.prompt_embedded);
         let line = self.request(
             Req::Prompt(input),
@@ -1758,10 +1763,10 @@ impl Protocol for AcpProtocol {
     }
 }
 
-/// The events of an agent message / thought chunk (the same live and in a replayed history).
-/// The session cost a `usage_update` reports, in USD, when it reports a positive one. Zero,
-/// absent and non-USD costs are not reports: the cost is cumulative, so a zero never supersedes
-/// a cost already known.
+/// The session cost a `usage_update` reports, in USD. A reported zero is a known cost (kilo
+/// sends `amount: 0` for a session that has spent nothing), so the turn's usage is known. Absent,
+/// non-USD and non-finite costs are unknown, not zero. A falling cost is kept as reported: the
+/// turn's cost is then unknown (see `close_turn`), never a negative or fabricated zero.
 fn reported_cost(update: &Value) -> Option<f64> {
     let cost = update.get("cost")?;
     if s(cost, "currency") != "USD" {
@@ -1769,7 +1774,7 @@ fn reported_cost(update: &Value) -> Option<f64> {
     }
     cost.get("amount")
         .and_then(Value::as_f64)
-        .filter(|amount| *amount > 0.0)
+        .filter(|amount| amount.is_finite() && *amount >= 0.0)
 }
 
 /// Kilo's cumulative usage figure from `usage_update`: `used/size` is the live context fill and
