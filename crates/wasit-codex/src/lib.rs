@@ -472,7 +472,18 @@ fn toml_key_ok(k: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-const WAIT_FOREVER_SECS: i64 = 2_147_483_647;
+/// Codex per-tool timeout (seconds) for servers that wait on a human.
+///
+/// `mcp_servers.<id>.tool_timeout_sec` is a number of seconds
+/// (https://developers.openai.com/codex/config-reference; default 60s per the
+/// docs). codex-rs parses it with `Duration::try_from_secs_f64`
+/// (codex-rs/config/src/mcp_types.rs, `option_duration_secs`), so any finite
+/// non-negative value is accepted; there is no documented maximum. The Rust
+/// source sets `DEFAULT_TOOL_TIMEOUT = 300s` (codex-rs/codex-mcp/src/rmcp_client.rs),
+/// which contradicts the 60s in the docs. One year (31536000 s) is effectively
+/// unbounded for a human wait and is far from any overflow boundary.
+/// Sources: https://raw.githubusercontent.com/openai/codex/main/codex-rs/config/src/mcp_types.rs
+const WAIT_FOREVER_SECS: i64 = 31_536_000;
 
 /// `-c mcp_servers.<name>.*` overrides for one server.
 pub fn mcp_overrides(server: &McpServerConfig) -> Result<Vec<String>, String> {

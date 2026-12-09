@@ -621,8 +621,26 @@ pub fn parse_plugin_list(out: &ProbeOutput) -> Result<Discovered, String> {
     Ok(Discovered::Config(items))
 }
 
-/// The `--mcp-config` JSON (`{"mcpServers": {...}}`), deterministic.
-const WAIT_FOREVER_MS: i64 = 2_147_483_647;
+/// Per-server tool-call wall-clock limit (ms) for servers that wait on a human.
+///
+/// Claude Code documents a per-server `timeout` field (milliseconds) on the MCP
+/// server entry, which overrides `MCP_TOOL_TIMEOUT` for that server only; the
+/// global default is 100000000 ms (about 28 hours), which a human-in-the-loop
+/// wait can exceed. Sources: https://docs.claude.com/en/docs/claude-code/mcp
+/// (per-server `timeout`, "Values below 1000 are ignored") and
+/// https://docs.claude.com/en/docs/claude-code/env-vars (`MCP_TOOL_TIMEOUT`).
+///
+/// The value stays strictly below `i32::MAX` (2147483647). The docs state no
+/// maximum. Claude Code is a JavaScript CLI (inference, not stated in the docs),
+/// where JS timers above 2^31-1 ms fire immediately; the exact maximum leaves no
+/// headroom for any internal addition. 2000000000 ms is about 23 days,
+/// effectively unbounded for a human wait.
+const WAIT_FOREVER_MS: i64 = 2_000_000_000;
+
+/// Disables Claude Code's idle check for MCP tool calls. Documented: "set it to
+/// `0` to disable the check" (https://docs.claude.com/en/docs/claude-code/env-vars,
+/// `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`). Without it, stdio servers abort a call
+/// that sends no response or progress for 30 minutes, which a human wait exceeds.
 const CLAUDE_IDLE_TIMEOUT_ENV: &str = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT";
 
 pub fn mcp_config_json(servers: &[McpServerConfig]) -> Value {

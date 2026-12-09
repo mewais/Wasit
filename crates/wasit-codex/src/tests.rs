@@ -504,7 +504,7 @@ fn render_config_overrides_and_skill_roots() {
             "-c",
             r#"mcp_servers.wasl.env.TOKEN="a\"b""#,
             "-c",
-            "mcp_servers.wasl.tool_timeout_sec=2147483647",
+            "mcp_servers.wasl.tool_timeout_sec=31536000",
             "-c",
             r#"mcp_servers.wasl.default_tools_approval_mode="approve""#,
             "-c",
@@ -525,7 +525,7 @@ fn render_config_overrides_and_skill_roots() {
 }
 
 #[test]
-fn waiting_server_renders_no_timeout() {
+fn waiting_server_renders_long_tool_timeout() {
     let args = mcp_overrides(&McpServerConfig {
         name: "wait".into(),
         transport: McpTransport::Stdio {
@@ -537,7 +537,8 @@ fn waiting_server_renders_no_timeout() {
         waits_for_user: true,
     })
     .unwrap();
-    assert!(args.contains(&"mcp_servers.wait.tool_timeout_sec=2147483647".to_string()));
+    // One year in seconds (see WAIT_FOREVER_SECS); codex parses this as a number of seconds.
+    assert!(args.contains(&"mcp_servers.wait.tool_timeout_sec=31536000".to_string()));
 }
 
 #[test]

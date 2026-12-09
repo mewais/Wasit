@@ -829,7 +829,9 @@ fn waiting_server_renders_no_timeout() {
         .find(|s| s.starts_with('{'))
         .expect("mcp config arg");
     let v: Value = serde_json::from_str(cfg_json).unwrap();
-    assert_eq!(v["mcpServers"]["ask"]["timeout"], json!(2147483647));
+    // Per-server `timeout` (ms) is documented; the value is below i32::MAX
+    // (see WAIT_FOREVER_MS) so no timer-overflow edge can fire it early.
+    assert_eq!(v["mcpServers"]["ask"]["timeout"], json!(2000000000));
     assert!(v["mcpServers"]["fast"].get("timeout").is_none());
     assert!(spec
         .env
