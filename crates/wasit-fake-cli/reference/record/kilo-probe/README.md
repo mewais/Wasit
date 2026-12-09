@@ -79,6 +79,11 @@ Records Kilo's built-in `question` tool with the real `kilo` binary, without `wa
 envelope as the `subagent_*` fixtures (`dir`: `proc`/`in`/`out`/`sse`/`http`, `t` in ms, `proc` = scenario).
 The `proc` start line carries `kilo_version`.
 
+`question_probe.py` sets `KILO_ENABLE_QUESTION_TOOL=true` explicitly in the child env (and `run.sh` exports it
+for the `env`/`fake` steps), so the recording does not depend on the shell. Kilo offers the `question` tool only
+when its client is `app|cli|desktop|vscode` or this variable is true, and `kilo acp` forces `KILO_CLIENT=acp`.
+The `proc` start line lists the variable in `env`. Recordings made before this change inherited it from the shell.
+
 Re-record (isolated HOME/XDG under `$E2E`; never the real home):
 
 ```

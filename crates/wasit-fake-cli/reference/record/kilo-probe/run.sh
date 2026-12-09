@@ -22,6 +22,8 @@ export XDG_CACHE_HOME="$E2E/home/.cache"
 export XDG_STATE_HOME="$E2E/home/.local/state"
 export KILO_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true
 export KILO_DISABLE_AUTOUPDATE=1
+# Kilo gates its built-in `question` tool on this (registry.ts); Wasit sets it too.
+export KILO_ENABLE_QUESTION_TOOL=true
 # kilo is found through PATH by the driver (`kilo-bridge -- kilo acp`).
 export PATH="$KILO_BIN_DIR:/usr/local/bin:/usr/bin:/bin"
 

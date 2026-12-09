@@ -30,6 +30,9 @@ use wasit_core::{
 
 pub use protocol::{config_models, config_modes, AcpProtocol};
 
+/// Kilo's env gate for its built-in `question` tool (see [`AcpDescriptor::env`]).
+const KILO_ENABLE_QUESTION_TOOL: &str = "KILO_ENABLE_QUESTION_TOOL";
+
 /// Which ACP CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flavor {
@@ -149,8 +152,24 @@ impl DriverDescriptor for AcpDescriptor {
         }
     }
 
+    /// Kilo's built-in `question` tool is gated in its tool registry
+    /// (`packages/opencode/src/tool/registry.ts`): it is offered only when the
+    /// client is `app|cli|desktop|vscode` or `KILO_ENABLE_QUESTION_TOOL` is true.
+    /// `kilo acp` forces `KILO_CLIENT=acp`, so without this variable Kilo sessions
+    /// would have no question tool at all. Wasit bridges those questions natively
+    /// (and does not inject the ask_user add-on for Kilo), so the tool must be on.
+    /// OpenCode is unaffected: its `question` tool stays disabled (see `render_config`).
+    /// A caller-provided `KILO_ENABLE_QUESTION_TOOL` in `spec.env` is kept as-is and
+    /// wins, because `spec.env` is appended after the driver's own variables.
     fn env(&self, spec: &SpawnSpec) -> Vec<(String, String)> {
-        spec.env.clone()
+        let mut env = Vec::with_capacity(spec.env.len() + 1);
+        if self.flavor == Flavor::Kilo
+            && !spec.env.iter().any(|(k, _)| k == KILO_ENABLE_QUESTION_TOOL)
+        {
+            env.push((KILO_ENABLE_QUESTION_TOOL.to_string(), "true".to_string()));
+        }
+        env.extend(spec.env.iter().cloned());
+        env
     }
 
     fn capabilities(&self) -> DriverCapabilities {

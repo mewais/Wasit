@@ -171,6 +171,9 @@ def main():
         "XDG_CACHE_HOME": os.path.join(E2E, "home/.cache"),
         "XDG_STATE_HOME": os.path.join(E2E, "home/.local/state"),
         "KILO_DISABLE_AUTOUPDATE": "1",
+        # Explicit, not inherited from the shell: the question tool is gated on this in Kilo's
+        # registry, and Wasit's Kilo driver sets it too (crates/wasit-opencode `AcpDescriptor::env`).
+        "KILO_ENABLE_QUESTION_TOOL": "true",
         "PATH": os.path.dirname(KILO_BIN) + ":/usr/local/bin:/usr/bin:/bin",
     })
     env.pop("KILO_EXPERIMENTAL_BACKGROUND_SUBAGENTS", None)
@@ -181,7 +184,7 @@ def main():
     )
     version = subprocess.run([KILO_BIN, "--version"], capture_output=True, text=True, env=env).stdout.strip()
     rec.add_proc("acp", "start", port=PORT, pid=proc.pid, bin=KILO_BIN, kilo_version=version,
-                 env=["KILO_DISABLE_AUTOUPDATE"], scenario=args.scenario)
+                 env=["KILO_DISABLE_AUTOUPDATE", "KILO_ENABLE_QUESTION_TOOL"], scenario=args.scenario)
     responses, server_requests = {}, []
     state = {}
 
