@@ -472,6 +472,8 @@ fn toml_key_ok(k: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+const WAIT_FOREVER_SECS: i64 = 2_147_483_647;
+
 /// `-c mcp_servers.<name>.*` overrides for one server.
 pub fn mcp_overrides(server: &McpServerConfig) -> Result<Vec<String>, String> {
     let name = &server.name;
@@ -506,6 +508,9 @@ pub fn mcp_overrides(server: &McpServerConfig) -> Result<Vec<String>, String> {
                 push(format!("http_headers.{k}"), toml_str(v));
             }
         }
+    }
+    if server.waits_for_user {
+        push("tool_timeout_sec".into(), WAIT_FOREVER_SECS.to_string());
     }
     if server.trusted {
         // Run the server's tools without an approval prompt.

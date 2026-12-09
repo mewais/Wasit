@@ -332,6 +332,12 @@ impl ConfigRenderer for ClaudeDescriptor {
                 .push(config.tool_policy.disallowed_tools.join(","));
         }
         render_disabled(config, spec, &mut unsupported);
+        if config.mcp_servers.iter().any(|s| s.waits_for_user)
+            && !spec.env.iter().any(|(k, _)| k == CLAUDE_IDLE_TIMEOUT_ENV)
+        {
+            spec.env
+                .push((CLAUDE_IDLE_TIMEOUT_ENV.to_string(), "0".into()));
+        }
         spec.env.extend(config.env.iter().cloned());
         unsupported
     }
@@ -616,10 +622,13 @@ pub fn parse_plugin_list(out: &ProbeOutput) -> Result<Discovered, String> {
 }
 
 /// The `--mcp-config` JSON (`{"mcpServers": {...}}`), deterministic.
+const WAIT_FOREVER_MS: i64 = 2_147_483_647;
+const CLAUDE_IDLE_TIMEOUT_ENV: &str = "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT";
+
 pub fn mcp_config_json(servers: &[McpServerConfig]) -> Value {
     let mut map = serde_json::Map::new();
     for s in servers {
-        let v = match &s.transport {
+        let mut v = match &s.transport {
             McpTransport::Stdio { command, args, env } => {
                 json!({"type": "stdio", "command": command, "args": args, "env": env})
             }
@@ -627,6 +636,11 @@ pub fn mcp_config_json(servers: &[McpServerConfig]) -> Value {
                 json!({"type": "http", "url": url, "headers": headers})
             }
         };
+        if s.waits_for_user {
+            v.as_object_mut()
+                .expect("mcp entry must be an object")
+                .insert("timeout".into(), WAIT_FOREVER_MS.into());
+        }
         map.insert(s.name.clone(), v);
     }
     json!({ "mcpServers": map })

@@ -45,6 +45,10 @@ pub struct McpServerConfig {
     /// Drivers that cannot pre-allow a server's tools report it as [`Unsupported`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trusted: bool,
+    /// Tool calls on this server may wait indefinitely for a human; drivers must not let the
+    /// agent's MCP client time them out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_user: bool,
 }
 
 /// A skill: the directory `<root>/<name>/` containing `SKILL.md`.
@@ -228,4 +232,31 @@ pub trait ConfigRenderer {
     /// Mutate `spec` (args, env, files, protocol options) to honour `config`;
     /// return every item that could not be honoured. Never fails the launch.
     fn render_config(&self, config: &AgentConfig, spec: &mut SpawnSpec) -> Vec<Unsupported>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mcp_server_waits_for_user_serde_backwards_compatible() {
+        let raw = r#"{"name":"ask","transport":"stdio","command":"ask","args":[],"env":{},"trusted":true}"#;
+        let cfg: McpServerConfig = serde_json::from_str(raw).unwrap();
+        assert!(!cfg.waits_for_user);
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert!(serialized.get("waits_for_user").is_none());
+
+        let cfg = McpServerConfig {
+            name: "ask".into(),
+            transport: McpTransport::Http {
+                url: "http://ask".into(),
+                headers: Default::default(),
+            },
+            trusted: false,
+            waits_for_user: true,
+        };
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(serialized["waits_for_user"], json!(true));
+    }
 }

@@ -642,10 +642,12 @@ pub fn parse_debug_skill(out: &ProbeOutput, project: Option<&str>) -> Result<Dis
 }
 
 /// The `mcp` config object.
+const WAIT_FOREVER_MS: i64 = 2_147_483_647;
+
 pub fn mcp_json(servers: &[McpServerConfig]) -> Value {
     let mut map = serde_json::Map::new();
     for s in servers {
-        let v = match &s.transport {
+        let mut v = match &s.transport {
             McpTransport::Stdio { command, args, env } => {
                 let mut cmd = vec![command.clone()];
                 cmd.extend(args.iter().cloned());
@@ -655,6 +657,11 @@ pub fn mcp_json(servers: &[McpServerConfig]) -> Value {
                 json!({"type": "remote", "url": url, "headers": headers})
             }
         };
+        if s.waits_for_user {
+            v.as_object_mut()
+                .expect("mcp entry must be an object")
+                .insert("timeout".into(), WAIT_FOREVER_MS.into());
+        }
         map.insert(s.name.clone(), v);
     }
     Value::Object(map)

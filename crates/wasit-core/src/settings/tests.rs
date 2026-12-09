@@ -80,6 +80,7 @@ fn mcp(cmd: &str) -> ItemValue {
             args: vec![],
             env: Default::default(),
         },
+        waits_for_user: false,
     }
 }
 

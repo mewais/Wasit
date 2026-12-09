@@ -472,6 +472,7 @@ fn render_config_overrides_and_skill_roots() {
                         .collect(),
                 },
                 trusted: true,
+                waits_for_user: true,
             },
             McpServerConfig {
                 name: "bad.name".into(),
@@ -480,6 +481,7 @@ fn render_config_overrides_and_skill_roots() {
                     headers: Default::default(),
                 },
                 trusted: false,
+                waits_for_user: false,
             },
         ],
         skills: vec![SkillRef {
@@ -502,6 +504,8 @@ fn render_config_overrides_and_skill_roots() {
             "-c",
             r#"mcp_servers.wasl.env.TOKEN="a\"b""#,
             "-c",
+            "mcp_servers.wasl.tool_timeout_sec=2147483647",
+            "-c",
             r#"mcp_servers.wasl.default_tools_approval_mode="approve""#,
             "-c",
             r#"developer_instructions="Be \"brief\".""#,
@@ -518,6 +522,38 @@ fn render_config_overrides_and_skill_roots() {
         json!({"jsonrpc":"2.0","id":3,"method":"skills/extraRoots/set","params":{"extraRoots":["/sk"]}})
     );
     assert_eq!(lines[3]["method"], "thread/start");
+}
+
+#[test]
+fn waiting_server_renders_no_timeout() {
+    let args = mcp_overrides(&McpServerConfig {
+        name: "wait".into(),
+        transport: McpTransport::Stdio {
+            command: "wait".into(),
+            args: vec![],
+            env: Default::default(),
+        },
+        trusted: false,
+        waits_for_user: true,
+    })
+    .unwrap();
+    assert!(args.contains(&"mcp_servers.wait.tool_timeout_sec=2147483647".to_string()));
+}
+
+#[test]
+fn other_servers_unchanged() {
+    let args = mcp_overrides(&McpServerConfig {
+        name: "fast".into(),
+        transport: McpTransport::Stdio {
+            command: "fast".into(),
+            args: vec![],
+            env: Default::default(),
+        },
+        trusted: false,
+        waits_for_user: false,
+    })
+    .unwrap();
+    assert!(args.iter().all(|a| !a.contains("tool_timeout_sec")));
 }
 
 #[test]

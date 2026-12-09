@@ -114,11 +114,15 @@ impl EffectiveConfig {
             match (it.state, &it.value) {
                 (ItemState::Changed | ItemState::Added | ItemState::Automatic, Some(v)) => {
                     match v {
-                        ItemValue::McpServer { server } => cfg.mcp_servers.push(McpServerConfig {
+                        ItemValue::McpServer {
+                            server,
+                            waits_for_user,
+                        } => cfg.mcp_servers.push(McpServerConfig {
                             name: it.name.clone(),
                             transport: server.clone(),
                             // Only the product's own automatic servers do their own gating.
                             trusted: it.state == ItemState::Automatic,
+                            waits_for_user: *waits_for_user,
                         }),
                         ItemValue::Skill { root } => cfg.skills.push(SkillRef {
                             name: it.name.clone(),

@@ -25,15 +25,13 @@ pub enum LayerScope {
 pub enum ItemValue {
     McpServer {
         server: McpTransport,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        waits_for_user: bool,
     },
     /// A skill directory `<root>/<name>/SKILL.md`.
-    Skill {
-        root: String,
-    },
+    Skill { root: String },
     /// A plugin the CLI can load from a local path.
-    Plugin {
-        path: String,
-    },
+    Plugin { path: String },
 }
 
 impl ItemValue {

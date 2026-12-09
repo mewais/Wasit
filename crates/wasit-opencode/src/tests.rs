@@ -2,8 +2,8 @@ use super::*;
 use serde_json::json;
 use wasit_core::{
     AgentEvent, Command, ContentPart, DriverError, Encoded, EndReason, GateDecision, GateRequest,
-    InputDropReason, InputId, LocalShellOrigin, QuestionAnswer, ResumeMode, RunShellMode, SkillRef,
-    Step, ToolKind, Usage,
+    InputDropReason, InputId, LocalShellOrigin, McpServerConfig, McpTransport, QuestionAnswer,
+    ResumeMode, RunShellMode, SkillRef, Step, ToolKind, Usage,
 };
 
 fn w(step: &Step) -> Vec<Value> {
@@ -384,6 +384,7 @@ fn render_config_env_json_per_flavor() {
                         env: Default::default(),
                     },
                     trusted: true,
+                    waits_for_user: false,
                 },
                 McpServerConfig {
                     name: "web".into(),
@@ -392,6 +393,7 @@ fn render_config_env_json_per_flavor() {
                         headers: Default::default(),
                     },
                     trusted: false,
+                    waits_for_user: false,
                 },
             ],
             skills: vec![SkillRef {
@@ -440,6 +442,51 @@ fn render_config_env_json_per_flavor() {
         &mut spec,
     );
     assert_eq!(u[0].item, "extra_instructions");
+}
+
+#[test]
+fn waiting_server_renders_no_timeout() {
+    let mcp = mcp_json(&[
+        McpServerConfig {
+            name: "wait".into(),
+            transport: McpTransport::Http {
+                url: "http://wait".into(),
+                headers: Default::default(),
+            },
+            trusted: false,
+            waits_for_user: true,
+        },
+        McpServerConfig {
+            name: "fast".into(),
+            transport: McpTransport::Stdio {
+                command: "tool".into(),
+                args: vec![],
+                env: Default::default(),
+            },
+            trusted: false,
+            waits_for_user: false,
+        },
+    ]);
+    assert_eq!(mcp["wait"]["timeout"], json!(2147483647));
+    assert!(mcp["fast"].get("timeout").is_none());
+}
+
+#[test]
+fn other_servers_unchanged() {
+    let mcp = mcp_json(&[McpServerConfig {
+        name: "fast".into(),
+        transport: McpTransport::Stdio {
+            command: "tool".into(),
+            args: vec![],
+            env: Default::default(),
+        },
+        trusted: true,
+        waits_for_user: false,
+    }]);
+    assert_eq!(
+        mcp["fast"],
+        json!({"type":"local","command":["tool"],"environment":{}})
+    );
 }
 
 #[test]

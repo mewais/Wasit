@@ -747,6 +747,7 @@ fn render_config_all_items() {
                 env: Default::default(),
             },
             trusted: true,
+            waits_for_user: false,
         }],
         skills: vec![
             SkillRef {
@@ -790,6 +791,79 @@ fn render_config_all_items() {
         ]
     );
     assert_eq!(d.env(&spec), vec![("K".to_string(), "V".to_string())]);
+}
+
+#[test]
+fn waiting_server_renders_no_timeout() {
+    let d = ClaudeDescriptor;
+    let mut spec = SpawnSpec::default();
+    let cfg = AgentConfig {
+        mcp_servers: vec![
+            McpServerConfig {
+                name: "ask".into(),
+                transport: McpTransport::Http {
+                    url: "http://ask".into(),
+                    headers: Default::default(),
+                },
+                trusted: false,
+                waits_for_user: true,
+            },
+            McpServerConfig {
+                name: "fast".into(),
+                transport: McpTransport::Stdio {
+                    command: "fast".into(),
+                    args: vec![],
+                    env: Default::default(),
+                },
+                trusted: false,
+                waits_for_user: false,
+            },
+        ],
+        ..AgentConfig::default()
+    };
+    let unsupported = d.render_config(&cfg, &mut spec);
+    assert!(unsupported.is_empty());
+    let cfg_json = spec
+        .extra_args
+        .iter()
+        .find(|s| s.starts_with('{'))
+        .expect("mcp config arg");
+    let v: Value = serde_json::from_str(cfg_json).unwrap();
+    assert_eq!(v["mcpServers"]["ask"]["timeout"], json!(2147483647));
+    assert!(v["mcpServers"]["fast"].get("timeout").is_none());
+    assert!(spec
+        .env
+        .contains(&("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT".into(), "0".into())));
+}
+
+#[test]
+fn other_servers_unchanged() {
+    let d = ClaudeDescriptor;
+    let mut spec = SpawnSpec::default();
+    let cfg = AgentConfig {
+        mcp_servers: vec![McpServerConfig {
+            name: "fast".into(),
+            transport: McpTransport::Stdio {
+                command: "fast".into(),
+                args: vec![],
+                env: Default::default(),
+            },
+            trusted: false,
+            waits_for_user: false,
+        }],
+        env: vec![("K".into(), "V".into())],
+        ..AgentConfig::default()
+    };
+    let unsupported = d.render_config(&cfg, &mut spec);
+    assert!(unsupported.is_empty());
+    let cfg_json = spec
+        .extra_args
+        .iter()
+        .find(|s| s.starts_with('{'))
+        .expect("mcp config arg");
+    let v: Value = serde_json::from_str(cfg_json).unwrap();
+    assert!(v["mcpServers"]["fast"].get("timeout").is_none());
+    assert_eq!(spec.env, vec![("K".to_string(), "V".to_string())]);
 }
 
 #[test]

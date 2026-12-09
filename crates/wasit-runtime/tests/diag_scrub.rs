@@ -170,6 +170,7 @@ async fn secrets_and_directories_are_masked_once_the_runtime_knows_them() {
                 env: [("API_TOKEN".to_string(), MCP_ENV.to_string())].into(),
             },
             trusted: false,
+            waits_for_user: false,
         },
         McpServerConfig {
             name: "remote".into(),
@@ -178,6 +179,7 @@ async fn secrets_and_directories_are_masked_once_the_runtime_knows_them() {
                 headers: [("Authorization".to_string(), MCP_HEADER.to_string())].into(),
             },
             trusted: false,
+            waits_for_user: false,
         },
     ];
     let id = c.create(req).await.unwrap().id;

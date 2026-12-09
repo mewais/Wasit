@@ -542,6 +542,7 @@ async fn session_secrets_and_directories_are_in_no_log() {
                 env: [("API_TOKEN".to_string(), MCP_ENV.to_string())].into(),
             },
             trusted: false,
+            waits_for_user: false,
         },
         McpServerConfig {
             name: "remote".into(),
@@ -550,6 +551,7 @@ async fn session_secrets_and_directories_are_in_no_log() {
                 headers: [("Authorization".to_string(), MCP_HEADER.to_string())].into(),
             },
             trusted: false,
+            waits_for_user: false,
         },
     ];
     let id = session_with_a_turn(&c, d.path(), Some(req)).await;
