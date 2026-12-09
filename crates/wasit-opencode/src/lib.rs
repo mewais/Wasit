@@ -682,6 +682,7 @@ pub fn parse_models(out: &ProbeOutput) -> Result<Discovered, String> {
         .map(|id| ModelInfo {
             id: id.to_string(),
             display_name: id.to_string(),
+            short_name: protocol::short_model_name(id),
             description: String::new(),
             is_default: false,
         })

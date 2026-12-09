@@ -1552,6 +1552,7 @@ mod bound_tests {
             .collect();
         let models = (0..limits::MODELS + 5)
             .map(|_| ModelInfo {
+                short_name: None,
                 id: over(limits::NAME_CHARS),
                 display_name: over(limits::NAME_CHARS),
                 description: over(limits::DESCRIPTION_CHARS),

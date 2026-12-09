@@ -2006,6 +2006,16 @@ pub fn config_modes(container: &Value) -> (Vec<SessionMode>, Option<String>) {
     (modes, opt_s(g, "currentValue"))
 }
 
+/// The compact label for a Kilo/OpenCode model display name. Kilo names models
+/// `"<provider>/<model>"` (e.g. `"Example Gateway (Anthropic native)/Claude Opus 5.5"`); the composer
+/// bar shows only the part after the LAST `/`. `None` when there is no `/`, or nothing follows it
+/// (a trailing slash), so the full name is kept rather than an empty label.
+pub(crate) fn short_model_name(display_name: &str) -> Option<String> {
+    let (_, model) = display_name.rsplit_once('/')?;
+    let model = model.trim();
+    (!model.is_empty()).then(|| model.to_string())
+}
+
 /// `(available models, current model)` from a `configOptions` container.
 pub fn config_models(container: &Value) -> (Vec<ModelInfo>, Option<String>) {
     let Some(g) = config_group(container, "model") else {
@@ -2018,8 +2028,10 @@ pub fn config_models(container: &Value) -> (Vec<ModelInfo>, Option<String>) {
             a.iter()
                 .filter_map(|o| {
                     let id = opt_s(o, "value")?;
+                    let display_name = opt_s(o, "name").unwrap_or_else(|| id.clone());
                     Some(ModelInfo {
-                        display_name: opt_s(o, "name").unwrap_or_else(|| id.clone()),
+                        short_name: short_model_name(&display_name),
+                        display_name,
                         description: s(o, "description").to_string(),
                         is_default: false,
                         id,
@@ -2169,5 +2181,61 @@ mod tests {
             }
             _ => panic!("not a question gate"),
         }
+    }
+
+    /// A `configOptions` container with one model group holding the given `(value, name)` pairs.
+    fn model_container(options: &[(&str, &str)]) -> Value {
+        let options: Vec<Value> = options
+            .iter()
+            .map(|(value, name)| json!({"value": value, "name": name, "description": ""}))
+            .collect();
+        json!({"configOptions": [{"id": "model", "options": options}]})
+    }
+
+    /// The composer shows the part after the LAST `/`; the list keeps the full name.
+    #[test]
+    fn long_provider_name_shortens_to_model_part() {
+        let c = model_container(&[(
+            "amd/claude-opus-5.5",
+            "Example Gateway (Anthropic native)/Claude Opus 5.5",
+        )]);
+        let (models, _) = config_models(&c);
+        assert_eq!(models.len(), 1);
+        assert_eq!(
+            models[0].display_name,
+            "Example Gateway (Anthropic native)/Claude Opus 5.5"
+        );
+        assert_eq!(models[0].short_name.as_deref(), Some("Claude Opus 5.5"));
+
+        // Several slashes: only the segment after the last one is the model.
+        assert_eq!(
+            short_model_name("a/b/ Model X ").as_deref(),
+            Some("Model X")
+        );
+    }
+
+    #[test]
+    fn name_without_slash_has_no_short_name() {
+        let c = model_container(&[("gpt-5", "GPT 5")]);
+        let (models, _) = config_models(&c);
+        assert_eq!(models[0].display_name, "GPT 5");
+        assert_eq!(models[0].short_name, None);
+
+        // No name given: the id stands in as the display name, and without a slash no short name.
+        let c = json!({"configOptions": [{"id": "model", "options": [{"value": "plain"}]}]});
+        let (models, _) = config_models(&c);
+        assert_eq!(models[0].display_name, "plain");
+        assert_eq!(models[0].short_name, None);
+    }
+
+    /// A trailing slash leaves nothing after it: keep the full name, no empty short label.
+    #[test]
+    fn trailing_slash_keeps_full_name() {
+        let c = model_container(&[("p/m", "Provider/")]);
+        let (models, _) = config_models(&c);
+        assert_eq!(models[0].display_name, "Provider/");
+        assert_eq!(models[0].short_name, None);
+
+        assert_eq!(short_model_name("Provider/   "), None);
     }
 }

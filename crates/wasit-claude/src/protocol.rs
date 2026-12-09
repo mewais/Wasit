@@ -1278,6 +1278,7 @@ fn init_response_events(p: &Value) -> Vec<AgentEvent> {
                 .filter_map(|m| {
                     let id = opt_s(m, "value")?;
                     Some(ModelInfo {
+                        short_name: None,
                         display_name: opt_s(m, "displayName").unwrap_or_else(|| id.clone()),
                         description: s(m, "description").to_string(),
                         is_default: id == "default",

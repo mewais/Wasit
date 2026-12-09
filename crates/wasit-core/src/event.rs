@@ -258,6 +258,10 @@ pub struct ModelInfo {
     /// Display name (may equal `id`).
     #[serde(default)]
     pub display_name: String,
+    /// A compact label for tight spaces (e.g. the composer bar). The full `display_name` stays
+    /// for lists. Absent when the CLI gives no shorter form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_name: Option<String>,
     /// Description (may be empty).
     #[serde(default)]
     pub description: String,
@@ -1831,5 +1835,33 @@ mod turn_usage_tests {
         assert!(json.get("turn_usage").is_none(), "{json}");
         let back: AgentEvent = serde_json::from_value(json).unwrap();
         assert_eq!(back, event);
+    }
+}
+
+#[cfg(test)]
+mod model_info_tests {
+    use super::*;
+
+    /// A `ModelInfo` persisted or sent before `short_name` existed still deserializes, with
+    /// no short name; and a model without one serializes without the key, so old readers see
+    /// the same shape they always did.
+    #[test]
+    fn short_name_is_backward_compatible() {
+        let old = serde_json::json!({"id": "m1", "display_name": "Model One"});
+        let parsed: ModelInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(parsed.short_name, None);
+        assert_eq!(parsed.display_name, "Model One");
+
+        let json = serde_json::to_value(&parsed).unwrap();
+        assert!(json.get("short_name").is_none(), "{json}");
+
+        let with = ModelInfo {
+            short_name: Some("Claude Opus 5.5".into()),
+            ..parsed
+        };
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["short_name"], "Claude Opus 5.5");
+        let back: ModelInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(back, with);
     }
 }

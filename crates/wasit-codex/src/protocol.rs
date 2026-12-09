@@ -659,6 +659,7 @@ impl CodexProtocol {
                             .filter_map(|m| {
                                 let id = opt_s(m, "id").or_else(|| opt_s(m, "model"))?;
                                 Some(ModelInfo {
+                                    short_name: None,
                                     display_name: opt_s(m, "displayName")
                                         .unwrap_or_else(|| id.clone()),
                                     description: s(m, "description").to_string(),

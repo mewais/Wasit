@@ -141,6 +141,9 @@ pub fn bound_session(s: &mut ResumableSession) {
 pub fn bound_model(m: &mut ModelInfo) {
     clip_in_place(&mut m.id, limits::NAME_CHARS);
     clip_in_place(&mut m.display_name, limits::NAME_CHARS);
+    if let Some(short) = &mut m.short_name {
+        clip_in_place(short, limits::NAME_CHARS);
+    }
     clip_in_place(&mut m.description, limits::DESCRIPTION_CHARS);
 }
 
@@ -299,6 +302,7 @@ mod tests {
             .map(|i| ModelInfo {
                 id: i.to_string(),
                 display_name: String::new(),
+                short_name: None,
                 description: "d".repeat(limits::DESCRIPTION_CHARS + 1),
                 is_default: false,
             })
