@@ -12,6 +12,7 @@ use wasit_shim::journal::sorted_ndjson;
 
 #[cfg(test)]
 use crate::core::{blank_snapshot, Conversation, SessionMeta};
+use crate::scope_index::{self, Entry, IndexReader, ScopeIndex};
 #[cfg(test)]
 use crate::wire::{event_cursor, NoticeCode, Phase, SessionEventKind, SessionId};
 use crate::wire::{SessionEvent, SessionSnapshot};
@@ -24,6 +25,7 @@ const META_FILE: &str = "meta.json";
 const LOCK_FILE: &str = "writer.lock";
 const EVENTS_FILE: &str = "events.ndjson";
 const EARLIER_FILE: &str = "earlier.ndjson";
+const INDEX_DIR: &str = "index";
 const CURSOR_PREFIX: &[u8] = b"{\"cursor\":";
 
 fn new_epoch() -> String {
@@ -45,6 +47,7 @@ pub struct EventLog {
     epoch: watch::Receiver<String>,
     submitted: Arc<AtomicU64>,
     writer: Option<tokio::task::JoinHandle<()>>,
+    indexes: Arc<Indexes>,
     /// The snapshot of the seal the log was opened with, when that seal is valid.
     sealed: Option<Box<SessionSnapshot>>,
 }
@@ -57,6 +60,28 @@ pub struct LogView {
     written: watch::Receiver<u64>,
     epoch: watch::Receiver<String>,
     submitted: Arc<AtomicU64>,
+    indexes: Arc<Indexes>,
+}
+
+/// The scope indexes of the log's two files (see [`crate::scope_index`]).
+struct Indexes {
+    events: Arc<ScopeIndex>,
+    earlier: Arc<ScopeIndex>,
+}
+
+impl std::fmt::Debug for Indexes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Indexes")
+    }
+}
+
+impl Indexes {
+    fn of(&self, file: LogFile) -> &Arc<ScopeIndex> {
+        match file {
+            LogFile::Events => &self.events,
+            LogFile::Earlier => &self.earlier,
+        }
+    }
 }
 
 /// Which of the log's two files a page is read from.
@@ -166,9 +191,16 @@ impl LogView {
     /// `max_bytes` of the log have been scanned and at least one item is held, so a page is at
     /// most `max_bytes` plus one record. Only complete records are read: a log still being
     /// built serves the prefix it holds, without waiting for the rest.
+    ///
+    /// With `scope` (a key of [`scope_index::key_of`]) and the file's scope index ready, only
+    /// the records of that scope are read, so the budget counts only their bytes and `has_more`
+    /// says whether older records of the scope exist; `pick` must admit no record outside the
+    /// scope. Without a ready index the log is scanned (`pick` filters), never waiting for one.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn page<T: Send + 'static>(
         &self,
         file: LogFile,
+        scope: Option<String>,
         before: Option<u64>,
         limit: usize,
         max_bytes: u64,
@@ -178,8 +210,12 @@ impl LogView {
             LogFile::Events => self.paths.events.clone(),
             LogFile::Earlier => self.paths.earlier.clone(),
         };
+        let index = self.indexes.of(file).clone();
         tokio::task::spawn_blocking(move || {
-            page_back_blocking(path, before, limit, max_bytes, pick)
+            match open_indexed(&index, scope.as_deref(), &path, Scan::Backward { before })? {
+                Some(records) => page_back_records(records, limit, max_bytes, pick),
+                None => page_back_blocking(path, before, limit, max_bytes, pick),
+            }
         })
         .await
         .expect("spawn_blocking panicked")
@@ -188,10 +224,12 @@ impl LogView {
     /// The first `limit` items `pick` makes of the records of `file` with `after < cursor`
     /// (and `cursor < before` when given), oldest first, and whether newer records in that
     /// range remain. Cut by `max_bytes` like [`Self::page`]; reads complete records only, so a
-    /// log still being built serves the prefix it holds.
+    /// log still being built serves the prefix it holds. `scope` as for [`Self::page`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn page_forward<T: Send + 'static>(
         &self,
         file: LogFile,
+        scope: Option<String>,
         after: u64,
         before: Option<u64>,
         limit: usize,
@@ -199,10 +237,31 @@ impl LogView {
         pick: impl FnMut(SessionEvent) -> Option<T> + Send + 'static,
     ) -> io::Result<(Vec<T>, bool)> {
         let from = after.saturating_add(1);
-        self.scan_records(file, Scan::Forward { from: Some(from) }, move |records| {
+        let scan = Scan::Forward { from: Some(from) };
+        let path = self.path(file);
+        let index = self.indexes.of(file).clone();
+        tokio::task::spawn_blocking(move || {
+            let records = match open_indexed(&index, scope.as_deref(), &path, scan)? {
+                Some(records) => records,
+                None => open_scan(&path, scan)?,
+            };
             page_forward_records(records, before, limit, max_bytes, pick)
         })
         .await
+        .expect("spawn_blocking panicked")
+    }
+
+    fn path(&self, file: LogFile) -> PathBuf {
+        match file {
+            LogFile::Events => self.paths.events.clone(),
+            LogFile::Earlier => self.paths.earlier.clone(),
+        }
+    }
+
+    /// Whether the scope index of `file` describes the whole log (pages use it).
+    #[cfg(test)]
+    pub(crate) fn index_ready(&self, file: LogFile) -> bool {
+        self.indexes.of(file).is_ready()
     }
 
     /// Runs `run` on the complete records of `file` that `scan` selects, on a blocking thread.
@@ -253,6 +312,11 @@ pub(crate) struct Paths {
 }
 
 impl Paths {
+    /// Where the scope indexes of the log's files live (see [`crate::scope_index`]).
+    pub(crate) fn index(&self) -> PathBuf {
+        self.dir.join(INDEX_DIR)
+    }
+
     fn new(dir: &Path) -> Self {
         let dir = dir.join("derived");
         Paths {
@@ -286,7 +350,10 @@ struct RecoverOutcome {
     meta: Meta,
     state: LogState,
     written: u64,
-    lock: std::fs::File,
+    lock: Arc<std::fs::File>,
+    indexes: Arc<Indexes>,
+    events_len: u64,
+    earlier_len: u64,
 }
 
 impl EventLog {
@@ -329,6 +396,9 @@ impl EventLog {
             written_count: outcome.written,
             epoch: epoch_tx,
             submitted: submitted.clone(),
+            indexes: outcome.indexes.clone(),
+            events_len: outcome.events_len,
+            earlier_len: outcome.earlier_len,
             _lock: outcome.lock,
         };
         let join = tokio::spawn(writer.run(rx));
@@ -341,6 +411,7 @@ impl EventLog {
             epoch,
             submitted,
             writer: Some(join),
+            indexes: outcome.indexes,
             sealed,
         })
     }
@@ -373,6 +444,7 @@ impl EventLog {
             written: self.written.clone(),
             epoch: self.epoch.clone(),
             submitted: self.submitted.clone(),
+            indexes: self.indexes.clone(),
         }
     }
 
@@ -444,6 +516,7 @@ impl EventLog {
         self.view()
             .page(
                 LogFile::Events,
+                None,
                 before,
                 limit,
                 max_bytes.unwrap_or(u64::MAX),
@@ -566,9 +639,22 @@ struct LogWriter {
     written_count: u64,
     epoch: watch::Sender<String>,
     submitted: Arc<AtomicU64>,
+    indexes: Arc<Indexes>,
+    /// The lengths of the log files as this writer wrote them: where its next records start.
+    events_len: u64,
+    earlier_len: u64,
     /// Exclusive lock on the log directory, held for the writer's life: the next writer of this
     /// log waits for it (see [`acquire_writer`]).
-    _lock: std::fs::File,
+    _lock: Arc<std::fs::File>,
+}
+
+impl Drop for LogWriter {
+    fn drop(&mut self) {
+        // A build still running holds the writer lock (see `ScopeIndex::recover`): stop it so
+        // the next writer of this log is not kept waiting.
+        self.indexes.events.close();
+        self.indexes.earlier.close();
+    }
 }
 
 impl LogWriter {
@@ -615,11 +701,15 @@ impl LogWriter {
     ) -> io::Result<()> {
         let mut wrote = 0u64;
         if !events.is_empty() {
-            append_lines(&self.paths.events, &events).await?;
+            let lens = append_lines(&self.paths.events, &events).await?;
+            self.events_len =
+                index_appended(&self.indexes.events, &events, &lens, self.events_len).await;
             wrote += events.len() as u64;
         }
         if !earlier.is_empty() {
-            append_lines(&self.paths.earlier, &earlier).await?;
+            let lens = append_lines(&self.paths.earlier, &earlier).await?;
+            self.earlier_len =
+                index_appended(&self.indexes.earlier, &earlier, &lens, self.earlier_len).await;
             wrote += earlier.len() as u64;
         }
         if wrote > 0 {
@@ -676,8 +766,21 @@ impl LogWriter {
             epoch: Some(epoch.clone()),
             seal: None,
         };
+        self.indexes.events.begin_reset();
+        self.indexes.earlier.begin_reset();
         truncate(&self.paths.events).await?;
         truncate(&self.paths.earlier).await?;
+        self.events_len = 0;
+        self.earlier_len = 0;
+        tokio::task::spawn_blocking({
+            let indexes = self.indexes.clone();
+            move || {
+                indexes.events.finish_reset()?;
+                indexes.earlier.finish_reset()
+            }
+        })
+        .await
+        .expect("spawn_blocking panicked")?;
         tokio::task::spawn_blocking({
             let meta_path = self.paths.meta.clone();
             let meta = self.meta.clone();
@@ -789,11 +892,31 @@ fn recover(
     if wrote_meta {
         write_meta(&paths.meta, &meta)?;
     }
+    let lock = Arc::new(lock);
+    let events_len = std::fs::metadata(&paths.events)?.len();
+    let earlier_len = std::fs::metadata(&paths.earlier)?.len();
+    let indexes = Arc::new(Indexes {
+        events: ScopeIndex::recover(
+            paths.index().join("events"),
+            paths.events.clone(),
+            events_len,
+            lock.clone(),
+        )?,
+        earlier: ScopeIndex::recover(
+            paths.index().join("earlier"),
+            paths.earlier.clone(),
+            earlier_len,
+            lock.clone(),
+        )?,
+    });
     Ok(RecoverOutcome {
         meta,
         state,
         written: events_written + earlier_written,
         lock,
+        indexes,
+        events_len,
+        earlier_len,
     })
 }
 
@@ -899,18 +1022,53 @@ async fn truncate(path: &Path) -> io::Result<()> {
         .await
 }
 
-async fn append_lines(path: &Path, events: &[SessionEvent]) -> io::Result<()> {
+/// Appends `events` to the file at `path`, one line each; returns each line's bytes (newline
+/// included).
+async fn append_lines(path: &Path, events: &[SessionEvent]) -> io::Result<Vec<u64>> {
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .await?;
+    let mut lens = Vec::with_capacity(events.len());
     for event in events {
         let line = serde_json::to_vec(event).map_err(json_err)?;
         f.write_all(&line).await?;
         f.write_all(b"\n").await?;
+        lens.push(line.len() as u64 + 1);
     }
-    f.flush().await
+    f.flush().await?;
+    Ok(lens)
+}
+
+/// Records in `index` the lines of `events` (of `lens` bytes) just appended at `start`; returns
+/// the file's new length. Runs before the records are published as written, so a page that
+/// waited for them finds them in a ready index.
+async fn index_appended(
+    index: &Arc<ScopeIndex>,
+    events: &[SessionEvent],
+    lens: &[u64],
+    start: u64,
+) -> u64 {
+    let mut offset = start;
+    let found: Vec<_> = events
+        .iter()
+        .zip(lens)
+        .map(|(event, &len)| {
+            let entry = Entry {
+                cursor: event.cursor,
+                offset,
+                len,
+            };
+            offset += len;
+            (entry, scope_index::keys_of(event))
+        })
+        .collect();
+    let index = index.clone();
+    tokio::task::spawn_blocking(move || index.appended(&found, offset))
+        .await
+        .expect("spawn_blocking panicked");
+    offset
 }
 
 fn page_back_blocking<T>(
@@ -952,6 +1110,112 @@ fn page_back_blocking<T>(
     }
     items.reverse();
     Ok((items, end > 0))
+}
+
+/// [`page_back_blocking`] over records yielded newest first, all of which `pick` may take:
+/// `has_more` is whether another record remains.
+fn page_back_records<T>(
+    mut records: Records,
+    limit: usize,
+    max_bytes: u64,
+    mut pick: impl FnMut(SessionEvent) -> Option<T>,
+) -> io::Result<(Vec<T>, bool)> {
+    let mut items = Vec::new();
+    let mut bytes = 0u64;
+    for record in records.by_ref() {
+        let (event, n) = record?;
+        bytes += n;
+        if let Some(item) = pick(event) {
+            items.push(item);
+        }
+        if items.len() >= limit || (bytes >= max_bytes && !items.is_empty()) {
+            break;
+        }
+    }
+    let more = records.next().transpose()?.is_some();
+    items.reverse();
+    Ok((items, more))
+}
+
+/// The records of `scope` that `scan` selects, read through the ready scope index of the log at
+/// `log`; `None` without a scope or while the index is not ready.
+fn open_indexed(
+    index: &ScopeIndex,
+    scope: Option<&str>,
+    log: &Path,
+    scan: Scan,
+) -> io::Result<Option<Records>> {
+    let Some(scope) = scope else {
+        return Ok(None);
+    };
+    let Some(mut reader) = index.reader(scope)? else {
+        return Ok(None);
+    };
+    if reader.len() == 0 {
+        return Ok(Some(Box::new(std::iter::empty())));
+    }
+    let (next, backward) = match scan {
+        Scan::Backward { before } => {
+            let end = match before {
+                Some(b) => reader.lower_bound(b)?,
+                None => reader.len(),
+            };
+            (end, true)
+        }
+        Scan::Forward { from } => (reader.lower_bound(from.unwrap_or(0))?, false),
+    };
+    Ok(Some(Box::new(IndexedRecords {
+        reader,
+        log: std::fs::File::open(log)?,
+        next,
+        backward,
+    })))
+}
+
+/// A scope's records, read one by one at the offsets its index gives. Backward, `next` is one
+/// past the next entry to yield; forward, it is that entry.
+struct IndexedRecords {
+    reader: IndexReader,
+    log: std::fs::File,
+    next: u64,
+    backward: bool,
+}
+
+impl IndexedRecords {
+    fn read(&mut self, i: u64) -> io::Result<(SessionEvent, u64)> {
+        let entry = self.reader.get(i)?;
+        let line =
+            sorted_ndjson::read_range(&mut self.log, entry.offset, entry.offset + entry.len)?;
+        crate::stats::log_bytes_read(entry.len);
+        match decode(&line)? {
+            Some(event) if event.cursor == entry.cursor => Ok((event, entry.len)),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "scope index entry does not match the log",
+            )),
+        }
+    }
+}
+
+impl Iterator for IndexedRecords {
+    type Item = io::Result<(SessionEvent, u64)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let i = if self.backward {
+            if self.next == 0 {
+                return None;
+            }
+            self.next -= 1;
+            self.next
+        } else {
+            if self.next >= self.reader.len() {
+                return None;
+            }
+            self.next += 1;
+            self.next - 1
+        };
+        Some(self.read(i))
+    }
 }
 
 fn page_forward_records<T>(
@@ -1144,6 +1408,7 @@ pub(crate) fn json_err(e: serde_json::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::HistoryScope;
     use tempfile::TempDir;
 
     fn temp() -> TempDir {
@@ -1492,6 +1757,420 @@ mod tests {
             Scan::Backward { before: None }
         )
         .is_empty());
+    }
+
+    // ── scope index ─────────────────────────────────────────────────────────
+
+    fn agent_ev(cursor: u64, agent: wasit_core::AgentEvent) -> SessionEvent {
+        SessionEvent {
+            cursor,
+            t: 1,
+            replayed: false,
+            kind: SessionEventKind::Agent { event: agent },
+        }
+    }
+
+    fn delta(text: &str) -> wasit_core::AgentEvent {
+        wasit_core::AgentEvent::AssistantDelta {
+            text: text.to_string(),
+            message_id: None,
+        }
+    }
+
+    fn sub_ev(cursor: u64, call_id: &str) -> SessionEvent {
+        agent_ev(
+            cursor,
+            wasit_core::AgentEvent::Scoped {
+                scope: wasit_core::Scope {
+                    call_id: call_id.to_string(),
+                    agent_id: None,
+                },
+                event: Box::new(delta(&format!("sub {call_id} {cursor} {}", "y".repeat(80)))),
+            },
+        )
+    }
+
+    fn main_ev(cursor: u64) -> SessionEvent {
+        agent_ev(cursor, delta(&format!("main {cursor}")))
+    }
+
+    /// A mix of every kind of scope membership: main only, one subagent only, and both (the
+    /// task events of a subagent belong to the session's transcript and to the subagent's).
+    fn mixed(n: u64) -> Vec<SessionEvent> {
+        (1..=n)
+            .map(|c| match c % 7 {
+                0 => main_ev(c),
+                1 | 2 => sub_ev(c, "call-a"),
+                3 | 4 => sub_ev(c, "call-b"),
+                5 => agent_ev(
+                    c,
+                    wasit_core::AgentEvent::TaskStarted {
+                        task_id: format!("t{c}"),
+                        kind: "local_agent".into(),
+                        call_id: Some("call-a".into()),
+                        description: String::new(),
+                        subagent_type: None,
+                        background: false,
+                        run_id: None,
+                    },
+                ),
+                _ => ev(c, "notice"),
+            })
+            .collect()
+    }
+
+    fn write_log(path: &Path, events: &[SessionEvent]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut body = Vec::new();
+        for e in events {
+            body.extend(serde_json::to_vec(e).unwrap());
+            body.push(b'\n');
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    async fn wait_index(view: &LogView, file: LogFile) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !view.index_ready(file) {
+            assert!(std::time::Instant::now() < deadline, "index never ready");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn close(mut log: EventLog) {
+        let writer = log.take_writer();
+        drop(log);
+        if let Some(w) = writer {
+            w.await.unwrap();
+        }
+    }
+
+    fn scopes() -> Vec<HistoryScope> {
+        vec![
+            HistoryScope::Main,
+            HistoryScope::Subagent {
+                call_id: "call-a".into(),
+            },
+            HistoryScope::Subagent {
+                call_id: "call-b".into(),
+            },
+            HistoryScope::Subagent {
+                call_id: "nobody".into(),
+            },
+        ]
+    }
+
+    /// Every page backward from the end, newest page first.
+    async fn walk_back(
+        view: &LogView,
+        file: LogFile,
+        scope: &HistoryScope,
+        indexed: bool,
+        limit: usize,
+        max_bytes: u64,
+    ) -> Vec<Vec<u64>> {
+        let mut pages = Vec::new();
+        let mut before = None;
+        loop {
+            let s = scope.clone();
+            let (page, more) = view
+                .page(
+                    file,
+                    indexed.then(|| scope_index::key_of(scope).unwrap()),
+                    before,
+                    limit,
+                    max_bytes,
+                    move |e| s.admits(&e).then_some(e.cursor),
+                )
+                .await
+                .unwrap();
+            if let Some(first) = page.first() {
+                before = Some(*first);
+            }
+            let empty = page.is_empty();
+            if !empty {
+                pages.push(page);
+            }
+            if !more || empty && before.is_none() {
+                return pages;
+            }
+        }
+    }
+
+    /// Every page forward from the start, oldest page first.
+    async fn walk_forward(
+        view: &LogView,
+        file: LogFile,
+        scope: &HistoryScope,
+        indexed: bool,
+        limit: usize,
+    ) -> Vec<Vec<u64>> {
+        let mut pages = Vec::new();
+        let mut after = 0;
+        loop {
+            let s = scope.clone();
+            let (page, more) = view
+                .page_forward(
+                    file,
+                    indexed.then(|| scope_index::key_of(scope).unwrap()),
+                    after,
+                    None,
+                    limit,
+                    u64::MAX,
+                    move |e| s.admits(&e).then_some(e.cursor),
+                )
+                .await
+                .unwrap();
+            if let Some(last) = page.last() {
+                after = *last;
+            }
+            if !page.is_empty() {
+                pages.push(page);
+            }
+            if !more {
+                return pages;
+            }
+        }
+    }
+
+    fn filtered(events: &[SessionEvent], scope: &HistoryScope) -> Vec<u64> {
+        events
+            .iter()
+            .filter(|e| scope.admits(e))
+            .map(|e| e.cursor)
+            .collect()
+    }
+
+    fn concat_back(pages: Vec<Vec<u64>>) -> Vec<u64> {
+        pages.into_iter().rev().flatten().collect()
+    }
+
+    #[tokio::test]
+    async fn main_pages_never_starve_with_many_subagent_events() {
+        let dir = temp();
+        let log = EventLog::open(dir.path(), "b", 0, None).await.unwrap();
+        // 95% subagent events.
+        let events: Vec<_> = (1..=2000u64)
+            .map(|c| {
+                if c % 20 == 0 {
+                    main_ev(c)
+                } else {
+                    sub_ev(c, "call-a")
+                }
+            })
+            .collect();
+        log.append(events.clone(), Vec::new()).unwrap();
+        wait_written(&log, events.len() as u64).await;
+        let view = log.view();
+        wait_index(&view, LogFile::Events).await;
+        let pages = walk_back(&view, LogFile::Events, &HistoryScope::Main, true, 10, 4096).await;
+        assert_eq!(pages.len(), 10);
+        for page in &pages {
+            assert_eq!(page.len(), 10, "a main page starved: {page:?}");
+        }
+        assert_eq!(concat_back(pages), filtered(&events, &HistoryScope::Main));
+    }
+
+    #[tokio::test]
+    async fn index_rebuilt_from_existing_log_without_replay() {
+        let dir = temp();
+        let paths = Paths::new(dir.path());
+        let events = mixed(3000);
+        write_log(&paths.events, &events);
+        assert!(!paths.index().exists());
+        let replayed = crate::stats::counters().journal_records_replayed;
+        let log = EventLog::open(dir.path(), "b", 0, None).await.unwrap();
+        let view = log.view();
+        wait_index(&view, LogFile::Events).await;
+        assert_eq!(
+            crate::stats::counters().journal_records_replayed,
+            replayed,
+            "the index is built from the log, not by replaying the journal"
+        );
+        assert!(paths.index().join("events").join("main.idx").exists());
+        for scope in scopes() {
+            let pages = walk_back(&view, LogFile::Events, &scope, true, 50, u64::MAX).await;
+            assert_eq!(concat_back(pages), filtered(&events, &scope), "{scope:?}");
+        }
+        // Records appended once the index is ready are indexed by the writer.
+        let more = vec![main_ev(5000), sub_ev(5001, "call-b")];
+        log.append(more.clone(), Vec::new()).unwrap();
+        wait_written(&log, events.len() as u64 + 2).await;
+        let all: Vec<_> = events.iter().chain(&more).cloned().collect();
+        for scope in scopes() {
+            let pages = walk_forward(&view, LogFile::Events, &scope, true, 64).await;
+            assert_eq!(pages.concat(), filtered(&all, &scope), "{scope:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn index_recovers_after_torn_tail() {
+        let dir = temp();
+        let paths = Paths::new(dir.path());
+        let log = EventLog::open(dir.path(), "b", 0, None).await.unwrap();
+        let events = mixed(200);
+        log.append(events.clone(), Vec::new()).unwrap();
+        wait_written(&log, events.len() as u64).await;
+        wait_index(&log.view(), LogFile::Events).await;
+        close(log).await;
+
+        let main_idx = paths.index().join("events").join("main.idx");
+        let sub_idx = paths.index().join("events").join(format!(
+            "{}.idx",
+            scope_index::key_of(&scopes()[1]).unwrap()
+        ));
+        let log_len = std::fs::metadata(&paths.events).unwrap().len();
+        // A torn log record, a torn index entry, and a whole entry for bytes the log lacks.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&paths.events)
+            .unwrap();
+        let torn = serde_json::to_vec(&main_ev(999)).unwrap();
+        std::io::Write::write_all(&mut f, &torn[..torn.len() / 2]).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&main_idx)
+            .unwrap();
+        let mut beyond = Vec::new();
+        for word in [999u64, log_len, torn.len() as u64 + 1] {
+            beyond.extend(word.to_le_bytes());
+        }
+        std::io::Write::write_all(&mut f, &beyond).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&sub_idx)
+            .unwrap();
+        std::io::Write::write_all(&mut f, &beyond[..13]).unwrap();
+        drop(f);
+
+        let log = EventLog::open(dir.path(), "b", 0, None).await.unwrap();
+        let view = log.view();
+        wait_index(&view, LogFile::Events).await;
+        assert_eq!(std::fs::metadata(&paths.events).unwrap().len(), log_len);
+        for idx in [&main_idx, &sub_idx] {
+            assert_eq!(std::fs::metadata(idx).unwrap().len() % 24, 0);
+        }
+        for scope in scopes() {
+            let pages = walk_back(&view, LogFile::Events, &scope, true, 9, u64::MAX).await;
+            assert_eq!(concat_back(pages), filtered(&events, &scope), "{scope:?}");
+        }
+        // The recovered index keeps step with the writer.
+        let more = vec![main_ev(1000), sub_ev(1001, "call-a")];
+        log.append(more.clone(), Vec::new()).unwrap();
+        wait_written(&log, events.len() as u64 + 2).await;
+        let all: Vec<_> = events.iter().chain(&more).cloned().collect();
+        for scope in scopes() {
+            let pages = walk_forward(&view, LogFile::Events, &scope, true, 9).await;
+            assert_eq!(pages.concat(), filtered(&all, &scope), "{scope:?}");
+        }
+
+        // An index whose tail names other bytes than the log holds is rebuilt from the log.
+        close(log).await;
+        let mut bytes = std::fs::read(&main_idx).unwrap();
+        let n = bytes.len();
+        bytes[n - 24..n - 16].copy_from_slice(&7u64.to_le_bytes());
+        std::fs::write(&main_idx, bytes).unwrap();
+        let log = EventLog::open(dir.path(), "b", 0, None).await.unwrap();
+        let view = log.view();
+        wait_index(&view, LogFile::Events).await;
+        for scope in scopes() {
+            let pages = walk_back(&view, LogFile::Events, &scope, true, 9, u64::MAX).await;
+            assert_eq!(concat_back(pages), filtered(&all, &scope), "{scope:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pages_identical_with_and_without_index() {
+        let dir = temp();
+        let log = EventLog::open(dir.path(), "b", 0, None).await.unwrap();
+        let events = mixed(700);
+        let earlier: Vec<_> = mixed(300)
+            .into_iter()
+            .map(|mut e| {
+                if let SessionEventKind::Agent { event } = e.kind {
+                    e.kind = SessionEventKind::Agent {
+                        event: wasit_core::AgentEvent::History {
+                            at_ms: None,
+                            event: Box::new(event),
+                        },
+                    };
+                }
+                e
+            })
+            .collect();
+        log.append(events.clone(), earlier.clone()).unwrap();
+        wait_written(&log, (events.len() + earlier.len()) as u64).await;
+        let view = log.view();
+        wait_index(&view, LogFile::Events).await;
+        wait_index(&view, LogFile::Earlier).await;
+        for (file, all) in [(LogFile::Events, &events), (LogFile::Earlier, &earlier)] {
+            for scope in scopes() {
+                let with = walk_back(&view, file, &scope, true, 7, u64::MAX).await;
+                let without = walk_back(&view, file, &scope, false, 7, u64::MAX).await;
+                assert_eq!(with, without, "backward {file:?} {scope:?}");
+                assert_eq!(concat_back(with), filtered(all, &scope));
+                let with = walk_forward(&view, file, &scope, true, 7).await;
+                let without = walk_forward(&view, file, &scope, false, 7).await;
+                assert_eq!(with, without, "forward {file:?} {scope:?}");
+                assert_eq!(with.concat(), filtered(all, &scope));
+            }
+        }
+        // A reset empties the index with the log; the next records are indexed afresh.
+        let mut epoch = view.epoch();
+        epoch.borrow_and_update();
+        log.reset().unwrap();
+        epoch.changed().await.unwrap();
+        let fresh = vec![main_ev(1), sub_ev(2, "call-a")];
+        log.append(fresh.clone(), Vec::new()).unwrap();
+        wait_written(&log, 2).await;
+        assert!(view.index_ready(LogFile::Events));
+        for scope in scopes() {
+            let pages = walk_back(&view, LogFile::Events, &scope, true, 7, u64::MAX).await;
+            assert_eq!(concat_back(pages), filtered(&fresh, &scope), "{scope:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_old_way_while_index_builds() {
+        let dir = temp();
+        let paths = Paths::new(dir.path());
+        let events: Vec<_> = (1..=400u64)
+            .map(|c| {
+                if c % 20 == 0 {
+                    main_ev(c)
+                } else {
+                    sub_ev(c, "call-a")
+                }
+            })
+            .collect();
+        write_log(&paths.events, &events);
+        let hold = paths.index().join("events").join("test-hold");
+        std::fs::create_dir_all(hold.parent().unwrap()).unwrap();
+        std::fs::write(&hold, b"").unwrap();
+        let log = EventLog::open(dir.path(), "b", 0, None).await.unwrap();
+        let view = log.view();
+        assert!(!view.index_ready(LogFile::Events));
+        let key = scope_index::key_of(&HistoryScope::Main);
+        let page = |key: Option<String>| {
+            view.page(LogFile::Events, key, None, 10, 4096, |e| {
+                HistoryScope::Main.admits(&e).then_some(e.cursor)
+            })
+        };
+        // Answered at once by scanning the log, budget counting the skipped subagent bytes.
+        let (scanned, more) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), page(key.clone()))
+                .await
+                .expect("a page must not wait for the index")
+                .unwrap();
+        assert!(more);
+        assert!(scanned.len() < 10, "{scanned:?}");
+        assert_eq!(scanned, page(None).await.unwrap().0);
+        assert!(!view.index_ready(LogFile::Events));
+
+        std::fs::remove_file(&hold).unwrap();
+        wait_index(&view, LogFile::Events).await;
+        let (indexed, _) = page(key).await.unwrap();
+        assert_eq!(indexed, (11..=20).map(|i| i * 20).collect::<Vec<_>>());
     }
 
     #[tokio::test]

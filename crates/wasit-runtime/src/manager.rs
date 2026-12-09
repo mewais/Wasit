@@ -1520,10 +1520,11 @@ impl SessionManager {
             LogFile::Events
         };
         let limit = limit.clamp(1, MAX_HISTORY_PAGE);
+        let key = crate::scope_index::key_of(&scope);
         let pick = move |e: SessionEvent| scope.admits(&e).then_some(e);
         let (events, has_more, epoch) = match after {
             None => {
-                self.log_page(id, file, before, limit, max_bytes, pick)
+                self.log_page(id, file, key, before, limit, max_bytes, pick)
                     .await?
             }
             Some(after) => {
@@ -1531,8 +1532,16 @@ impl SessionManager {
                 let epoch = view.epoch().borrow().clone();
                 let read = async {
                     view.flushed().await?;
-                    view.page_forward(file, after, before, limit, page_budget(max_bytes), pick)
-                        .await
+                    view.page_forward(
+                        file,
+                        key,
+                        after,
+                        before,
+                        limit,
+                        page_budget(max_bytes),
+                        pick,
+                    )
+                    .await
                 };
                 let (events, more) = read
                     .await
@@ -1574,7 +1583,7 @@ impl SessionManager {
     ) -> Result<TrailPage, RuntimeError> {
         let limit = limit.clamp(1, MAX_HISTORY_PAGE);
         let (entries, has_more, _) = self
-            .log_page(id, LogFile::Events, before, limit, max_bytes, |e| {
+            .log_page(id, LogFile::Events, None, before, limit, max_bytes, |e| {
                 crate::trail::item(&e)
             })
             .await?;
@@ -1715,10 +1724,12 @@ impl SessionManager {
     /// writer are on disk (so everything published is included), its durable prefix while it is
     /// being built: they never wait for it to catch up with the journal; they never go through the actor's
     /// mailbox, never replay the journal, and never start an actor.
+    #[allow(clippy::too_many_arguments)]
     async fn log_page<T: Send + 'static>(
         &self,
         id: &SessionId,
         file: LogFile,
+        scope: Option<String>,
         before: Option<u64>,
         limit: usize,
         max_bytes: Option<u32>,
@@ -1728,7 +1739,7 @@ impl SessionManager {
         let epoch = view.epoch().borrow().clone();
         let read = async {
             view.flushed().await?;
-            view.page(file, before, limit, page_budget(max_bytes), pick)
+            view.page(file, scope, before, limit, page_budget(max_bytes), pick)
                 .await
         };
         read.await

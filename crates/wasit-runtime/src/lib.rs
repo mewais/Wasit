@@ -42,6 +42,7 @@ mod note;
 #[allow(dead_code)] // B5a: the export job (B5b) is not yet wired to the redactor
 mod redact;
 mod replay;
+mod scope_index;
 mod scrub;
 mod search;
 mod service;
