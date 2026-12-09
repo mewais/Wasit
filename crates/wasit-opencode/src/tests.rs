@@ -2080,8 +2080,16 @@ fn a_subagents_user_message_carries_its_message_id() {
     p.on_line(
         r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_t","title":"task","status":"pending"}}}"#,
     );
-    p.on_line(
-        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_t","status":"in_progress","rawInput":{"description":"probe","subagent_type":"explore"}}}}"#,
+    let started = p
+        .on_line(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_t","status":"in_progress","rawInput":{"description":"probe","subagent_type":"explore"},"rawOutput":{"metadata":{"sessionId":"ses_c"}}}}}"#,
+        )
+        .events;
+    assert!(
+        started
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TaskStarted { task_id, .. } if task_id == "ses_c")),
+        "{started:?}"
     );
     let ev = p
         .on_line(
@@ -2182,8 +2190,49 @@ fn no_turn_usage_cost_before_kilo_reports() {
     let (usage, turn_usage) = finished(&mut p, 1, "a", &prompt_tokens_result(5, 1, 0));
 
     assert_eq!(usage, Usage::default());
-    assert_eq!(turn_tokens(&turn_usage), Some((5, 1, 0, 0)));
-    assert!(turn_usage.as_ref().is_some_and(|u| close(u.cost_usd, 0.0)));
+    assert_eq!(turn_usage, None);
+}
+
+#[test]
+fn unknown_cost_emits_no_turn_usage_nonbridged() {
+    let mut p = loading(SpawnSpec::default());
+    p.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_old","configOptions":[]}}"#);
+    let (usage, turn_usage) = finished(&mut p, 1, "a", &prompt_tokens_result(5, 1, 0));
+
+    assert_eq!(usage, Usage::default(), "{usage:?}");
+    assert_eq!(turn_usage, None);
+}
+
+#[test]
+fn unknown_cost_emits_no_turn_usage_bridged() {
+    let mut p = loaded_bridged();
+    let (usage, turn_usage) = finished(&mut p, 1, "a", &prompt_tokens_result(5, 1, 0));
+
+    assert_eq!(usage, Usage::default());
+    assert_eq!(turn_usage, None);
+}
+
+#[test]
+fn unknown_cost_turncompleted_is_json_serializable() {
+    let mut p = loaded_bridged();
+    let step = sent(p.encode(InputId(1), Command::prompt("a")));
+    let id = w(&step)[0]["id"].clone();
+
+    let events = p
+        .on_line(&prompt_tokens_result(5, 1, 0).replace("ID", &id.to_string()))
+        .events;
+
+    let turn = events.iter().find_map(|e| match e {
+        AgentEvent::TurnCompleted {
+            usage, turn_usage, ..
+        } => Some((usage.clone(), turn_usage.clone(), e)),
+        _ => None,
+    });
+    let (usage, turn_usage, event) = turn.expect("turn completed");
+
+    assert_eq!(usage, Usage::default());
+    assert_eq!(turn_usage, None);
+    serde_json::to_value(event).expect("event must serialize without NaN");
 }
 
 /// A turn's tokens are Kilo's prompt-result `usage` for that turn, exactly, and not a running
@@ -2212,7 +2261,7 @@ fn cumulative_tokens_never_summed_across_processes() {
 
     let mut p = loaded_bridged();
     let (before, t2) = finished(&mut p, 2, "b", &prompt_tokens_result(20, 3, 7));
-    assert_eq!(turn_tokens(&t2), Some((20, 3, 7, 0)));
+    assert_eq!(t2, None);
     assert_ne!(
         before.input_tokens, 30,
         "first process's input must not be carried"

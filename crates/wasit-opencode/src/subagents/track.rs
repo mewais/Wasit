@@ -129,7 +129,7 @@ impl Effects {
 }
 
 /// The subagents of one owner session.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Tasks {
     parent: Option<String>,
     children: Vec<Child>,
@@ -145,12 +145,36 @@ pub(crate) struct Tasks {
     job_status: HashMap<String, String>,
     /// Permission requests raised from the bridge and not yet answered: (request id, child id).
     open_gates: Vec<(String, String)>,
+    /// Whether to pair tasks and children by arrival order when no child id is given.
+    fifo_pairing: bool,
+}
+
+impl Default for Tasks {
+    fn default() -> Self {
+        Tasks {
+            parent: None,
+            children: Vec::new(),
+            unpaired_children: VecDeque::new(),
+            unpaired_calls: VecDeque::new(),
+            pending_calls: HashMap::new(),
+            call_for_child: HashMap::new(),
+            job_status: HashMap::new(),
+            open_gates: Vec::new(),
+            fifo_pairing: true,
+        }
+    }
 }
 
 impl Tasks {
     /// The owner session the children belong to (known once it is open).
     pub fn set_parent(&mut self, session: &str) {
         self.parent = Some(session.to_string());
+    }
+
+    /// Pairing by FIFO is a fallback for flavors that never send child ids. With the bridge
+    /// (Kilo) the ids arrive: avoid FIFO pairing to keep calls matched to their own children.
+    pub fn disable_fifo_pairing(&mut self) {
+        self.fifo_pairing = false;
     }
 
     pub fn is_child(&self, session: &str) -> bool {
@@ -264,7 +288,7 @@ impl Tasks {
                 .or_insert_with(|| {
                     if let Some(child) = &child {
                         self.call_for_child.insert(child.clone(), call_id.clone());
-                    } else {
+                    } else if self.fifo_pairing {
                         self.unpaired_calls.push_back(call_id.clone());
                     }
                     PendingCall {
@@ -317,10 +341,12 @@ impl Tasks {
                 self.drop_unpaired_child(&child);
                 return self.pair(&child, pending.call);
             }
-        } else if let Some(child) = self.unpaired_children.pop_front() {
-            self.drop_unpaired_call(&call_id);
-            let pending = self.pending_calls.remove(&call_id).unwrap();
-            return self.pair(&child, pending.call);
+        } else if self.fifo_pairing {
+            if let Some(child) = self.unpaired_children.pop_front() {
+                self.drop_unpaired_call(&call_id);
+                let pending = self.pending_calls.remove(&call_id).unwrap();
+                return self.pair(&child, pending.call);
+            }
         }
 
         Vec::new()
@@ -501,10 +527,15 @@ impl Tasks {
             } else {
                 Vec::new()
             }
-        } else if let Some(call_id) = self.unpaired_calls.pop_front() {
-            if let Some(pending) = self.pending_calls.remove(&call_id) {
-                self.pair(&session, pending.call)
+        } else if self.fifo_pairing {
+            if let Some(call_id) = self.unpaired_calls.pop_front() {
+                if let Some(pending) = self.pending_calls.remove(&call_id) {
+                    self.pair(&session, pending.call)
+                } else {
+                    Vec::new()
+                }
             } else {
+                self.unpaired_children.push_back(session.clone());
                 Vec::new()
             }
         } else {
@@ -772,6 +803,55 @@ mod tests {
         assert!(matches!(&first[0], AgentEvent::TaskStarted{ task_id, .. } if task_id == "ses_a"));
         assert!(matches!(&second[0], AgentEvent::TaskStarted{ task_id, .. } if task_id == "ses_b"));
         assert!(t.task_call("call_1", "same", true, None, None).is_empty());
+    }
+
+    #[test]
+    fn no_fifo_mispair_in_kilo_mode() {
+        let mut t = Tasks::default();
+        t.disable_fifo_pairing();
+        t.set_parent("ses_owner");
+
+        // A call with no child id must not grab the first created child when fifo pairing is off.
+        assert!(t
+            .task_call("call_a", "probe A", true, None, None)
+            .is_empty());
+        let fx = t.note(created("ses_child_b", "ses_owner"));
+        assert!(fx.events.is_empty(), "child must not be paired by fifo");
+
+        // The right call, with the child id, pairs correctly; the earlier call stays unpaired.
+        let ev = t.task_call("call_b", "probe B", true, None, Some("ses_child_b"));
+        assert!(matches!(
+            &ev[0],
+            AgentEvent::TaskStarted { task_id, call_id: Some(c), .. }
+                if task_id == "ses_child_b" && c == "call_b"
+        ));
+        t.note(created("ses_child_a", "ses_owner"));
+        let late = t.task_call("call_a", "probe A", true, None, Some("ses_child_a"));
+        assert!(late.iter().any(
+            |e| matches!(e, AgentEvent::TaskStarted { task_id, .. } if task_id == "ses_child_a")
+        ));
+    }
+
+    #[test]
+    fn late_child_id_corrects_pairing_or_holds() {
+        let mut t = Tasks::default();
+        t.disable_fifo_pairing();
+        t.set_parent("ses_owner");
+
+        // Call arrives first without a child id.
+        assert!(t.task_call("call_1", "probe", false, None, None).is_empty());
+
+        // Child is created but stays unpaired while the call lacks an id.
+        let fx = t.note(created("ses_child", "ses_owner"));
+        assert!(fx.events.is_empty());
+
+        // The same call later carries its child id: it pairs then.
+        let ev = t.task_call("call_1", "probe", false, None, Some("ses_child"));
+        assert!(matches!(
+            &ev[0],
+            AgentEvent::TaskStarted { task_id, call_id: Some(c), .. }
+                if task_id == "ses_child" && c == "call_1"
+        ));
     }
 
     #[test]

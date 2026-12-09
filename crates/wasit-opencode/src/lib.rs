@@ -658,9 +658,15 @@ pub fn mcp_json(servers: &[McpServerConfig]) -> Value {
             }
         };
         if s.waits_for_user {
-            v.as_object_mut()
-                .expect("mcp entry must be an object")
-                .insert("timeout".into(), WAIT_FOREVER_MS.into());
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("timeout".into(), WAIT_FOREVER_MS.into());
+            } else {
+                map.insert(
+                    s.name.clone(),
+                    json!({"error": "mcp entry was not an object"}),
+                );
+                continue;
+            }
         }
         map.insert(s.name.clone(), v);
     }

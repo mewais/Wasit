@@ -178,9 +178,13 @@ impl AcpProtocol {
     }
 
     fn build(client_name: &'static str, bridged: bool) -> Self {
+        let mut tasks = Tasks::default();
+        if bridged {
+            tasks.disable_fifo_pairing();
+        }
         AcpProtocol {
             bridged,
-            tasks: Tasks::default(),
+            tasks,
             driver_turn: false,
             turn_interrupted: false,
             client_name,
@@ -383,10 +387,10 @@ impl AcpProtocol {
         } else {
             // A new session has spent nothing yet; a loaded one's cost is not known from here.
             self.cost_base = Some(0.0);
+            self.session_cost = Some(0.0);
         }
         self.session_usage = None;
         self.turn_usage_base = None;
-        self.session_cost = None;
         self.session_tokens = Usage::default();
         self.loading = false;
         if let Some(id) = opt_s(result, "sessionId") {
@@ -851,18 +855,21 @@ impl AcpProtocol {
                 cache_creation_tokens: u(tokens, "cachedWriteTokens"),
                 cost_usd: 0.0,
             });
-            // Cost not reported at all means no cost was spent: 0.0, as `Usage` documents.
             let turn_cost = match (self.cost_base, self.session_cost) {
                 (Some(base), Some(now)) => (now >= base).then_some(now - base),
-                (Some(_), None) | (None, None) => Some(0.0),
-                (None, Some(_)) => None,
+                _ => None,
             };
-            if let Some(p) = &prompt {
-                self.session_tokens.input_tokens += p.input_tokens;
-                self.session_tokens.output_tokens += p.output_tokens;
-                self.session_tokens.cache_read_tokens += p.cache_read_tokens;
-                self.session_tokens.cache_creation_tokens += p.cache_creation_tokens;
+
+            let cost_known = self.session_cost.is_some();
+            if cost_known {
+                if let Some(p) = &prompt {
+                    self.session_tokens.input_tokens += p.input_tokens;
+                    self.session_tokens.output_tokens += p.output_tokens;
+                    self.session_tokens.cache_read_tokens += p.cache_read_tokens;
+                    self.session_tokens.cache_creation_tokens += p.cache_creation_tokens;
+                }
             }
+
             let turn = match (prompt, turn_cost) {
                 (Some(p), Some(cost)) => Some(Usage {
                     cost_usd: cost,
@@ -870,13 +877,20 @@ impl AcpProtocol {
                 }),
                 _ => None,
             };
+
             if self.session_cost.is_some() {
                 self.cost_base = self.session_cost;
             }
-            let cumulative = Usage {
-                cost_usd: self.session_cost.unwrap_or(0.0),
-                ..self.session_tokens.clone()
+
+            let cumulative = if cost_known {
+                Usage {
+                    cost_usd: self.session_cost.unwrap_or(0.0),
+                    ..self.session_tokens.clone()
+                }
+            } else {
+                Usage::default()
             };
+
             return (cumulative, turn);
         }
 
@@ -888,16 +902,9 @@ impl AcpProtocol {
             cost_usd: 0.0,
         });
         let Some(cumulative) = self.session_usage.clone() else {
-            // No cumulative figure from Kilo yet: do not emit a cumulative usage (so the runtime
-            // keeps its snapshot), but still surface the turn's own tokens if Kilo returned them.
+            // No cumulative figure from Kilo yet: keep turn usage unknown and avoid a synthetic $0.
             self.turn_usage_base = None;
-            return (
-                Usage::default(),
-                turn_usage_from_result.map(|mut u| {
-                    u.cost_usd = 0.0;
-                    u
-                }),
-            );
+            return (Usage::default(), None);
         };
 
         let turn_cost = self
@@ -960,28 +967,16 @@ impl AcpProtocol {
             .unwrap_or(false)
     }
 
-    fn task_child_session(&self, update: &Value, content: &[Value]) -> Option<String> {
+    fn task_child_session(&self, update: &Value, _content: &[Value]) -> Option<String> {
+        // Recorded Kilo bridge traffic (7.8.8, 7.8.27) always carries the child id in
+        // `rawOutput.metadata.sessionId`; string matching on the output text is not needed and
+        // risks false positives.
         update
             .get("rawOutput")
             .and_then(|r| r.get("metadata"))
             .and_then(|m| m.get("sessionId"))
             .and_then(Value::as_str)
             .map(str::to_string)
-            .or_else(|| {
-                update
-                    .get("rawOutput")
-                    .and_then(|r| r.get("output"))
-                    .and_then(Value::as_str)
-                    .and_then(Self::task_id_in_text)
-            })
-            .or_else(|| {
-                content.iter().find_map(|c| {
-                    c.get("content")
-                        .and_then(|c| c.get("text"))
-                        .and_then(Value::as_str)
-                        .and_then(Self::task_id_in_text)
-                })
-            })
     }
 
     fn on_request(&mut self, id: Value, method: String, params: Value) -> Step {
@@ -1342,8 +1337,11 @@ impl AcpProtocol {
             "tool_call_update" => self.on_tool_update(update),
             "usage_update" => {
                 let reported = reported_usage(update);
-                if let Some(usage) = reported.clone() {
-                    self.session_usage = Some(usage);
+                if let Some(cost_only) = reported.clone() {
+                    match &mut self.session_usage {
+                        Some(u) => u.cost_usd = cost_only.cost_usd,
+                        None => self.session_usage = Some(cost_only),
+                    }
                 }
                 if !self.bridged {
                     if let Some(cost) = reported_cost(update) {
@@ -1651,14 +1649,6 @@ impl AcpProtocol {
             .unwrap_or_default()
     }
 
-    fn task_id_in_text(text: &str) -> Option<String> {
-        let marker = "<task id=\"";
-        let start = text.find(marker)? + marker.len();
-        let rest = &text[start..];
-        let end = rest.find('"')?;
-        Some(rest[..end].to_string())
-    }
-
     /// The [`ToolKind`] of a call. `tool` is the call's identity: the tool name OpenCode/Kilo
     /// give as the title of the call's first `tool_call` (recorded in `self.tools`), never a
     /// later title, which is display text. ACP's `kind` cannot tell a question or a task apart
@@ -1783,7 +1773,8 @@ fn reported_cost(update: &Value) -> Option<f64> {
 }
 
 /// Kilo's cumulative usage figure from `usage_update`: `used/size` is the live context fill and
-/// does not carry token counts for the turn or the session. Cost is cumulative USD when present.
+/// does not carry token counts for the turn or the session (Kilo does not report cumulative
+/// tokens). Cost is cumulative USD when present; token fields stay at their last reported values.
 fn reported_usage(update: &Value) -> Option<Usage> {
     let cost = reported_cost(update);
 
