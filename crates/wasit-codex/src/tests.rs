@@ -1,9 +1,10 @@
 use super::*;
+use crate::protocol::{CHILD_OVERFLOW_NOTICE, CHILD_PENDING_MAX};
 use serde_json::json;
 use wasit_core::{
     AgentEvent, Command, CompactionInfo, ContentPart, DriverError, Encoded, EndReason,
-    GateDecision, GateRequest, InputDropReason, InputId, QuestionAnswer, ResumeMode, RunShellMode,
-    SkillRef, SlashCommandInfo, Step, ToolKind, Usage,
+    GateDecision, GateOwner, GateRequest, InputDropReason, InputId, QuestionAnswer, ResumeMode,
+    RunShellMode, SkillRef, SlashCommandInfo, Step, ToolKind, Usage,
 };
 
 fn w(step: &Step) -> Vec<Value> {
@@ -2184,4 +2185,221 @@ fn patch_approval_gate_carries_kind() {
         GateRequest::Permission { kind, .. } => assert_eq!(*kind, Some(ToolKind::Edit)),
         other => panic!("expected Permission gate, got {other:?}"),
     }
+}
+
+// ── multi-agent: notifications of spawned child threads ─────────────────────
+//
+// Codex attaches every connection to each thread it creates, spawned helper agents included, so
+// a child thread's `turn/*` and `item/*` notifications arrive on this connection carrying the
+// child's `threadId`. These tests interleave them with the main thread's.
+
+/// Main thread `t1` running turn `u_main`, with a `spawnAgent` collab call `collab_1` that spawned
+/// child thread `c1`, whose turn `u_child` has started.
+fn main_turn_with_child() -> CodexProtocol {
+    let mut p = ready();
+    sent(p.encode(InputId(201), Command::prompt("go")));
+    p.on_line(r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u_main"}}}"#);
+    p.on_line(r#"{"method":"item/started","params":{"threadId":"t1","turnId":"u_main","item":{"type":"collabAgentToolCall","id":"collab_1","tool":"spawnAgent","status":"inProgress","senderThreadId":"t1","receiverThreadIds":[],"prompt":"help"}}}"#);
+    p.on_line(r#"{"method":"item/completed","params":{"threadId":"t1","turnId":"u_main","item":{"type":"collabAgentToolCall","id":"collab_1","tool":"spawnAgent","status":"completed","senderThreadId":"t1","receiverThreadIds":["c1"],"prompt":"help"}}}"#);
+    let ev = p
+        .on_line(r#"{"method":"turn/started","params":{"threadId":"c1","turn":{"id":"u_child"}}}"#)
+        .events;
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, AgentEvent::TurnStarted { .. })),
+        "a child's turn is not the session's: {ev:?}"
+    );
+    p
+}
+
+fn scope_of(e: &AgentEvent) -> Option<&str> {
+    match e {
+        AgentEvent::Scoped { scope, .. } => Some(scope.call_id.as_str()),
+        _ => None,
+    }
+}
+
+#[test]
+fn child_turn_started_does_not_replace_active_turn() {
+    let mut p = main_turn_with_child();
+    let lines = w(&sent(p.encode(InputId(202), Command::Interrupt)));
+    let interrupt = lines
+        .iter()
+        .find(|l| l["method"] == "turn/interrupt")
+        .expect("interrupt written");
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId":"t1","turnId":"u_main"})
+    );
+}
+
+#[test]
+fn steer_and_interrupt_use_main_turn_id_while_child_runs() {
+    let mut p = main_turn_with_child();
+    // Child activity in between must not move the main turn id either.
+    p.on_line(r#"{"method":"item/started","params":{"threadId":"c1","turnId":"u_child","item":{"type":"commandExecution","id":"cx_1","command":"ls"}}}"#);
+    let lines = w(&sent(p.encode(InputId(203), Command::prompt("more"))));
+    assert_eq!(lines[0]["method"], "turn/steer");
+    assert_eq!(lines[0]["params"]["threadId"], "t1");
+    assert_eq!(lines[0]["params"]["expectedTurnId"], "u_main");
+    let lines = w(&sent(p.encode(InputId(204), Command::Interrupt)));
+    assert_eq!(lines[0]["method"], "turn/interrupt");
+    assert_eq!(
+        lines[0]["params"],
+        json!({"threadId":"t1","turnId":"u_main"})
+    );
+}
+
+#[test]
+fn child_turn_completed_does_not_end_main_turn() {
+    let mut p = main_turn_with_child();
+    let ev = p.on_line(r#"{"method":"turn/completed","params":{"threadId":"c1","turn":{"id":"u_child","status":"completed","items":[{"type":"agentMessage","text":"child done"}]}}}"#).events;
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, AgentEvent::TurnCompleted { .. })),
+        "a child's turn end is not the session's: {ev:?}"
+    );
+    assert_eq!(p.can_interrupt(), Some(true));
+    // The main turn is still the one a prompt joins.
+    let lines = w(&sent(p.encode(InputId(205), Command::prompt("still here"))));
+    assert_eq!(lines[0]["method"], "turn/steer");
+    assert_eq!(lines[0]["params"]["expectedTurnId"], "u_main");
+    // And the main turn's own end still ends it.
+    let ev = p.on_line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u_main","status":"completed","items":[]}}}"#).events;
+    assert!(ev
+        .iter()
+        .any(|e| matches!(e, AgentEvent::TurnCompleted { .. })));
+    assert_eq!(p.can_interrupt(), Some(false));
+}
+
+#[test]
+fn child_items_are_scoped_to_their_collab_call() {
+    let mut p = main_turn_with_child();
+    let mut ev = Vec::new();
+    ev.extend(p.on_line(r#"{"method":"item/started","params":{"threadId":"c1","turnId":"u_child","item":{"type":"commandExecution","id":"cx_1","command":"ls"}}}"#).events);
+    ev.extend(p.on_line(r#"{"method":"item/agentMessage/delta","params":{"threadId":"c1","turnId":"u_child","itemId":"m_c","delta":"child says"}}"#).events);
+    ev.extend(p.on_line(r#"{"method":"item/reasoning/textDelta","params":{"threadId":"c1","turnId":"u_child","itemId":"r_c","delta":"child thinks"}}"#).events);
+    ev.extend(p.on_line(r#"{"method":"item/completed","params":{"threadId":"c1","turnId":"u_child","item":{"type":"commandExecution","id":"cx_1","command":"ls","status":"completed","exitCode":0,"aggregatedOutput":"a"}}}"#).events);
+    assert_eq!(ev.len(), 4, "{ev:?}");
+    assert!(
+        ev.iter().all(|e| scope_of(e) == Some("collab_1")),
+        "every child event is scoped to the spawning call: {ev:?}"
+    );
+    let inner: Vec<&AgentEvent> = ev.iter().map(|e| e.unscoped().1).collect();
+    assert!(matches!(inner[0], AgentEvent::ToolCallStarted { call_id, .. } if call_id == "cx_1"));
+    assert!(matches!(inner[1], AgentEvent::AssistantDelta { text, .. } if text == "child says"));
+    assert!(matches!(inner[2], AgentEvent::ThinkingDelta { text, .. } if text == "child thinks"));
+    assert!(
+        matches!(inner[3], AgentEvent::ToolCallFinished { call_id, ok: true, .. } if call_id == "cx_1")
+    );
+    // The main thread's own items stay unscoped.
+    let ev = p.on_line(r#"{"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":"u_main","itemId":"m_1","delta":"main says"}}"#).events;
+    assert!(matches!(&ev[..], [AgentEvent::AssistantDelta { text, .. }] if text == "main says"));
+    // A thread no collab call names is never mixed into the main transcript.
+    let ev = p.on_line(r#"{"method":"item/agentMessage/delta","params":{"threadId":"stranger","turnId":"x","itemId":"m_s","delta":"who?"}}"#).events;
+    assert!(
+        !ev.iter()
+            .any(|e| matches!(e, AgentEvent::AssistantDelta { .. })),
+        "{ev:?}"
+    );
+}
+
+#[test]
+fn child_approval_raises_gate_owned_by_child() {
+    let mut p = main_turn_with_child();
+    let ev = p.on_line(r#"{"method":"item/commandExecution/requestApproval","id":42,"params":{"threadId":"c1","turnId":"u_child","itemId":"cx_2","command":"rm x","cwd":"/c"}}"#).events;
+    let gate = ev
+        .iter()
+        .find_map(|e| match e.unscoped().1 {
+            AgentEvent::GateRequested { gate } => Some(gate),
+            _ => None,
+        })
+        .expect("gate raised");
+    assert_eq!(
+        gate.owner(),
+        &GateOwner::session("c1", Some("collab_1".into()))
+    );
+    // The main turn ending does not take the child's gate with it.
+    let ev = p.on_line(r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u_main","status":"completed","items":[]}}}"#).events;
+    assert!(
+        !ev.iter().any(
+            |e| matches!(e, AgentEvent::GateResolved { request_id, .. } if request_id == "cx_2")
+        ),
+        "{ev:?}"
+    );
+    // The answer goes to the child's request id.
+    let lines = w(&sent(p.encode(
+        InputId(206),
+        Command::AnswerGate {
+            request_id: "cx_2".into(),
+            decision: GateDecision::choose("accept"),
+        },
+    )));
+    assert_eq!(
+        lines[0],
+        json!({"jsonrpc":"2.0","id":42,"result":{"decision":"accept"}})
+    );
+}
+
+#[test]
+fn interrupt_leaves_child_gates_pending() {
+    let mut p = main_turn_with_child();
+    p.on_line(r#"{"method":"item/commandExecution/requestApproval","id":42,"params":{"threadId":"c1","turnId":"u_child","itemId":"cx_2","command":"rm x","cwd":"/c"}}"#);
+    p.on_line(r#"{"method":"item/commandExecution/requestApproval","id":43,"params":{"threadId":"t1","turnId":"u_main","itemId":"m_2","command":"rm y","cwd":"/c"}}"#);
+    let step = sent(p.encode(InputId(207), Command::Interrupt));
+    let lines = w(&step);
+    // The main gate is declined, the child's is not answered.
+    assert_eq!(
+        lines[0],
+        json!({"jsonrpc":"2.0","id":43,"result":{"decision":"decline"}})
+    );
+    assert!(lines.iter().all(|l| l["id"] != 42), "{lines:?}");
+    assert_eq!(lines[1]["method"], "turn/interrupt");
+    assert_eq!(
+        step.events,
+        vec![AgentEvent::GateResolved {
+            request_id: "m_2".into(),
+            reason: None,
+        }]
+    );
+    // The child's own turn end resolves its gate.
+    let ev = p.on_line(r#"{"method":"turn/completed","params":{"threadId":"c1","turn":{"id":"u_child","status":"interrupted","items":[]}}}"#).events;
+    assert_eq!(
+        ev,
+        vec![AgentEvent::GateResolved {
+            request_id: "cx_2".into(),
+            reason: None,
+        }]
+    );
+}
+
+#[test]
+fn overflow_emits_notice_once() {
+    let mut p = ready();
+    let delta = |n: usize| {
+        format!(
+            r#"{{"method":"item/agentMessage/delta","params":{{"threadId":"orphan","turnId":"u","itemId":"m","delta":"d{n}"}}}}"#
+        )
+    };
+    let mut notices = 0;
+    for n in 0..CHILD_PENDING_MAX + 10 {
+        let ev = p.on_line(&delta(n)).events;
+        for e in &ev {
+            match e {
+                AgentEvent::Notice { message } => {
+                    assert_eq!(n, CHILD_PENDING_MAX, "notice at the first lost event");
+                    assert_eq!(message, CHILD_OVERFLOW_NOTICE);
+                    notices += 1;
+                }
+                other => {
+                    panic!("held events are not shown before a call names the thread: {other:?}")
+                }
+            }
+        }
+    }
+    assert_eq!(notices, 1);
+    // Once named, the held events (and only those) come out scoped to the call.
+    let ev = p.on_line(r#"{"method":"item/completed","params":{"threadId":"t1","turnId":"u_main","item":{"type":"collabAgentToolCall","id":"collab_9","tool":"spawnAgent","status":"completed","senderThreadId":"t1","receiverThreadIds":["orphan"]}}}"#).events;
+    assert_eq!(ev.len(), CHILD_PENDING_MAX);
+    assert!(ev.iter().all(|e| scope_of(e) == Some("collab_9")));
 }

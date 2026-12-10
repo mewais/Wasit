@@ -54,7 +54,7 @@ use wasit_core::{
     AgentEvent, Attachment, Command, CompactionInfo, ContentPart, DriverError, Encoded, EndReason,
     GateChoice, GateChoiceKind, GateOwner, GateRequest, InputDropReason, InputId, MediaSource,
     ModelInfo, OutLine, PlanEntry, Protocol, QuestionAnswer, QuestionOption, QuestionPrompt,
-    ResumeMode, SessionMode, SlashCommandInfo, SpawnSpec, Step, ToolKind, Usage,
+    ResumeMode, Scope, SessionMode, SlashCommandInfo, SpawnSpec, Step, ToolKind, Usage,
 };
 
 /// `protocol_options` key holding skill roots (a JSON array of absolute
@@ -130,6 +130,34 @@ struct PendingGate {
     params: Value,
     /// Per choice id, the JSON-RPC result that answers the request with it.
     answers: Vec<(String, Value)>,
+    /// The spawned child thread that asked, `None` for the session's own thread: a child's gate
+    /// outlives the main turn and ends with the child's turn instead.
+    child: Option<String>,
+}
+
+/// Most events of an unattributed child thread kept until a collab call names it. The bound is for
+/// memory: a child no collab call ever names (e.g. a helper spawned in an earlier process, or one
+/// whose spawn item never completes) would otherwise grow its hold without limit. Past it the
+/// rest is dropped, and said once ([`CHILD_OVERFLOW_NOTICE`]).
+pub(crate) const CHILD_PENDING_MAX: usize = 512;
+
+/// Said once per child thread when its held events pass [`CHILD_PENDING_MAX`].
+pub(crate) const CHILD_OVERFLOW_NOTICE: &str = "a helper agent's early output was not shown";
+
+/// A helper agent's thread spawned by codex multi-agent (`collabAgentToolCall`). Codex attaches
+/// every connection to each thread it creates, so the child's notifications arrive here with the
+/// child's `threadId`; they belong to the call that spawned it, never to the session's turn.
+#[derive(Debug, Default)]
+struct ChildThread {
+    /// The collab call whose `receiverThreadIds` first named this thread.
+    call_id: Option<String>,
+    /// The child's running tool calls: item id to tool name.
+    tools: HashMap<String, String>,
+    /// Events seen before any collab call named the thread (the child can start before the
+    /// spawning item completes with its `receiverThreadIds`); emitted scoped once it is named.
+    pending: Vec<AgentEvent>,
+    /// Events past [`CHILD_PENDING_MAX`] were dropped (and the notice given).
+    overflowed: bool,
 }
 
 /// The codex protocol state machine. Create with [`CodexProtocol::new`].
@@ -153,6 +181,8 @@ pub struct CodexProtocol {
     interrupt_wanted: bool,
     gates: Vec<PendingGate>,
     tools: HashMap<String, String>,
+    /// Spawned child threads by thread id.
+    children: HashMap<String, ChildThread>,
     total_usage: Usage,
     /// Whether a `thread/tokenUsage/updated` has been seen in this process.
     usage_known: bool,
@@ -204,6 +234,7 @@ impl CodexProtocol {
             interrupt_wanted: false,
             gates: Vec::new(),
             tools: HashMap::new(),
+            children: HashMap::new(),
             total_usage: Usage::default(),
             usage_known: false,
             usage_base: Some(Usage::default()),
@@ -221,6 +252,86 @@ impl CodexProtocol {
 
     fn thread(&self) -> String {
         self.thread_id.clone().unwrap_or_default()
+    }
+
+    /// The child thread a thread-scoped message is from: `None` for the session's own thread, and
+    /// for messages that name no thread (or come before the session's thread is known).
+    fn child_thread_of(&self, params: &Value) -> Option<String> {
+        let thread = opt_s(params, "threadId")?;
+        match &self.thread_id {
+            Some(main) if *main != thread => Some(thread),
+            _ => None,
+        }
+    }
+
+    /// Records the threads a collab call names as its children; returns the events those
+    /// threads had pending, now scoped to the call.
+    fn note_collab_children(&mut self, item: &Value) -> Vec<AgentEvent> {
+        if s(item, "type") != "collabAgentToolCall" {
+            return vec![];
+        }
+        let Some(call_id) = opt_s(item, "id") else {
+            return vec![];
+        };
+        let receivers: Vec<String> = item
+            .get("receiverThreadIds")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|t| t.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for thread in receivers {
+            if self.thread_id.as_deref() == Some(thread.as_str()) {
+                continue;
+            }
+            let child = self.children.entry(thread.clone()).or_default();
+            // The first call naming a child (its spawn) keeps it; later sends/waits do not move it.
+            if child.call_id.is_some() {
+                continue;
+            }
+            child.call_id = Some(call_id.clone());
+            let scope = Scope {
+                call_id: call_id.clone(),
+                agent_id: Some(thread),
+            };
+            out.extend(
+                std::mem::take(&mut child.pending)
+                    .into_iter()
+                    .map(|e| e.scoped(Some(scope.clone()))),
+            );
+        }
+        out
+    }
+
+    /// `evs` of child thread `thread`, scoped to its collab call; held back while no call names it.
+    fn scope_child(&mut self, thread: &str, evs: Vec<AgentEvent>) -> Vec<AgentEvent> {
+        let child = self.children.entry(thread.to_string()).or_default();
+        match &child.call_id {
+            Some(call_id) => {
+                let scope = Scope {
+                    call_id: call_id.clone(),
+                    agent_id: Some(thread.to_string()),
+                };
+                evs.into_iter()
+                    .map(|e| e.scoped(Some(scope.clone())))
+                    .collect()
+            }
+            None => {
+                let room = CHILD_PENDING_MAX.saturating_sub(child.pending.len());
+                let lost = evs.len() > room;
+                child.pending.extend(evs.into_iter().take(room));
+                if lost && !std::mem::replace(&mut child.overflowed, true) {
+                    // Unscoped: no call is known to attach it to.
+                    return vec![AgentEvent::Notice {
+                        message: CHILD_OVERFLOW_NOTICE.into(),
+                    }];
+                }
+                vec![]
+            }
+        }
     }
 
     // ── handshake ───────────────────────────────────────────────────────────
@@ -556,14 +667,22 @@ impl CodexProtocol {
 
     fn can_interrupt_now(&self) -> bool {
         !self.queue.is_empty()
-            || !self.gates.is_empty()
+            || self.gates.iter().any(|g| g.child.is_none())
             || self.active_turn.is_some()
             || self.turn_pending
     }
 
     fn interrupt(&mut self) -> Step {
         let mut step = events(self.drop_queued_prompts(InputDropReason::Interrupted));
-        for g in std::mem::take(&mut self.gates) {
+        // Only the session's own gates: `turn/interrupt` stops the main thread's turn alone
+        // (codex `Op::Interrupt` aborts the one session's active turn; spawned agents are
+        // interrupted only by the `interrupt_agent` collab tool). A child's gates stay pending
+        // until the child answers or its turn ends (`turn/completed` resolves them).
+        let (main, children): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gates)
+            .into_iter()
+            .partition(|g| g.child.is_none());
+        self.gates = children;
+        for g in main {
             step.write.push(rpc_result(&g.raw_id, interrupt_answer(&g)));
             step.events.push(AgentEvent::GateResolved {
                 request_id: g.routing_id,
@@ -836,13 +955,19 @@ impl CodexProtocol {
                 let routing_id = opt_s(&params, "approvalId")
                     .or_else(|| opt_s(&params, "itemId"))
                     .unwrap_or_else(|| format!("codex:{}", id_text(&id)));
-                let (gate, answers) = build_gate(&routing_id, &method, &params);
+                let (mut gate, answers) = build_gate(&routing_id, &method, &params);
+                let child = self.child_thread_of(&params);
+                if let Some(thread) = &child {
+                    let call_id = self.children.get(thread).and_then(|c| c.call_id.clone());
+                    set_gate_owner(&mut gate, GateOwner::session(thread.clone(), call_id));
+                }
                 self.gates.push(PendingGate {
                     routing_id,
                     raw_id: id,
                     method,
                     params,
                     answers,
+                    child,
                 });
                 events(vec![AgentEvent::GateRequested { gate }])
             }
@@ -864,7 +989,73 @@ impl CodexProtocol {
         }
     }
 
+    /// Routes a notification by its `threadId`: only the session's own thread drives the turn
+    /// state and the main transcript.
     fn on_notification(&mut self, method: &str, params: Value) -> Step {
+        match self.child_thread_of(&params) {
+            Some(thread) => self.on_child_notification(&thread, method, params),
+            None => self.on_main_notification(method, params),
+        }
+    }
+
+    /// A notification of a spawned child thread: its items and text go to the collab call that
+    /// spawned it; its turns, usage and settings are its own and change nothing of the session's.
+    fn on_child_notification(&mut self, thread: &str, method: &str, params: Value) -> Step {
+        let mut out = Vec::new();
+        let evs = match method {
+            "item/agentMessage/delta" => assistant_delta(&params).into_iter().collect(),
+            "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+                thinking_delta(&params).into_iter().collect()
+            }
+            "item/started" => {
+                let item = params.get("item").cloned().unwrap_or(Value::Null);
+                let started = opt_s(&item, "id").and_then(|id| {
+                    let start = tool_started(&item, &id)?;
+                    if let AgentEvent::ToolCallStarted { name, .. } = &start {
+                        let child = self.children.entry(thread.to_string()).or_default();
+                        child.tools.insert(id, name.clone());
+                    }
+                    Some(start)
+                });
+                out.extend(self.note_collab_children(&item));
+                started.into_iter().collect()
+            }
+            "item/completed" => {
+                let item = params.get("item").cloned().unwrap_or(Value::Null);
+                let finished = opt_s(&item, "id").and_then(|id| {
+                    let child = self.children.get_mut(thread)?;
+                    let name = child.tools.remove(&id)?;
+                    Some(tool_finished(&item, id, name))
+                });
+                out.extend(self.note_collab_children(&item));
+                finished.into_iter().collect()
+            }
+            "error" => vec![error_notice(&params)],
+            "serverRequest/resolved" => return self.on_main_notification(method, params),
+            "turn/completed" => {
+                // The child's turn ended: so did whatever it was asking.
+                if let Some(child) = self.children.get_mut(thread) {
+                    child.tools.clear();
+                }
+                let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gates)
+                    .into_iter()
+                    .partition(|g| g.child.as_deref() == Some(thread));
+                self.gates = kept;
+                out.extend(ended.into_iter().map(|g| AgentEvent::GateResolved {
+                    request_id: g.routing_id,
+                    reason: None,
+                }));
+                vec![]
+            }
+            _ => vec![],
+        };
+        let mut scoped = self.scope_child(thread, evs);
+        // The child's own event comes before the ones of the threads it just named.
+        scoped.append(&mut out);
+        events(scoped)
+    }
+
+    fn on_main_notification(&mut self, method: &str, params: Value) -> Step {
         match method {
             "turn/started" => {
                 let turn = params.get("turn").and_then(|t| opt_s(t, "id"));
@@ -892,25 +1083,9 @@ impl CodexProtocol {
                 step
             }
             "turn/completed" => self.on_turn_completed(&params),
-            "item/agentMessage/delta" => {
-                let delta = s(&params, "delta");
-                if delta.is_empty() {
-                    return Step::default();
-                }
-                events(vec![AgentEvent::AssistantDelta {
-                    text: delta.to_string(),
-                    message_id: opt_s(&params, "itemId"),
-                }])
-            }
+            "item/agentMessage/delta" => events(assistant_delta(&params).into_iter().collect()),
             "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
-                let delta = s(&params, "delta");
-                if delta.is_empty() {
-                    return Step::default();
-                }
-                events(vec![AgentEvent::ThinkingDelta {
-                    text: delta.to_string(),
-                    message_id: opt_s(&params, "itemId"),
-                }])
+                events(thinking_delta(&params).into_iter().collect())
             }
             "item/started" => events(self.on_item_started(&params)),
             "item/completed" => events(self.on_item_completed(&params)),
@@ -988,23 +1163,7 @@ impl CodexProtocol {
                 }
                 None => Step::default(),
             },
-            "error" => {
-                let msg = params
-                    .get("error")
-                    .and_then(|e| opt_s(e, "message"))
-                    .unwrap_or_else(|| "codex error".into());
-                let retry = params
-                    .get("willRetry")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                events(vec![AgentEvent::Notice {
-                    message: if retry {
-                        format!("{msg} (retrying)")
-                    } else {
-                        msg
-                    },
-                }])
-            }
+            "error" => events(vec![error_notice(&params)]),
             "warning" | "configWarning" | "deprecationNotice" | "guardianWarning" => {
                 events(vec![AgentEvent::Notice {
                     message: opt_s(&params, "message")
@@ -1073,7 +1232,12 @@ impl CodexProtocol {
         self.compact_requested = false;
         self.tools.clear();
         let mut step = Step::default();
-        for g in std::mem::take(&mut self.gates) {
+        // A child's gates are not this turn's: they end with the child's turn.
+        let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gates)
+            .into_iter()
+            .partition(|g| g.child.is_none());
+        self.gates = kept;
+        for g in ended {
             step.events.push(AgentEvent::GateResolved {
                 request_id: g.routing_id,
                 reason: None,
@@ -1105,7 +1269,9 @@ impl CodexProtocol {
         if let AgentEvent::ToolCallStarted { name, .. } = &start {
             self.tools.insert(id, name.clone());
         }
-        vec![start]
+        let mut out = vec![start];
+        out.extend(self.note_collab_children(&item));
+        out
     }
 
     fn on_item_completed(&mut self, params: &Value) -> Vec<AgentEvent> {
@@ -1128,9 +1294,59 @@ impl CodexProtocol {
             return vec![];
         };
         let Some(name) = self.tools.remove(&id) else {
-            return vec![];
+            return self.note_collab_children(&item);
         };
-        vec![tool_finished(&item, id, name)]
+        let mut out = vec![tool_finished(&item, id, name)];
+        out.extend(self.note_collab_children(&item));
+        out
+    }
+}
+
+/// `item/agentMessage/delta` as a reply delta (`None` when empty).
+fn assistant_delta(params: &Value) -> Option<AgentEvent> {
+    let delta = s(params, "delta");
+    (!delta.is_empty()).then(|| AgentEvent::AssistantDelta {
+        text: delta.to_string(),
+        message_id: opt_s(params, "itemId"),
+    })
+}
+
+/// A reasoning text or summary delta (`None` when empty).
+fn thinking_delta(params: &Value) -> Option<AgentEvent> {
+    let delta = s(params, "delta");
+    (!delta.is_empty()).then(|| AgentEvent::ThinkingDelta {
+        text: delta.to_string(),
+        message_id: opt_s(params, "itemId"),
+    })
+}
+
+/// The `error` notification as a notice.
+fn error_notice(params: &Value) -> AgentEvent {
+    let msg = params
+        .get("error")
+        .and_then(|e| opt_s(e, "message"))
+        .unwrap_or_else(|| "codex error".into());
+    let retry = params
+        .get("willRetry")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    AgentEvent::Notice {
+        message: if retry {
+            format!("{msg} (retrying)")
+        } else {
+            msg
+        },
+    }
+}
+
+/// Names `owner` as who raised `gate` (built as the session's own by [`build_gate`]).
+fn set_gate_owner(gate: &mut GateRequest, new: GateOwner) {
+    match gate {
+        GateRequest::Permission { owner, .. }
+        | GateRequest::Plan { owner, .. }
+        | GateRequest::Question { owner, .. }
+        | GateRequest::Handoff { owner, .. }
+        | GateRequest::Spawn { owner, .. } => *owner = new,
     }
 }
 
