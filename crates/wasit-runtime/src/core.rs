@@ -372,6 +372,8 @@ pub(crate) fn blank_snapshot(
         cursor: 0,
         loaded,
         earlier: EarlierHistory::default(),
+        placement: Default::default(),
+        node: None,
     };
     apply_conversation(&mut snap, desc, &meta.conversation);
     snap

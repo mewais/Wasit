@@ -229,7 +229,11 @@ impl Service for RuntimeService {
                     .map_err(|e| runtime_err(RuntimeError::UnknownDriver(e)))?;
                 ok(Ack {})
             }
-            methods::SESSIONS_LIST => ok(SessionList { sessions: m.list() }),
+            methods::SESSIONS_LIST => {
+                // The other nodes' sessions are scanned when the list is asked for.
+                m.refresh_foreign().await;
+                ok(SessionList { sessions: m.list() })
+            }
             methods::SESSIONS_CREATE => {
                 let r: CreateSession = params(p)?;
                 if let Some(env) = &self.env {

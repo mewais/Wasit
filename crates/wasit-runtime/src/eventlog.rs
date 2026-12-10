@@ -631,6 +631,52 @@ pub(crate) async fn sealed_snapshot(
     (seal.journal_len == journal_len).then_some(*seal.snapshot)
 }
 
+/// A page of another node's derived log, read without its writer lock and without creating,
+/// recovering or indexing anything there: the files are only opened for reading, and the complete
+/// records they hold are served (scanned, not through the scope index, which may be stale or
+/// absent here). `after` pages forward as [`LogView::page_forward`], else back as
+/// [`LogView::page`]. `None` when the log has no events file: nothing can be read, and none is
+/// built (only the owning node may write its session's directory). The epoch is the log's.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn foreign_page<T: Send + 'static>(
+    session_dir: &Path,
+    file: LogFile,
+    after: Option<u64>,
+    before: Option<u64>,
+    limit: usize,
+    max_bytes: u64,
+    pick: impl FnMut(SessionEvent) -> Option<T> + Send + 'static,
+) -> io::Result<Option<(Vec<T>, bool, Option<String>)>> {
+    let paths = Paths::new(session_dir);
+    if fs::metadata(&paths.events).await.is_err() {
+        return Ok(None);
+    }
+    let epoch = fs::read(&paths.meta)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Meta>(&b).ok())
+        .and_then(|m| m.epoch);
+    let path = match file {
+        LogFile::Events => paths.events,
+        LogFile::Earlier => paths.earlier,
+    };
+    let (items, more) = tokio::task::spawn_blocking(move || match after {
+        None => page_back_blocking(path, before, limit, max_bytes, pick),
+        Some(after) => {
+            let records = open_scan(
+                &path,
+                Scan::Forward {
+                    from: Some(after.saturating_add(1)),
+                },
+            )?;
+            page_forward_records(records, before, limit, max_bytes, pick)
+        }
+    })
+    .await
+    .map_err(io::Error::other)??;
+    Ok(Some((items, more, epoch)))
+}
+
 struct LogWriter {
     paths: Paths,
     meta: Meta,

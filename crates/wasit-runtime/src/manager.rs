@@ -142,6 +142,9 @@ struct Inner {
     restarts: tokio::sync::Mutex<()>,
     /// The conversation exports, by id (see [`crate::export`]).
     exports: Exports,
+    /// The other nodes' sessions on the shared home, as last scanned (see [`crate::foreign`]);
+    /// read-only, never in `sessions`.
+    foreign: Mutex<BTreeMap<SessionId, crate::foreign::Foreign>>,
 }
 
 impl Drop for Inner {
@@ -240,6 +243,13 @@ async fn run_recovery(
 
 fn lock(m: &Mutex<BTreeMap<SessionId, Entry>>) -> MutexGuard<'_, BTreeMap<SessionId, Entry>> {
     // Entries are replaced whole; a poisoned map is still consistent.
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_foreign(
+    m: &Mutex<BTreeMap<SessionId, crate::foreign::Foreign>>,
+) -> MutexGuard<'_, BTreeMap<SessionId, crate::foreign::Foreign>> {
+    // Replaced whole by each scan; a poisoned map is still consistent.
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -432,6 +442,7 @@ impl SessionManager {
                 recoveries: Mutex::new(BTreeMap::new()),
                 restarts: tokio::sync::Mutex::new(()),
                 exports: Exports::default(),
+                foreign: Mutex::new(BTreeMap::new()),
             }),
         })
     }
@@ -486,6 +497,9 @@ impl SessionManager {
         name: Option<String>,
         trace: Option<TraceId>,
     ) -> Result<CreateSessionReply, RuntimeError> {
+        if let Some(reason) = self.foreign_refusal(parent).await {
+            return Err(RuntimeError::InvalidState(reason));
+        }
         let (req, lineage) = {
             let map = lock(&self.inner.sessions);
             let e = map
@@ -964,21 +978,78 @@ impl SessionManager {
 
     // ── queries ─────────────────────────────────────────────────────────────
 
-    /// Every session's current snapshot, oldest first.
+    /// Every session's current snapshot, oldest first: this node's, then the other nodes'
+    /// as last scanned ([`Self::refresh_foreign`]).
     pub fn list(&self) -> Vec<SessionSnapshot> {
         let mut v: Vec<SessionSnapshot> = lock(&self.inner.sessions)
             .values()
             .map(|e| (**e.snapshot.borrow()).clone())
             .collect();
+        v.extend(
+            lock_foreign(&self.inner.foreign)
+                .values()
+                .map(|f| (*f.snapshot).clone()),
+        );
         v.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then(a.id.cmp(&b.id)));
         v
     }
 
     pub fn snapshot(&self, id: &SessionId) -> Result<SessionSnapshot, RuntimeError> {
-        lock(&self.inner.sessions)
+        if let Some(s) = lock(&self.inner.sessions)
             .get(id)
             .map(|e| (**e.snapshot.borrow()).clone())
+        {
+            return Ok(s);
+        }
+        lock_foreign(&self.inner.foreign)
+            .get(id)
+            .map(|f| (*f.snapshot).clone())
             .ok_or_else(|| RuntimeError::SessionNotFound(id.to_string()))
+    }
+
+    // ── foreign sessions ────────────────────────────────────────────────────
+
+    /// Scan the other nodes' session directories on the shared home (read-only, see
+    /// [`crate::foreign`]) and publish what changed to the host feed. Called on demand: by the
+    /// session list, a host-feed subscription, and a request naming a session not owned here.
+    pub async fn refresh_foreign(&self) {
+        let prev = lock_foreign(&self.inner.foreign).clone();
+        let weak = Arc::downgrade(&self.inner);
+        let is_local = move |id: &SessionId| {
+            weak.upgrade()
+                .is_some_and(|i| lock(&i.sessions).contains_key(id))
+        };
+        let now = crate::foreign::scan(&self.inner.cfg, &prev, is_local).await;
+        for (id, f) in &now {
+            if prev
+                .get(id)
+                .is_none_or(|p| !Arc::ptr_eq(&p.snapshot, &f.snapshot))
+            {
+                self.inner.feed.upsert(f.snapshot.clone());
+            }
+        }
+        for id in prev.keys().filter(|id| !now.contains_key(*id)) {
+            self.inner.feed.remove(id);
+        }
+        *lock_foreign(&self.inner.foreign) = now;
+    }
+
+    /// The foreign session `id`, when it is one and not a session of this node (scanning the
+    /// siblings first when it is neither known here nor as foreign).
+    async fn foreign(&self, id: &SessionId) -> Option<crate::foreign::Foreign> {
+        if lock(&self.inner.sessions).contains_key(id) {
+            return None;
+        }
+        if let Some(f) = lock_foreign(&self.inner.foreign).get(id) {
+            return Some(f.clone());
+        }
+        self.refresh_foreign().await;
+        lock_foreign(&self.inner.foreign).get(id).cloned()
+    }
+
+    /// Why an operation that acts on session `id` is refused here: it belongs to another node.
+    async fn foreign_refusal(&self, id: &SessionId) -> Option<String> {
+        self.foreign(id).await.map(|f| f.refusal())
     }
 
     /// The read roots of a session: its directory (blobs, attachments) and its cwd.
@@ -1110,6 +1181,11 @@ impl SessionManager {
 
     /// Subscribe to the session list (see [`crate::wire::HostEvent`]).
     pub fn subscribe_host(&self, from: Option<&str>) -> HostEventStream {
+        // The other nodes' sessions reach the subscriber as upserts once scanned.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let m = self.clone();
+            rt.spawn(async move { m.refresh_foreign().await });
+        }
         self.inner.feed.subscribe(from)
     }
 
@@ -1175,6 +1251,9 @@ impl SessionManager {
         id: &SessionId,
         make: impl FnOnce(oneshot::Sender<T>) -> Msg,
     ) -> Result<T, RuntimeError> {
+        if let Some(reason) = self.foreign_refusal(id).await {
+            return Err(RuntimeError::InvalidState(reason));
+        }
         let tx = self.mailbox(id).await?;
         let (rtx, rrx) = oneshot::channel();
         let t = &self.inner.cfg.timeouts;
@@ -1225,6 +1304,9 @@ impl SessionManager {
             diag::command_refused(id, &intent, &e);
             e
         };
+        if let Some(reason) = self.foreign_refusal(id).await {
+            return Err(refused(CommandError::Rejected { reason }));
+        }
         if let wasit_core::Command::Prompt { attachments, .. } = &mut command {
             if !attachments.is_empty() {
                 let (dir, input) = {
@@ -1368,6 +1450,9 @@ impl SessionManager {
 
     /// Stop the session (waiting, bounded, for the process to exit) and remove its directory.
     pub async fn delete(&self, id: &SessionId) -> Result<(), RuntimeError> {
+        if let Some(reason) = self.foreign_refusal(id).await {
+            return Err(RuntimeError::InvalidState(reason));
+        }
         let mut watch = self.watch(id)?;
         if watch.borrow().phase.is_live() {
             self.stop(id).await?;
@@ -1535,6 +1620,10 @@ impl SessionManager {
             LogFile::Events
         };
         let limit = limit.clamp(1, MAX_HISTORY_PAGE);
+        if let Some(f) = self.foreign(id).await {
+            let pick = move |e: SessionEvent| scope.admits(&e).then_some(e);
+            return foreign_history(id, &f, file, after, before, limit, max_bytes, pick).await;
+        }
         let key = crate::scope_index::key_of(&scope);
         let pick = move |e: SessionEvent| scope.admits(&e).then_some(e);
         let (events, has_more, epoch) = match after {
@@ -1896,5 +1985,43 @@ impl Entry {
     fn attach(&mut self, handle: ActorHandle) {
         self.actor = Some(handle);
         self.started.send_modify(|n| *n += 1);
+    }
+}
+
+/// A history page of another node's session, read-only from its derived log
+/// ([`crate::eventlog::foreign_page`]). Without one there is nothing to read here, and none is
+/// built: the error says so.
+#[allow(clippy::too_many_arguments)]
+async fn foreign_history(
+    id: &SessionId,
+    f: &crate::foreign::Foreign,
+    file: LogFile,
+    after: Option<u64>,
+    before: Option<u64>,
+    limit: usize,
+    max_bytes: Option<u32>,
+    pick: impl FnMut(SessionEvent) -> Option<SessionEvent> + Send + 'static,
+) -> Result<HistoryPage, RuntimeError> {
+    let page = crate::eventlog::foreign_page(
+        &f.dir,
+        file,
+        after,
+        before,
+        limit,
+        page_budget(max_bytes),
+        pick,
+    )
+    .await
+    .map_err(|e| io_err(&format!("read the event log of session {id}"), e))?;
+    match page {
+        Some((events, has_more, epoch)) => Ok(HistoryPage {
+            events,
+            has_more,
+            epoch,
+        }),
+        None => Err(RuntimeError::Io(format!(
+            "session {id} has no event log to read here ({}); it is built only on its own node",
+            f.refusal()
+        ))),
     }
 }

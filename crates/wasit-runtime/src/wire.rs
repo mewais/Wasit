@@ -629,6 +629,47 @@ pub struct SessionSnapshot {
     /// own conversation or resumed one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<ForkedFrom>,
+    /// Which node the session belongs to, as this daemon sees it ([`Placement`]); `local` for
+    /// the daemon's own sessions (omitted on the wire).
+    #[serde(default, skip_serializing_if = "Placement::is_local")]
+    pub placement: Placement,
+    /// The node a foreign session belongs to (`None` for a local one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<SessionNode>,
+}
+
+/// Where a session lives relative to the daemon that lists it. On a home directory shared by
+/// several nodes, a daemon also lists the sessions of its siblings (`machines/<key>/sessions`),
+/// read-only, from their durable files alone: it never asks their shims.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    /// This daemon's own session: every operation applies.
+    #[default]
+    Local,
+    /// Another node's session whose journal has no exit record: as far as anything here can
+    /// tell, it runs there (its `phase` is a placeholder). Only its history can be read here.
+    Elsewhere,
+    /// Another node's session whose journal ends with an exit record: it stopped there. Its
+    /// history can be read here; it cannot be continued from this node.
+    StoppedElsewhere,
+}
+
+impl Placement {
+    pub fn is_local(&self) -> bool {
+        *self == Placement::Local
+    }
+}
+
+/// The node a foreign session belongs to ([`SessionSnapshot::node`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SessionNode {
+    /// The node's machine key (its `machines/<key>` directory name).
+    pub key: String,
+    /// The node's host name, as its owner record names it (the key when there is none).
+    pub hostname: String,
 }
 
 /// The lineage of a forked session: the session it was forked from and the conversation it

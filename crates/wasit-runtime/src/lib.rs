@@ -32,6 +32,7 @@ pub mod environment;
 #[allow(dead_code)] // R2: event log not yet wired to actor/manager
 mod eventlog;
 mod export;
+mod foreign;
 mod history;
 mod host;
 mod host_shell;

@@ -1,0 +1,287 @@
+//! Foreign sessions: the sessions of the other nodes sharing this home directory.
+//!
+//! A daemon's data directory is `<home>/.marsad/machines/<key>`; its siblings
+//! (`machines/<other>/sessions/*`) belong to other nodes. They are listed so a user sees every
+//! session wherever it runs, but strictly read-only: nothing is ever created, written, locked or
+//! probed there (a sibling's `shim.lock` lives in that node's runtime directory, and an `flock`
+//! across NFS would say nothing true anyway). What a foreign session is comes from its durable
+//! files alone:
+//!
+//! * its journal ends with an `exited` record → it stopped there ([`Placement::StoppedElsewhere`]);
+//! * otherwise → as far as this node can tell, it runs there ([`Placement::Elsewhere`]). A node
+//!   that went down leaves its sessions so until its daemon starts again (design: errs toward
+//!   "still running there").
+//!
+//! Siblings are scanned on demand (a session list, a host-feed subscription, a request naming a
+//! session this daemon does not own), never by a timer. A directory watch would not help: inotify
+//! does not report another NFS client's writes.
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::config::RuntimeConfig;
+use crate::core::blank_snapshot;
+use crate::wire::{Phase, Placement, SessionId, SessionNode, SessionSnapshot};
+
+/// The directory that holds every node's data directory (`machines/<key>`).
+const MACHINES_DIR: &str = "machines";
+const JOURNAL: &str = "journal.ndjson";
+/// How much of a journal's end is read to find its last record: an `exited` record is far
+/// smaller, so a last line longer than this is not one.
+const TAIL: u64 = 64 * 1024;
+
+/// A session of another node, as last scanned.
+#[derive(Clone)]
+pub(crate) struct Foreign {
+    pub dir: PathBuf,
+    pub snapshot: Arc<SessionSnapshot>,
+    /// The journal length the snapshot was made at: an unchanged journal is not read again.
+    journal_len: u64,
+}
+
+impl Foreign {
+    /// Why an operation other than reading cannot be applied to this session here.
+    pub(crate) fn refusal(&self) -> String {
+        let host = self
+            .snapshot
+            .node
+            .as_ref()
+            .map_or("another node", |n| n.hostname.as_str());
+        match self.snapshot.placement {
+            Placement::StoppedElsewhere => {
+                format!("the session stopped on {host} — switch to that node to continue it")
+            }
+            _ => format!("the session runs on {host} — switch to that node"),
+        }
+    }
+}
+
+/// The sessions directories of this node's siblings, with their machine keys. Empty unless the
+/// data directory is laid out as `.../machines/<key>` (a standalone data directory has no
+/// siblings, and its parent is never scanned).
+fn sibling_roots(data_dir: &Path) -> Vec<(String, PathBuf)> {
+    let (Some(parent), Some(own)) = (data_dir.parent(), data_dir.file_name()) else {
+        return Vec::new();
+    };
+    if parent.file_name().and_then(|n| n.to_str()) != Some(MACHINES_DIR) {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    rd.filter_map(Result::ok)
+        .filter(|e| e.file_name() != own && e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let key = e.file_name().to_str()?.to_string();
+            Some((key, e.path().join("sessions")))
+        })
+        .collect()
+}
+
+/// What a scan learns of one session directory, from blocking reads.
+struct Found {
+    id: SessionId,
+    key: String,
+    dir: PathBuf,
+    journal_len: u64,
+}
+
+fn list_sessions(data_dir: &Path, is_local: &dyn Fn(&SessionId) -> bool) -> Vec<Found> {
+    let mut out = Vec::new();
+    for (key, sessions) in sibling_roots(data_dir) {
+        let Ok(rd) = std::fs::read_dir(&sessions) else {
+            continue;
+        };
+        for e in rd.filter_map(Result::ok) {
+            let Some(id) = e.file_name().to_str().and_then(SessionId::parse) else {
+                continue;
+            };
+            // The same id under this node's own directory is this node's session.
+            if is_local(&id) {
+                continue;
+            }
+            let dir = e.path();
+            let journal_len = std::fs::metadata(dir.join(JOURNAL)).map_or(0, |m| m.len());
+            out.push(Found {
+                id,
+                key: key.clone(),
+                dir,
+                journal_len,
+            });
+        }
+    }
+    out
+}
+
+/// The `data` of the journal's last record when that record is `exited`, else `None` (a torn
+/// last line is not a record).
+fn exit_record(journal: &Path) -> io::Result<Option<serde_json::Value>> {
+    let mut f = match std::fs::File::open(journal) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let len = f.metadata()?.len();
+    let start = len.saturating_sub(TAIL);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::new();
+    f.take(TAIL).read_to_end(&mut buf)?;
+    let Some(end) = buf.iter().rposition(|&b| b == b'\n') else {
+        return Ok(None);
+    };
+    let body = &buf[..end];
+    let line = match body.iter().rposition(|&b| b == b'\n') {
+        Some(p) => &body[p + 1..],
+        // The whole tail is one line: unless it starts the file it may be cut, and a line that
+        // long is not an exit record anyway.
+        None if start == 0 => body,
+        None => return Ok(None),
+    };
+    let Ok(rec) = serde_json::from_slice::<serde_json::Value>(line) else {
+        return Ok(None);
+    };
+    Ok((rec["kind"] == "exited").then(|| rec["data"].clone()))
+}
+
+/// The phase a stopped foreign session shows, from its exit record (as the adoption of a local
+/// one reads it).
+fn stopped_phase(data: &serde_json::Value) -> Phase {
+    let code = data["code"].as_i64().map(|c| c as i32);
+    if code == Some(0) || data.get("lost").is_some() {
+        return Phase::Exited { code };
+    }
+    Phase::Failed {
+        reason: match (code, data["signal"].as_i64()) {
+            (Some(c), _) => format!("the CLI exited with code {c}"),
+            (None, Some(s)) => format!("the CLI was killed by signal {s}"),
+            _ => "the CLI exited".into(),
+        },
+        stderr_tail: Vec::new(),
+    }
+}
+
+/// The snapshot of one foreign session, or `None` when it cannot be shown (no readable
+/// `session.json`, or a driver this runtime does not know).
+async fn describe(cfg: &RuntimeConfig, f: &Found) -> Option<SessionSnapshot> {
+    let file = crate::store::read(&f.dir).await.ok()?;
+    if file.id != f.id {
+        return None;
+    }
+    let desc = cfg.registry.get(&file.driver).ok()?;
+    let (exit, owner) = {
+        let dir = f.dir.clone();
+        tokio::task::spawn_blocking(move || {
+            (
+                exit_record(&dir.join(JOURNAL)).ok().flatten(),
+                crate::owner::read(&dir),
+            )
+        })
+        .await
+        .ok()?
+    };
+    let meta = file.meta();
+    let (mut snap, placement) = match exit {
+        Some(data) => {
+            // A log the owner sealed at this journal length holds the session's full snapshot.
+            let snap = match crate::eventlog::sealed_snapshot(&f.dir, f.journal_len).await {
+                Some(s) => s,
+                None => blank_snapshot(&meta, desc.as_ref(), stopped_phase(&data), true),
+            };
+            (snap, Placement::StoppedElsewhere)
+        }
+        // Its live state is known only to its node: the phase is a placeholder.
+        None => (
+            blank_snapshot(&meta, desc.as_ref(), Phase::Idle, true),
+            Placement::Elsewhere,
+        ),
+    };
+    snap.placement = placement;
+    snap.node = Some(SessionNode {
+        key: f.key.clone(),
+        hostname: owner.map_or_else(|| f.key.clone(), |o| o.hostname),
+    });
+    // Nothing that acts on the session applies here.
+    snap.pid = None;
+    snap.continuable = false;
+    snap.can_interrupt = false;
+    snap.pending_gates.clear();
+    Some(snap)
+}
+
+/// Scan the siblings: the foreign sessions now, reusing `prev`'s entries whose journal did not
+/// change. `is_local` names the ids this node owns (never listed as foreign).
+pub(crate) async fn scan(
+    cfg: &Arc<RuntimeConfig>,
+    prev: &BTreeMap<SessionId, Foreign>,
+    is_local: impl Fn(&SessionId) -> bool + Send + 'static,
+) -> BTreeMap<SessionId, Foreign> {
+    let data_dir = cfg.data_dir.clone();
+    let found = tokio::task::spawn_blocking(move || list_sessions(&data_dir, &is_local))
+        .await
+        .unwrap_or_default();
+    let mut out = BTreeMap::new();
+    for f in found {
+        if let Some(p) = prev.get(&f.id) {
+            if p.dir == f.dir && p.journal_len == f.journal_len {
+                out.insert(f.id.clone(), p.clone());
+                continue;
+            }
+        }
+        if let Some(snap) = describe(cfg, &f).await {
+            out.insert(
+                f.id.clone(),
+                Foreign {
+                    dir: f.dir,
+                    snapshot: Arc::new(snap),
+                    journal_len: f.journal_len,
+                },
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_last_exited_record_ends_the_session() {
+        let d = tempfile::tempdir().unwrap();
+        let j = d.path().join(JOURNAL);
+        assert_eq!(exit_record(&j).unwrap(), None);
+        std::fs::write(&j, "{\"seq\":1,\"kind\":\"spawned\",\"data\":{}}\n").unwrap();
+        assert_eq!(exit_record(&j).unwrap(), None);
+        std::fs::write(
+            &j,
+            "{\"seq\":1,\"kind\":\"spawned\",\"data\":{}}\n{\"seq\":2,\"kind\":\"exited\",\"data\":{\"code\":0}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            exit_record(&j).unwrap(),
+            Some(serde_json::json!({"code": 0}))
+        );
+        // Torn: the exit record is not complete yet.
+        std::fs::write(
+            &j,
+            "{\"seq\":1,\"kind\":\"spawned\",\"data\":{}}\n{\"seq\":2,\"kind\":\"exited\"",
+        )
+        .unwrap();
+        assert_eq!(exit_record(&j).unwrap(), None);
+    }
+
+    #[test]
+    fn siblings_only_under_a_machines_directory() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("a/sessions")).unwrap();
+        std::fs::create_dir_all(d.path().join("b/sessions")).unwrap();
+        assert!(sibling_roots(&d.path().join("a")).is_empty());
+        let m = d.path().join(MACHINES_DIR);
+        std::fs::create_dir_all(m.join("a/sessions")).unwrap();
+        std::fs::create_dir_all(m.join("b/sessions")).unwrap();
+        let roots = sibling_roots(&m.join("a"));
+        assert_eq!(roots, vec![("b".to_string(), m.join("b/sessions"))]);
+    }
+}
