@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use crate::config::RuntimeConfig;
 use crate::core::blank_snapshot;
-use crate::wire::{Phase, Placement, SessionId, SessionNode, SessionSnapshot};
+use crate::wire::{MovedTo, Phase, Placement, SessionId, SessionNode, SessionSnapshot};
 
 /// The directory that holds every node's data directory (`machines/<key>`).
 const MACHINES_DIR: &str = "machines";
@@ -39,11 +39,16 @@ pub(crate) struct Foreign {
     pub snapshot: Arc<SessionSnapshot>,
     /// The journal length the snapshot was made at: an unchanged journal is not read again.
     journal_len: u64,
+    /// The hand-over found at the scan (a claim, not a journal write, so checked on its own).
+    moved: Option<MovedTo>,
 }
 
 impl Foreign {
     /// Why an operation other than reading cannot be applied to this session here.
     pub(crate) fn refusal(&self) -> String {
+        if let Some(m) = &self.snapshot.moved_to {
+            return crate::claim::moved_refusal(m);
+        }
         let host = self
             .snapshot
             .node
@@ -86,6 +91,7 @@ struct Found {
     key: String,
     dir: PathBuf,
     journal_len: u64,
+    moved: Option<MovedTo>,
 }
 
 fn list_sessions(data_dir: &Path, is_local: &dyn Fn(&SessionId) -> bool) -> Vec<Found> {
@@ -104,11 +110,13 @@ fn list_sessions(data_dir: &Path, is_local: &dyn Fn(&SessionId) -> bool) -> Vec<
             }
             let dir = e.path();
             let journal_len = std::fs::metadata(dir.join(JOURNAL)).map_or(0, |m| m.len());
+            let moved = crate::claim::moved_to(&dir);
             out.push(Found {
                 id,
                 key: key.clone(),
                 dir,
                 journal_len,
+                moved,
             });
         }
     }
@@ -184,10 +192,16 @@ async fn describe(cfg: &RuntimeConfig, f: &Found) -> Option<SessionSnapshot> {
     let meta = file.meta();
     let (mut snap, placement) = match exit {
         Some(data) => {
-            // A log the owner sealed at this journal length holds the session's full snapshot.
+            // A log the owner sealed at this journal length holds the session's full snapshot,
+            // with the owner's verdict on whether it can be continued (a continue here hands it
+            // over, see `crate::claim`). Without one, nothing here can tell.
             let snap = match crate::eventlog::sealed_snapshot(&f.dir, f.journal_len).await {
                 Some(s) => s,
-                None => blank_snapshot(&meta, desc.as_ref(), stopped_phase(&data), true),
+                None => {
+                    let mut s = blank_snapshot(&meta, desc.as_ref(), stopped_phase(&data), true);
+                    s.continuable = false;
+                    s
+                }
             };
             (snap, Placement::StoppedElsewhere)
         }
@@ -198,13 +212,14 @@ async fn describe(cfg: &RuntimeConfig, f: &Found) -> Option<SessionSnapshot> {
         ),
     };
     snap.placement = placement;
+    snap.moved_to = f.moved.clone();
     snap.node = Some(SessionNode {
         key: f.key.clone(),
         hostname: owner.map_or_else(|| f.key.clone(), |o| o.hostname),
     });
-    // Nothing that acts on the session applies here.
+    // Nothing that acts on the session applies here but a continue of a stopped one.
     snap.pid = None;
-    snap.continuable = false;
+    snap.continuable &= snap.placement == Placement::StoppedElsewhere && f.moved.is_none();
     snap.can_interrupt = false;
     snap.pending_gates.clear();
     Some(snap)
@@ -224,7 +239,7 @@ pub(crate) async fn scan(
     let mut out = BTreeMap::new();
     for f in found {
         if let Some(p) = prev.get(&f.id) {
-            if p.dir == f.dir && p.journal_len == f.journal_len {
+            if p.dir == f.dir && p.journal_len == f.journal_len && p.moved == f.moved {
                 out.insert(f.id.clone(), p.clone());
                 continue;
             }
@@ -236,6 +251,7 @@ pub(crate) async fn scan(
                     dir: f.dir,
                     snapshot: Arc::new(snap),
                     journal_len: f.journal_len,
+                    moved: f.moved,
                 },
             );
         }

@@ -41,7 +41,10 @@ fn home() -> Home {
 }
 
 async fn manager_on(dir: &Path, key: &str) -> SessionManager {
-    let mut cfg = config(dir, timeouts());
+    manager_with(config(dir, timeouts()), key).await
+}
+
+async fn manager_with(mut cfg: wasit_runtime::RuntimeConfig, key: &str) -> SessionManager {
     cfg.node = Some(node(key));
     let m = SessionManager::new(cfg).await.unwrap();
     m.adopt_all().await.unwrap();
@@ -177,13 +180,15 @@ async fn sibling_dir_never_written() {
     }
 
     let a = manager_on(&h.a, "a").await;
+    // A continue of a stopped session is a hand-over: its one write is checked by
+    // `continue_stopped_foreign_session_moves_it`. Of a running one it is refused.
+    let _ = a.continue_session(&running).await;
     for id in [&stopped, &no_log, &running] {
         listed(&a, id).await;
         let _ = a.snapshot(id);
         let _ = a.history(id, None, 50).await;
         let _ = a.command(id, Command::prompt("hi")).await;
         let _ = a.command(id, Command::Interrupt).await;
-        let _ = a.continue_session(id).await;
         let _ = a.stop(id).await;
         let _ = a.rename(id, Some("x".into())).await;
         let _ = a.delete(id).await;
@@ -258,7 +263,7 @@ async fn commands_on_foreign_session_refused() {
     ));
     for r in [
         a.stop(&running).await,
-        a.continue_session(&stopped).await,
+        a.continue_session(&running).await.map(|_| ()),
         a.rename(&stopped, Some("x".into())).await,
         a.delete(&stopped).await,
     ] {
@@ -270,7 +275,7 @@ async fn commands_on_foreign_session_refused() {
             other => panic!("{other:?}"),
         }
     }
-    match a.continue_session(&stopped).await {
+    match a.rename(&stopped, Some("x".into())).await {
         Err(RuntimeError::InvalidState(reason)) => {
             assert!(reason.contains("stopped on host-b"), "{reason}")
         }
@@ -280,4 +285,306 @@ async fn commands_on_foreign_session_refused() {
     assert!(b.snapshot(&running).unwrap().phase.is_live());
     assert!(b.snapshot(&stopped).is_ok());
     b.delete(&running).await.unwrap();
+}
+
+/// A session of node B that stopped there and can be resumed (opencode resumes a conversation
+/// that was never prompted).
+async fn stopped_resumable(mgr: &SessionManager, dir: &Path) -> SessionId {
+    stopped_continuable(mgr, dir, "opencode").await
+}
+
+/// A session of `driver` that ran and stopped on the node of `mgr`, continuable there.
+async fn stopped_continuable(mgr: &SessionManager, dir: &Path, driver: &str) -> SessionId {
+    let id = mgr
+        .create(create(dir, driver, &Scenario::default()))
+        .await
+        .unwrap()
+        .id;
+    wait_phase(mgr, &id, "idle").await;
+    mgr.stop(&id).await.unwrap();
+    let s = wait_snapshot(mgr, &id, "exited", |s| !s.phase.is_live()).await;
+    assert!(s.continuable, "{:?}", s.not_continuable);
+    mgr.close_log(&id).await.unwrap();
+    id
+}
+
+/// The tests' fake agent keeps its conversations under each data directory; a real agent's
+/// storage is in the shared home. Copy B's to A, as node A would see it.
+fn share_agent_state(from: &Path, to: &Path) {
+    let (from, to) = (from.join("agent-state"), to.join("agent-state"));
+    if !from.exists() {
+        return; // the agent stored nothing
+    }
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        std::fs::create_dir_all(to.join(&rel)).unwrap();
+        for e in std::fs::read_dir(from.join(&rel)).unwrap() {
+            let e = e.unwrap();
+            let r = rel.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                stack.push(r);
+            } else {
+                std::fs::copy(e.path(), to.join(&r)).unwrap();
+            }
+        }
+    }
+}
+
+/// Every path under `root`, relative.
+fn paths(root: &Path) -> Vec<PathBuf> {
+    tree(root)
+        .into_keys()
+        .map(|p| p.strip_prefix(root).unwrap().to_path_buf())
+        .collect()
+}
+
+#[tokio::test]
+async fn continue_stopped_foreign_session_moves_it() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = stopped_resumable(&b, &h.b).await;
+    let native = b.snapshot(&id).unwrap().native_session_id.unwrap();
+    drop(b);
+    let old_dir = h.b.join("sessions").join(id.as_str());
+    // B's last writes finish on their own (see `sibling_dir_never_written`).
+    let mut before = tree(&old_dir);
+    for _ in 0..50 {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let now = tree(&old_dir);
+        if now == before {
+            break;
+        }
+        before = now;
+    }
+
+    share_agent_state(&h.b, &h.a);
+    let a = manager_on(&h.a, "a").await;
+    let reply = a.continue_session(&id).await.unwrap();
+    let moved = reply.moved_to.expect("continued as a new session here");
+    assert_eq!(moved.key, "a");
+    assert_eq!(moved.hostname, "host-a");
+    assert_ne!(moved.id, id);
+    // The new session is A's and resumes the same conversation.
+    assert!(h.a.join("sessions").join(moved.id.as_str()).is_dir());
+    let new = wait_phase(&a, &moved.id, "idle").await;
+    assert_eq!(new.placement, Placement::Local);
+    assert_eq!(new.native_session_id.as_deref(), Some(native.as_str()));
+
+    // The old session reads as a closed stub naming its successor.
+    let stub = listed(&a, &id).await;
+    assert_eq!(stub.moved_to.as_ref(), Some(&moved));
+    assert!(!stub.continuable);
+    assert_eq!(
+        serde_json::to_value(&stub).unwrap()["moved_to"]["hostname"],
+        "host-a"
+    );
+    match a.continue_session(&id).await {
+        Err(RuntimeError::InvalidState(reason)) => {
+            assert!(reason.contains("continued on host-a"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // The one write in B's directory: a single new file under claims/, the rest untouched.
+    let after = tree(&old_dir);
+    let new_paths: Vec<_> = after.keys().filter(|p| !before.contains_key(*p)).collect();
+    assert_eq!(new_paths.len(), 1, "{new_paths:?}");
+    assert_eq!(new_paths[0].parent().unwrap(), old_dir.join("claims"));
+    for (p, v) in &before {
+        if p == &old_dir.join("claims") {
+            continue; // the directory's own mtime changed with the new entry
+        }
+        assert!(after.get(p) == Some(v), "{} changed", p.display());
+    }
+    assert!(paths(&old_dir)
+        .iter()
+        .all(|p| !p.to_string_lossy().contains("tmp")));
+    a.delete(&moved.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_continue_after_handoff_refused_naming_successor() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = stopped_resumable(&b, &h.b).await;
+
+    share_agent_state(&h.b, &h.a);
+    let a = manager_on(&h.a, "a").await;
+    let moved = a.continue_session(&id).await.unwrap().moved_to.unwrap();
+
+    // B, the owner, still holds the session: its continue loses the claim.
+    match b.continue_session(&id).await {
+        Err(RuntimeError::InvalidState(reason)) => {
+            assert!(reason.contains("continued on host-a"), "{reason}");
+            assert!(reason.contains(moved.id.as_str()), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!b.snapshot(&id).unwrap().phase.is_live());
+    // B lists it as the stub.
+    b.refresh_foreign().await;
+    let stub = b.snapshot(&id).unwrap();
+    assert_eq!(stub.moved_to, Some(moved.clone()));
+    assert!(!stub.continuable);
+    a.delete(&moved.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn running_foreign_session_cannot_be_continued() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = idle_session(&b, &h.b).await;
+
+    let a = manager_on(&h.a, "a").await;
+    match a.continue_session(&id).await {
+        Err(RuntimeError::InvalidState(reason)) => {
+            assert!(reason.contains("runs on host-b"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!h
+        .b
+        .join("sessions")
+        .join(id.as_str())
+        .join("claims/2")
+        .exists());
+    assert!(a
+        .list()
+        .iter()
+        .all(|s| s.id == id || s.placement != Placement::Local));
+    b.delete(&id).await.unwrap();
+}
+
+fn claim_files(session: &Path) -> Vec<serde_json::Value> {
+    let mut names: Vec<u64> = std::fs::read_dir(session.join("claims"))
+        .unwrap()
+        .filter_map(|e| e.unwrap().file_name().to_str()?.parse().ok())
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|n| {
+            serde_json::from_slice(
+                &std::fs::read(session.join("claims").join(n.to_string())).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn failed_handover_launch_revokes_and_session_stays_continuable() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = stopped_resumable(&b, &h.b).await;
+    drop(b);
+    share_agent_state(&h.b, &h.a);
+    let old_dir = h.b.join("sessions").join(id.as_str());
+
+    // Node A's shim cannot be started: the new session's launch fails after the claim.
+    let mut cfg = config(&h.a, timeouts());
+    cfg.launcher = wasit_runtime::ShimLauncher::subcommand(h.a.join("no-such-hostd"), "shim");
+    let broken = manager_with(cfg, "a").await;
+    let err = broken.continue_session(&id).await.unwrap_err();
+    assert!(matches!(err, RuntimeError::Spawn(_)), "{err:?}");
+    let claims = claim_files(&old_dir);
+    assert_eq!(claims.len(), 3, "{claims:?}");
+    assert_eq!(claims[1]["moved_to"]["hostname"], "host-a");
+    let revoked = claims[2]["revoked"].as_str().unwrap();
+    assert!(
+        revoked.starts_with("continue on host-a failed: "),
+        "{revoked}"
+    );
+    assert_eq!(claims[2]["node"]["key"], "a");
+    // Nothing of the failed successor is left on A.
+    assert!(broken
+        .list()
+        .iter()
+        .all(|s| s.placement != Placement::Local));
+
+    // Still the stopped session it was: continuable, from any node.
+    let s = listed(&broken, &id).await;
+    assert_eq!(s.moved_to, None);
+    assert!(s.continuable, "{:?}", s.not_continuable);
+    drop(broken);
+    let a = manager_on(&h.a, "a").await;
+    let moved = a.continue_session(&id).await.unwrap().moved_to.unwrap();
+    assert_eq!(claim_files(&old_dir).len(), 4);
+    wait_phase(&a, &moved.id, "idle").await;
+    a.delete(&moved.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn handover_starts_a_never_stored_conversation_fresh_like_its_owner() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    // claude: the runtime chose the conversation's id; never prompted, the agent stored nothing.
+    let id = stopped_continuable(&b, &h.b, "claude").await;
+    let stopped = b.snapshot(&id).unwrap();
+    assert!(stopped.continue_starts_fresh);
+    let native = stopped.native_session_id.unwrap();
+    drop(b);
+    share_agent_state(&h.b, &h.a);
+
+    let a = manager_on(&h.a, "a").await;
+    let moved = a.continue_session(&id).await.unwrap().moved_to.unwrap();
+    let new = wait_phase(&a, &moved.id, "idle").await;
+    assert_eq!(new.native_session_id.as_deref(), Some(native.as_str()));
+    let argv = a
+        .history(&moved.id, None, 2000)
+        .await
+        .unwrap()
+        .events
+        .iter()
+        .find_map(|e| match &e.kind {
+            wasit_runtime::wire::SessionEventKind::Spawned { argv, .. } => Some(argv.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        argv.windows(2)
+            .any(|w| w[0] == "--session-id" && w[1] == native),
+        "{argv:?}"
+    );
+    assert!(!argv.contains(&"--resume".to_string()), "{argv:?}");
+    a.delete(&moved.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_snapshot_keeps_moved_to_after_actor_update() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = stopped_resumable(&b, &h.b).await;
+    share_agent_state(&h.b, &h.a);
+    let a = manager_on(&h.a, "a").await;
+    let moved = a.continue_session(&id).await.unwrap().moved_to.unwrap();
+
+    // The session's actor runs (a rename starts it): the refresh tells the actor.
+    b.rename(&id, Some("first".into())).await.unwrap();
+    b.refresh_foreign().await;
+    let s = wait_snapshot(&b, &id, "moved_to", |s| s.moved_to.is_some()).await;
+    assert_eq!(s.moved_to.as_ref(), Some(&moved));
+    assert!(!s.continuable);
+    // The actor publishes a new snapshot: the hand-over stays in it.
+    b.rename(&id, Some("renamed".into())).await.unwrap();
+    let s = wait_snapshot(&b, &id, "renamed", |s| {
+        s.display_name.as_deref() == Some("renamed")
+    })
+    .await;
+    assert_eq!(s.moved_to.as_ref(), Some(&moved));
+    assert!(!s.continuable);
+    assert_eq!(
+        s.not_continuable,
+        Some(wasit_runtime::wire::NotContinuable::ContinuedElsewhere)
+    );
+    // And across a restart of the owner's daemon.
+    drop(b);
+    let b = manager_on(&h.b, "b").await;
+    let s = wait_snapshot(&b, &id, "moved_to after restart", |s| {
+        s.moved_to.is_some() && s.loaded
+    })
+    .await;
+    assert_eq!(s.moved_to, Some(moved.clone()));
+    assert!(!s.continuable);
+    a.delete(&moved.id).await.unwrap();
 }

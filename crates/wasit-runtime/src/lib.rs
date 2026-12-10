@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 mod actor;
+mod claim;
 mod client;
 mod config;
 mod continuation;

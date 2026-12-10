@@ -351,6 +351,9 @@ pub enum NotContinuable {
     /// The agent reported a conversation id but has not saved the conversation (it saves it with
     /// its first turn), so there is nothing to resume and the id cannot be used to start again.
     NothingSaved,
+    /// Another node continued the session as a new session of its own
+    /// ([`SessionSnapshot::moved_to`]): this one is closed.
+    ContinuedElsewhere,
 }
 
 /// A command the user runs in their own terminal ([`SessionSnapshot::resume_command`]).
@@ -636,6 +639,15 @@ pub struct SessionSnapshot {
     /// The node a foreign session belongs to (`None` for a local one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<SessionNode>,
+    /// The session was continued on another node, as the session named here: it is closed for
+    /// good (it shows as "continued on <hostname>" and cannot be continued again anywhere).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<MovedTo>,
+    /// A continue starts the conversation afresh under `native_session_id` instead of resuming
+    /// it: the id was chosen for the agent, which never stored the conversation. What a node
+    /// continuing another node's session needs to start it the way its owner would.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continue_starts_fresh: bool,
 }
 
 /// Where a session lives relative to the daemon that lists it. On a home directory shared by
@@ -660,6 +672,28 @@ impl Placement {
     pub fn is_local(&self) -> bool {
         *self == Placement::Local
     }
+}
+
+/// Where a session was continued from another node ([`SessionSnapshot::moved_to`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MovedTo {
+    /// The machine key of the node that continued it.
+    pub key: String,
+    /// The successor session, in that node's directory.
+    pub id: SessionId,
+    /// That node's host name.
+    pub hostname: String,
+}
+
+/// The reply to `sessions.continue`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ContinueReply {
+    /// Set when the session was another node's and was continued here as a new session (the
+    /// old one is closed, see [`SessionSnapshot::moved_to`]); absent when it continued in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<MovedTo>,
 }
 
 /// The node a foreign session belongs to ([`SessionSnapshot::node`]).

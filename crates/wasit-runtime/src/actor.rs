@@ -85,6 +85,11 @@ pub(crate) enum Msg {
     Continue {
         reply: UnitReply,
     },
+    /// Another node continued the session (`Some`), or its hand-over was revoked (`None`), as
+    /// the session's claims say (see `crate::claim`).
+    Moved {
+        to: Option<crate::wire::MovedTo>,
+    },
     /// Set the user-given display name.
     Rename {
         name: Option<String>,
@@ -163,6 +168,8 @@ pub(crate) struct ActorInit {
     /// (`None` for a session adopted or restarted).
     pub start_trace: Option<TraceId>,
     pub event_log: Option<EventLog>,
+    /// The session's hand-over to another node, as its stored snapshot last showed it.
+    pub moved_to: Option<crate::wire::MovedTo>,
 }
 
 enum Op {
@@ -206,6 +213,8 @@ enum Source {
     Retry(String),
     /// A new process generation could not be spawned.
     SpawnFailed(String),
+    /// The new process generation was not started: its claim was refused (`crate::claim`).
+    Refused(crate::claim::Refusal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -437,11 +446,14 @@ impl Actor {
 
     pub(crate) fn new(init: ActorInit) -> Self {
         let meta = init.file.meta();
-        let core = Core::for_session(
+        let mut core = Core::for_session(
             init.desc.clone(),
             &meta,
             Some(init.cfg.mode_hints.get(&meta.driver)),
         );
+        if init.moved_to.is_some() {
+            core.set_moved(init.moved_to);
+        }
         let (file_tx, file_rx) = mpsc::unbounded_channel();
         let writer = tokio::spawn(persist(init.dir.clone(), init.file.clone(), file_rx));
         let source = adopt_source(init.dir.clone(), init.cfg.session_run_dir(&init.dir), 1);
@@ -606,6 +618,15 @@ impl Actor {
                 }
             }
             Source::SpawnFailed(reason) => self.fail_continue(RuntimeError::Spawn(reason)),
+            Source::Refused(refusal) => {
+                if refusal.moved_to.is_some() {
+                    self.set_moved(refusal.moved_to);
+                }
+                // The start unsealed the log before its claim was refused; nothing was appended
+                // since, so the log is sealed again as it was (foreign readers need the seal).
+                self.seal_log(self.core.last_seq());
+                self.fail_continue(RuntimeError::InvalidState(refusal.reason));
+            }
         }
     }
 
@@ -1324,6 +1345,7 @@ impl Actor {
                 }
             }
             Msg::Continue { reply } => self.continue_session(reply),
+            Msg::Moved { to } => self.set_moved(to),
             Msg::Rename { name, reply } => {
                 self.file.display_name = name.clone();
                 // The reply is sent by the writer once `session.json` holds the new name:
@@ -1334,6 +1356,16 @@ impl Actor {
                 self.publish_snapshot();
             }
         }
+    }
+
+    /// Keep what the claims say of a hand-over in the snapshot (see [`Msg::Moved`]).
+    fn set_moved(&mut self, to: Option<crate::wire::MovedTo>) {
+        if self.core.snapshot().moved_to == to {
+            return;
+        }
+        self.core.set_moved(to);
+        self.snapshot_dirty = true;
+        self.publish_snapshot();
     }
 
     /// Journal a stop of the running process; the reply comes when the core applies it.
@@ -1666,6 +1698,8 @@ impl Actor {
                 let _ = reply.send(Err(RuntimeError::Busy("session is loading".into())));
                 // requester may have given up
             }
+            // Re-sent by the manager's next refresh while the snapshot does not show it.
+            Msg::Moved { .. } => {}
             // Never deferred: answered `Held` at once.
             Msg::Subscribe { reply } => {
                 let (held, answer) = oneshot::channel();
@@ -1830,6 +1864,12 @@ impl Actor {
                 NotContinuable::NoConversationId => RuntimeError::InvalidState(
                     "the CLI never reported a native session id; nothing to resume".into(),
                 ),
+                NotContinuable::ContinuedElsewhere => {
+                    RuntimeError::InvalidState(self.core.snapshot().moved_to.as_ref().map_or_else(
+                        || "the session was continued on another node".into(),
+                        crate::claim::moved_refusal,
+                    ))
+                }
                 NotContinuable::NothingSaved => RuntimeError::InvalidState(
                     "the agent has not saved this conversation yet (it saves it with its first \
                      message), so there is nothing to resume"
@@ -1953,6 +1993,11 @@ impl Actor {
         let dir = self.dir.clone();
         let node = self.cfg.node.clone();
         async move {
+            // Before anything else of the generation: a start that loses its claim (another
+            // node continued the session) must leave no trace here.
+            if let Err(refusal) = crate::claim::claim_next_start(&dir, node.clone(), None).await {
+                return Source::Refused(refusal);
+            }
             crate::owner::record_start(&id, &dir, node.as_ref()).await;
             if let Some(rx) = unsealed {
                 // A failed unseal leaves the log `Failed` (rebuilt at the next start), and a
@@ -2183,6 +2228,7 @@ mod tests {
             notify: Arc::new(|_| {}),
             start_trace: None,
             event_log: None,
+            moved_to: None,
         });
         // The initial adoption is over: the first generation ended.
         a.source = None;

@@ -287,8 +287,14 @@ fn apply_conversation(snap: &mut SessionSnapshot, desc: &dyn DriverDescriptor, c
         }
     }
     let verdict = continue_verdict(&snap.capabilities, &snap.phase, snap.loaded, c);
+    // A session another node took over stays closed whatever else changes.
+    let verdict = match snap.moved_to {
+        Some(_) if verdict.is_ok() => Err(NotContinuable::ContinuedElsewhere),
+        _ => verdict,
+    };
     snap.continuable = verdict.is_ok();
     snap.not_continuable = verdict.err();
+    snap.continue_starts_fresh = matches!(c, Conversation::Chosen(_));
     snap.resume_command = match (c, &snap.cwd) {
         (Conversation::Saved(id), Some(cwd)) => {
             desc.user_resume_argv(id).map(|argv| ResumeCommand {
@@ -374,6 +380,8 @@ pub(crate) fn blank_snapshot(
         earlier: EarlierHistory::default(),
         placement: Default::default(),
         node: None,
+        moved_to: None,
+        continue_starts_fresh: false,
     };
     apply_conversation(&mut snap, desc, &meta.conversation);
     snap
@@ -964,6 +972,13 @@ impl Core {
     }
 
     /// Set the user-given display name (not journaled: it lives in `session.json`).
+    /// Record that another node continued the session (or, `None`, that its hand-over was
+    /// revoked), as its claims say (`crate::claim`). Kept by the core across every later update.
+    pub(crate) fn set_moved(&mut self, to: Option<crate::wire::MovedTo>) {
+        self.snap.moved_to = to;
+        self.refresh_conversation();
+    }
+
     pub(crate) fn set_display_name(&mut self, name: Option<String>) {
         self.snap.display_name = name;
     }
@@ -1018,6 +1033,9 @@ impl Core {
     /// How to start the next generation of an ended session, or why it cannot be continued.
     /// Decided from the same facts as the snapshot's `continuable`.
     pub(crate) fn continue_plan(&self) -> Result<ContinuePlan, NotContinuable> {
+        if self.snap.moved_to.is_some() {
+            return Err(NotContinuable::ContinuedElsewhere);
+        }
         continue_verdict(
             &self.snap.capabilities,
             &self.snap.phase,

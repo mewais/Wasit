@@ -251,8 +251,7 @@ impl Service for RuntimeService {
             }
             methods::SESSIONS_CONTINUE => {
                 let r: SessionRef = params(p)?;
-                m.continue_session(&r.id).await.map_err(runtime_err)?;
-                ok(Ack {})
+                ok(m.continue_session(&r.id).await.map_err(runtime_err)?)
             }
             methods::SESSIONS_STOP => {
                 let r: SessionRef = params(p)?;

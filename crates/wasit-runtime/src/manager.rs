@@ -37,10 +37,10 @@ use crate::store::{self, SessionFile};
 use crate::stream::EventStream;
 use crate::subscribe::Feed;
 use crate::wire::{
-    page_budget, CommandError, CommandOutcome, CreateSession, CreateSessionReply, ForkedFrom,
-    HistoryPage, HistoryRequest, HistoryScope, HostEvent, Phase, ResumeRequest, RuntimeError,
-    SearchDirection, SearchHit, SearchPage, SearchPart, SearchRequest, SessionEvent, SessionId,
-    SessionSnapshot, TrailPage, TrailRequest,
+    page_budget, CommandError, CommandOutcome, ContinueReply, CreateSession, CreateSessionReply,
+    ForkedFrom, HistoryPage, HistoryRequest, HistoryScope, HostEvent, MovedTo, NotContinuable,
+    Phase, Placement, ResumeRequest, RuntimeError, SearchDirection, SearchHit, SearchPage,
+    SearchPart, SearchRequest, SessionEvent, SessionId, SessionSnapshot, TrailPage, TrailRequest,
 };
 use crate::wire::{ExportChunk, ExportEvent, ExportReadRequest, ExportRequest, ExportStarted};
 
@@ -318,6 +318,19 @@ fn ask_error(e: RuntimeError) -> CommandError {
     }
 }
 
+/// Where a new session's conversation comes from, besides what its request says
+/// ([`SessionManager::launch`]).
+enum Origin {
+    /// As the request says.
+    Request,
+    /// `sessions.fork`: copies the parent's conversation ([`ResumeMode::Fork`]).
+    Fork(ForkedFrom),
+    /// Starts the conversation afresh under this id, chosen for the agent by the session it
+    /// continues (another node's, whose agent never stored it): what that session's owner
+    /// would have done ([`crate::wire::SessionSnapshot::continue_starts_fresh`]).
+    FreshUnder(String),
+}
+
 fn io_err(what: &str, e: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Io(format!("{what}: {e}"))
 }
@@ -484,7 +497,7 @@ impl SessionManager {
         req: CreateSession,
         trace: Option<TraceId>,
     ) -> Result<CreateSessionReply, RuntimeError> {
-        self.launch(req, trace, None).await
+        self.launch(req, trace, Origin::Request).await
     }
 
     /// `sessions.fork`: a new session that copies the conversation of `parent`, with the parent's
@@ -525,7 +538,7 @@ impl SessionManager {
             };
             (req, lineage)
         };
-        self.launch(req, trace, Some(lineage)).await
+        self.launch(req, trace, Origin::Fork(lineage)).await
     }
 
     /// Creates and launches a session: the one place sessions are made, for `sessions.create`
@@ -535,7 +548,7 @@ impl SessionManager {
         &self,
         req: CreateSession,
         trace: Option<TraceId>,
-        fork: Option<ForkedFrom>,
+        origin: Origin,
     ) -> Result<CreateSessionReply, RuntimeError> {
         // First, before anything is awaited, journaled, logged or spawned: from here on no text
         // recorded by this process can hold the session's secrets or its directory.
@@ -547,10 +560,10 @@ impl SessionManager {
             .registry
             .get(&req.driver)
             .map_err(|_| RuntimeError::UnknownDriver(req.driver.to_string()))?;
-        let resume = match (&fork, &req.resume) {
-            (Some(lineage), _) => ResumeMode::Fork(lineage.native_session_id.clone()),
-            (None, ResumeRequest::New) => ResumeMode::Fresh,
-            (None, ResumeRequest::Latest) => {
+        let resume = match (&origin, &req.resume) {
+            (Origin::Fork(lineage), _) => ResumeMode::Fork(lineage.native_session_id.clone()),
+            (Origin::FreshUnder(_), _) | (Origin::Request, ResumeRequest::New) => ResumeMode::Fresh,
+            (Origin::Request, ResumeRequest::Latest) => {
                 if !desc.capabilities().continue_latest {
                     return Err(RuntimeError::Unsupported(format!(
                         "driver {} cannot continue its most recent session",
@@ -559,7 +572,7 @@ impl SessionManager {
                 }
                 ResumeMode::Continue
             }
-            (None, ResumeRequest::Resume { native_session_id }) => {
+            (Origin::Request, ResumeRequest::Resume { native_session_id }) => {
                 if !desc.capabilities().resume {
                     return Err(RuntimeError::Unsupported(format!(
                         "driver {} cannot resume sessions",
@@ -610,9 +623,10 @@ impl SessionManager {
         // A new conversation gets the id the runtime chooses when the agent accepts one: the
         // session knows its conversation from its creation, and ending it before the first
         // prompt loses nothing. Chosen here, journaled with the start, never drawn again.
-        let native_session_id = match &resume {
-            ResumeMode::Fresh => desc.chosen_session_id(fastrand::u128(..).to_le_bytes()),
-            ResumeMode::Continue | ResumeMode::Resume(_) | ResumeMode::Fork(_) => None,
+        let native_session_id = match (&resume, &origin) {
+            (ResumeMode::Fresh, Origin::FreshUnder(id)) => Some(id.clone()),
+            (ResumeMode::Fresh, _) => desc.chosen_session_id(fastrand::u128(..).to_le_bytes()),
+            (ResumeMode::Continue | ResumeMode::Resume(_) | ResumeMode::Fork(_), _) => None,
         };
         let mut spec = SpawnSpec {
             cwd,
@@ -677,13 +691,20 @@ impl SessionManager {
         file.display_name = name;
         file.earlier = earlier;
         file.config = req.config.clone();
-        file.forked_from = fork;
+        file.forked_from = match origin {
+            Origin::Fork(lineage) => Some(lineage),
+            Origin::Request | Origin::FreshUnder(_) => None,
+        };
         let launched = async {
             store::write_generated(&dir, &file.spec).await?;
             store::write(&dir, &file)
                 .await
                 .map_err(|e| io_err("write session.json", e))?;
             let shim = store::shim_spec(cfg, desc.as_ref(), &dir, &file.spec)?;
+            // The first generation is claimed like every later one (see `crate::claim`).
+            crate::claim::claim_next_start(&dir, cfg.node.clone(), None)
+                .await
+                .map_err(|r| RuntimeError::InvalidState(r.reason))?;
             crate::owner::record_start(&id, &dir, cfg.node.as_ref()).await;
             wasit_shim::spawn_detached(&shim)
                 .await
@@ -780,6 +801,7 @@ impl SessionManager {
             notify: Arc::new(move |s| feed.upsert(s.clone())),
             start_trace,
             event_log,
+            moved_to: e.snapshot.borrow().moved_to.clone(),
         });
         let writer = actor.take_writer();
         let log_writer = actor.take_log_writer();
@@ -841,6 +863,8 @@ impl SessionManager {
                 }
             }
         }
+        // Hand-overs made while this daemon was down.
+        self.refresh_moved().await;
         Ok(report)
     }
 
@@ -1032,6 +1056,62 @@ impl SessionManager {
             self.inner.feed.remove(id);
         }
         *lock_foreign(&self.inner.foreign) = now;
+        self.refresh_moved().await;
+    }
+
+    /// Bring this node's ended sessions in line with their claims: which another node
+    /// continued, and which hand-overs were revoked (see [`crate::claim`]). The fact is kept by
+    /// the session's core (`Msg::Moved`), so no later update of the actor loses it; a session
+    /// without a running actor has its stored snapshot updated, which its next actor starts from.
+    async fn refresh_moved(&self) {
+        let ended: Vec<(SessionId, PathBuf, Option<MovedTo>)> = lock(&self.inner.sessions)
+            .iter()
+            .filter_map(|(id, e)| {
+                let s = e.snapshot.borrow();
+                (!s.phase.is_live()).then(|| (id.clone(), e.dir.clone(), s.moved_to.clone()))
+            })
+            .collect();
+        let changed: Vec<(SessionId, Option<MovedTo>)> = tokio::task::spawn_blocking(move || {
+            ended
+                .into_iter()
+                .filter_map(|(id, dir, shown)| {
+                    let now = crate::claim::moved_to(&dir);
+                    (now != shown).then_some((id, now))
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        for (id, to) in changed {
+            match self.running_mailbox(&id) {
+                Ok(Some(tx)) => {
+                    // A full mailbox drops it; the next refresh sends it again.
+                    let _ = tx.try_send(Msg::Moved { to });
+                }
+                Ok(None) => {
+                    let snap = {
+                        let map = lock(&self.inner.sessions);
+                        let Some(e) = map.get(&id) else { continue };
+                        let mut s = (**e.snapshot.borrow()).clone();
+                        s.moved_to = to.clone();
+                        if to.is_some() {
+                            s.continuable = false;
+                            s.not_continuable = Some(NotContinuable::ContinuedElsewhere);
+                        } else if s.not_continuable == Some(NotContinuable::ContinuedElsewhere) {
+                            // A hand-over is made only of a continuable session: revoked, it is
+                            // continuable again.
+                            s.continuable = true;
+                            s.not_continuable = None;
+                        }
+                        let s = Arc::new(s);
+                        e.snapshot.send_replace(s.clone());
+                        s
+                    };
+                    self.inner.feed.upsert(snap);
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     /// The foreign session `id`, when it is one and not a session of this node (scanning the
@@ -1434,8 +1514,139 @@ impl SessionManager {
 
     /// Start a new process generation for a session whose process has ended, resuming the
     /// CLI's conversation by its native session id. History and cursors continue.
-    pub async fn continue_session(&self, id: &SessionId) -> Result<(), RuntimeError> {
-        self.ask(id, |reply| Msg::Continue { reply }).await?
+    ///
+    /// A session another node stopped is continued here instead, as a new session of this node
+    /// that resumes the same conversation ([`Self::continue_elsewhere`]); the reply names it.
+    pub async fn continue_session(&self, id: &SessionId) -> Result<ContinueReply, RuntimeError> {
+        if let Some(f) = self.foreign(id).await {
+            let moved_to = self.continue_elsewhere(&f).await?;
+            return Ok(ContinueReply {
+                moved_to: Some(moved_to),
+            });
+        }
+        self.ask(id, |reply| Msg::Continue { reply }).await??;
+        Ok(ContinueReply::default())
+    }
+
+    /// Continue another node's stopped session here: claim its next generation as moved to a
+    /// new session of this node (the one write ever made in its directory, see
+    /// [`crate::claim`]), then create that session resuming the same native conversation. A
+    /// session still running there, or already continued elsewhere, is refused.
+    async fn continue_elsewhere(
+        &self,
+        f: &crate::foreign::Foreign,
+    ) -> Result<MovedTo, RuntimeError> {
+        let snap = &f.snapshot;
+        if snap.placement != Placement::StoppedElsewhere || snap.moved_to.is_some() {
+            return Err(RuntimeError::InvalidState(f.refusal()));
+        }
+        // The owner's verdict, from its sealed snapshot (see `crate::foreign`): a hand-over that
+        // could not resume the conversation would close the session for nothing.
+        if !snap.continuable {
+            return Err(RuntimeError::InvalidState(match &snap.not_continuable {
+                Some(NotContinuable::AgentCannotResume) => {
+                    format!("driver {} cannot resume sessions", snap.driver)
+                }
+                Some(NotContinuable::NoConversationId) => {
+                    "the CLI never reported a native session id; nothing to resume".into()
+                }
+                Some(NotContinuable::NothingSaved) => {
+                    "the agent has not saved this conversation yet, so there is nothing to resume"
+                        .into()
+                }
+                Some(
+                    NotContinuable::NotEnded
+                    | NotContinuable::Loading
+                    | NotContinuable::ContinuedElsewhere,
+                ) => f.refusal(),
+                None => format!("the session cannot be continued from here: {}", f.refusal()),
+            }));
+        }
+        let cfg = &self.inner.cfg;
+        let Some(node) = cfg.node.clone() else {
+            return Err(RuntimeError::InvalidState(
+                "this daemon has no node identity, so it cannot take over another node's session"
+                    .into(),
+            ));
+        };
+        let file = store::read(&f.dir)
+            .await
+            .map_err(|e| io_err("read the session's session.json", e))?;
+        let native_session_id = snap
+            .native_session_id
+            .clone()
+            .or_else(|| file.native_session_id.clone())
+            .ok_or_else(|| {
+                RuntimeError::InvalidState(
+                    "the CLI never reported a native session id; nothing to resume".into(),
+                )
+            })?;
+        let desc = cfg
+            .registry
+            .get(&file.driver)
+            .map_err(|_| RuntimeError::UnknownDriver(file.driver.to_string()))?;
+        // Checked before the claim: a refusal after it would close the session for nothing.
+        if !desc.capabilities().resume {
+            return Err(RuntimeError::Unsupported(format!(
+                "driver {} cannot resume sessions",
+                file.driver
+            )));
+        }
+        let new_id = loop {
+            let id = SessionId::random();
+            let taken = lock(&self.inner.sessions).contains_key(&id)
+                || tokio::fs::try_exists(self.session_dir(&id))
+                    .await
+                    .unwrap_or(true);
+            if !taken {
+                break id;
+            }
+        };
+        let moved_to = MovedTo {
+            key: node.key.clone(),
+            id: new_id.clone(),
+            hostname: node.hostname.clone(),
+        };
+        let moved_gen =
+            crate::claim::claim_next_start(&f.dir, Some(node.clone()), Some(moved_to.clone()))
+                .await
+                .map_err(|r| RuntimeError::InvalidState(r.reason))?;
+        // The owner's plan (`Core::continue_plan`): resume a conversation the agent stored, or
+        // start afresh under the id chosen for one it never stored.
+        let (resume, origin) = if snap.continue_starts_fresh {
+            (ResumeRequest::New, Origin::FreshUnder(native_session_id))
+        } else {
+            (ResumeRequest::Resume { native_session_id }, Origin::Request)
+        };
+        let req = CreateSession {
+            driver: file.driver.clone(),
+            id: Some(new_id),
+            cwd: file.cwd.clone(),
+            model: file.spec.model.clone(),
+            mode: Some(file.spec.mode.clone()).filter(|m| !m.is_empty()),
+            first_prompt: None,
+            resume,
+            config: file.config.clone(),
+            labels: file.labels.clone(),
+            name: file.display_name.clone(),
+        };
+        if let Err(e) = self.launch(req, None, origin).await {
+            // The successor does not exist: the hand-over is revoked at once, so the session
+            // is continuable again (here or on any node) instead of pointing at nothing.
+            let reason = format!("continue on {} failed: {e}", node.hostname);
+            match crate::claim::revoke(&f.dir, moved_gen, Some(node), reason).await {
+                Ok(crate::claim::Outcome::Won) => {}
+                Ok(crate::claim::Outcome::Lost(_)) => diag::persist_failed(
+                    &f.snapshot.id,
+                    &io::Error::other("the hand-over's revocation was claimed by another start"),
+                ),
+                Err(re) => diag::persist_failed(&f.snapshot.id, &re),
+            }
+            self.refresh_foreign().await;
+            return Err(e);
+        }
+        self.refresh_foreign().await;
+        Ok(moved_to)
     }
 
     /// Set (or clear, with `None` or a blank name) the session's user-given display name. Only
