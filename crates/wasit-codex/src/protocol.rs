@@ -168,6 +168,19 @@ pub struct CodexProtocol {
     compact_requested: bool,
 }
 
+/// Adds the approval and sandbox policy to a thread open request (`thread/start`,
+/// `thread/resume`, `thread/fork`). Every open must carry it: when a request omits these fields,
+/// codex falls back to the user's `~/.codex/config.toml` or the thread's stored settings, which
+/// can disable approval requests, so sandbox denials (e.g. the read-only `.git` under
+/// `workspace-write`) come back as model text instead of approval requests. Keep all three
+/// opens on this helper so they cannot drift apart.
+fn policy_params(mut params: Value) -> Value {
+    // Surface approvals to the human; never let codex decide silently.
+    params["approvalPolicy"] = json!("on-request");
+    params["sandbox"] = json!("workspace-write");
+    params
+}
+
 impl Default for CodexProtocol {
     fn default() -> Self {
         Self::new()
@@ -241,12 +254,7 @@ impl CodexProtocol {
     }
 
     fn thread_start(&mut self) -> OutLine {
-        let mut params = json!({
-            "cwd": self.spec.cwd_or_dot(),
-            // Surface approvals to the human; never let codex decide silently.
-            "approvalPolicy": "on-request",
-            "sandbox": "workspace-write",
-        });
+        let mut params = policy_params(json!({"cwd": self.spec.cwd_or_dot()}));
         if let Some(m) = self.spec.model.as_deref().filter(|m| !m.is_empty()) {
             params["model"] = json!(m);
         }
@@ -263,12 +271,12 @@ impl CodexProtocol {
         self.request(
             Req::ThreadOpen,
             "thread/fork",
-            json!({"threadId": parent, "excludeTurns": true}),
+            policy_params(json!({"threadId": parent, "excludeTurns": true})),
         )
     }
 
     fn thread_resume(&mut self, id: &str) -> OutLine {
-        let mut params = json!({"threadId": id, "cwd": self.spec.cwd_or_dot()});
+        let mut params = policy_params(json!({"threadId": id, "cwd": self.spec.cwd_or_dot()}));
         if let Some(m) = self.spec.model.as_deref().filter(|m| !m.is_empty()) {
             params["model"] = json!(m);
         }

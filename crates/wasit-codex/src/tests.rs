@@ -1616,7 +1616,7 @@ fn fork_opens_a_thread_forked_from_the_parent() {
         .unwrap();
     assert_eq!(
         *open,
-        json!({"jsonrpc":"2.0","id":3,"method":"thread/fork","params":{"threadId":"parent","excludeTurns":true}})
+        json!({"jsonrpc":"2.0","id":3,"method":"thread/fork","params":{"threadId":"parent","excludeTurns":true,"approvalPolicy":"on-request","sandbox":"workspace-write"}})
     );
     assert!(!lines.iter().any(|l| l["method"] == "thread/start"));
     let step = p.on_line(
@@ -1627,6 +1627,65 @@ fn fork_opens_a_thread_forked_from_the_parent() {
         AgentEvent::SessionInit { native_session_id: Some(t), .. } if t == "child"
     ));
     assert!(!step.close_stdin);
+}
+
+/// The lines written once the handshake's `initialize` is answered, for a session opened with `resume`.
+fn open_lines(resume: ResumeMode) -> Vec<Value> {
+    let mut p = CodexProtocol::new();
+    p.start(&SpawnSpec {
+        cwd: Some("/c".into()),
+        resume,
+        ..SpawnSpec::default()
+    });
+    w(&p.on_line(r#"{"id":1,"result":{}}"#))
+}
+
+/// The one thread open (`thread/start`, `thread/resume` or `thread/fork`) among `lines`.
+fn thread_open(lines: &[Value]) -> &Value {
+    lines
+        .iter()
+        .find(|l| {
+            matches!(
+                l["method"].as_str(),
+                Some("thread/start" | "thread/resume" | "thread/fork")
+            )
+        })
+        .expect("a thread open")
+}
+
+#[test]
+fn resume_sends_on_request_approval_and_sandbox() {
+    // Without these fields codex keeps the user's config or the thread's stored policy, which can
+    // turn off approval requests, so a denied git write is reported in text instead of escalated.
+    let lines = open_lines(ResumeMode::Resume("t9".into()));
+    assert_eq!(
+        *thread_open(&lines),
+        json!({"jsonrpc":"2.0","id":3,"method":"thread/resume","params":{"threadId":"t9","cwd":"/c","approvalPolicy":"on-request","sandbox":"workspace-write"}})
+    );
+}
+
+#[test]
+fn fork_sends_on_request_approval_and_sandbox() {
+    let lines = open_lines(ResumeMode::Fork("parent".into()));
+    let open = thread_open(&lines);
+    assert_eq!(open["method"], "thread/fork");
+    assert_eq!(open["params"]["approvalPolicy"], "on-request");
+    assert_eq!(open["params"]["sandbox"], "workspace-write");
+}
+
+#[test]
+fn start_resume_fork_share_policy() {
+    let policy = |lines: &[Value]| {
+        let params = &thread_open(lines)["params"];
+        (params["approvalPolicy"].clone(), params["sandbox"].clone())
+    };
+    let start = policy(&open_lines(ResumeMode::Fresh));
+    assert_eq!(start, (json!("on-request"), json!("workspace-write")));
+    assert_eq!(policy(&open_lines(ResumeMode::Resume("t9".into()))), start);
+    assert_eq!(
+        policy(&open_lines(ResumeMode::Fork("parent".into()))),
+        start
+    );
 }
 
 #[test]
