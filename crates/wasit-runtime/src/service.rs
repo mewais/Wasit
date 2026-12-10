@@ -250,8 +250,10 @@ impl Service for RuntimeService {
                 ok(reply)
             }
             methods::SESSIONS_CONTINUE => {
-                let r: SessionRef = params(p)?;
-                ok(m.continue_session(&r.id).await.map_err(runtime_err)?)
+                let r: crate::wire::ContinueRequest = params(p)?;
+                ok(m.continue_session_with(&r.id, r.takeover)
+                    .await
+                    .map_err(runtime_err)?)
             }
             methods::SESSIONS_STOP => {
                 let r: SessionRef = params(p)?;

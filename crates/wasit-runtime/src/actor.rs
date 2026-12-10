@@ -90,6 +90,11 @@ pub(crate) enum Msg {
     Moved {
         to: Option<crate::wire::MovedTo>,
     },
+    /// Another node took the running session over (`to`, from host `by`): stop this copy.
+    TakenOver {
+        to: crate::wire::MovedTo,
+        by: String,
+    },
     /// Set the user-given display name.
     Rename {
         name: Option<String>,
@@ -1458,6 +1463,7 @@ impl Actor {
             }
             Msg::Continue { reply } => self.continue_session(reply),
             Msg::Moved { to } => self.set_moved(to),
+            Msg::TakenOver { to, by } => self.taken_over(to, by),
             Msg::Rename { name, reply } => {
                 self.file.display_name = name.clone();
                 // The reply is sent by the writer once `session.json` holds the new name:
@@ -1480,15 +1486,39 @@ impl Actor {
         self.publish_snapshot();
     }
 
+    /// Another node took the session over: record the move and stop the running process with
+    /// the existing graceful stop (close stdin → TERM → KILL). Re-sent by every refresh while the
+    /// session runs, so a stop already under way is not asked again.
+    fn taken_over(&mut self, to: crate::wire::MovedTo, by: String) {
+        self.set_moved(Some(to));
+        if self.core.stop_requested()
+            || self.continuation.waiting().is_some()
+            || !self.takes_commands()
+        {
+            return;
+        }
+        let (reply, _) = oneshot::channel();
+        self.request_stop_for(reply, Some(format!("taken over by {by}")));
+    }
+
     /// Journal a stop of the running process; the reply comes when the core applies it.
     fn request_stop(&mut self, reply: UnitReply) {
+        self.request_stop_for(reply, None);
+    }
+
+    /// [`Self::request_stop`], with why the runtime stops it on its own.
+    fn request_stop_for(&mut self, reply: UnitReply, reason: Option<String>) {
         if self.pending.len() >= MAX_PENDING {
             let _ = reply.send(Err(RuntimeError::Busy("too many pending requests".into())));
             return;
         }
         let tok = token();
         self.push_op(Op::Note {
-            data: RuntimeNote::Stop { token: tok.clone() }.to_value(),
+            data: RuntimeNote::Stop {
+                token: tok.clone(),
+                reason,
+            }
+            .to_value(),
             token: Some(tok.clone()),
             attach: false,
         });
@@ -1811,7 +1841,7 @@ impl Actor {
                 // requester may have given up
             }
             // Re-sent by the manager's next refresh while the snapshot does not show it.
-            Msg::Moved { .. } => {}
+            Msg::Moved { .. } | Msg::TakenOver { .. } => {}
             // Never deferred: answered `Held` at once.
             Msg::Subscribe { reply } => {
                 let (held, answer) = oneshot::channel();
@@ -2107,7 +2137,9 @@ impl Actor {
         async move {
             // Before anything else of the generation: a start that loses its claim (another
             // node continued the session) must leave no trace here.
-            if let Err(refusal) = crate::claim::claim_next_start(&dir, node.clone(), None).await {
+            if let Err(refusal) =
+                crate::claim::claim_next_start(&dir, node.clone(), None, false).await
+            {
                 return Source::Refused(refusal);
             }
             crate::owner::record_start(&id, &dir, node.as_ref()).await;

@@ -743,7 +743,7 @@ impl SessionManager {
                 .map_err(|e| io_err("write session.json", e))?;
             let shim = store::shim_spec(cfg, desc.as_ref(), &dir, &file.spec)?;
             // The first generation is claimed like every later one (see `crate::claim`).
-            crate::claim::claim_next_start(&dir, cfg.node.clone(), None)
+            crate::claim::claim_next_start(&dir, cfg.node.clone(), None, false)
                 .await
                 .map_err(|r| RuntimeError::InvalidState(r.reason))?;
             crate::owner::record_start(&id, &dir, cfg.node.as_ref()).await;
@@ -1168,6 +1168,7 @@ impl SessionManager {
     /// the session's core (`Msg::Moved`), so no later update of the actor loses it; a session
     /// without a running actor has its stored snapshot updated, which its next actor starts from.
     async fn refresh_moved(&self) {
+        self.stop_taken_over().await;
         let ended: Vec<(SessionId, PathBuf, Option<MovedTo>)> = lock(&self.inner.sessions)
             .iter()
             .filter_map(|(id, e)| {
@@ -1214,6 +1215,33 @@ impl SessionManager {
                     self.inner.feed.upsert(snap);
                 }
                 Err(_) => {}
+            }
+        }
+    }
+
+    /// Stop this node's running sessions another node took over (a `takeover` hand-over claim is
+    /// their highest, see [`crate::claim`]). Until this runs both nodes drive the conversation:
+    /// the accepted risk of a takeover, shortened by no timer.
+    async fn stop_taken_over(&self) {
+        let live: Vec<(SessionId, PathBuf)> = lock(&self.inner.sessions)
+            .iter()
+            .filter(|(_, e)| e.snapshot.borrow().phase.is_live())
+            .map(|(id, e)| (id.clone(), e.dir.clone()))
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        let taken: Vec<(SessionId, MovedTo, String)> = tokio::task::spawn_blocking(move || {
+            live.into_iter()
+                .filter_map(|(id, dir)| crate::claim::taken_over(&dir).map(|(to, by)| (id, to, by)))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        for (id, to, by) in taken {
+            if let Ok(Some(tx)) = self.running_mailbox(&id) {
+                // A full mailbox drops it; the next refresh sends it again.
+                let _ = tx.try_send(Msg::TakenOver { to, by });
             }
         }
     }
@@ -1622,8 +1650,19 @@ impl SessionManager {
     /// A session another node stopped is continued here instead, as a new session of this node
     /// that resumes the same conversation ([`Self::continue_elsewhere`]); the reply names it.
     pub async fn continue_session(&self, id: &SessionId) -> Result<ContinueReply, RuntimeError> {
+        self.continue_session_with(id, false).await
+    }
+
+    /// [`Self::continue_session`]; with `takeover`, a session of another node that may still run
+    /// there (`elsewhere`) or whose state is unknown (`unknown_elsewhere`) is handed over here
+    /// too, and its owner stops its copy when it next refreshes (see [`crate::claim`]).
+    pub async fn continue_session_with(
+        &self,
+        id: &SessionId,
+        takeover: bool,
+    ) -> Result<ContinueReply, RuntimeError> {
         if let Some(f) = self.foreign(id).await {
-            let moved_to = self.continue_elsewhere(&f).await?;
+            let moved_to = self.continue_elsewhere(&f, takeover).await?;
             return Ok(ContinueReply {
                 moved_to: Some(moved_to),
             });
@@ -1635,18 +1674,25 @@ impl SessionManager {
     /// Continue another node's stopped session here: claim its next generation as moved to a
     /// new session of this node (the one write ever made in its directory, see
     /// [`crate::claim`]), then create that session resuming the same native conversation. A
-    /// session still running there, or already continued elsewhere, is refused.
+    /// session still running there, or already continued elsewhere, is refused — unless
+    /// `takeover` forces it (then its owner's own verdict is not known, and is not asked).
     async fn continue_elsewhere(
         &self,
         f: &crate::foreign::Foreign,
+        takeover: bool,
     ) -> Result<MovedTo, RuntimeError> {
         let snap = &f.snapshot;
-        if snap.placement != Placement::StoppedElsewhere || snap.moved_to.is_some() {
+        let forced = takeover
+            && matches!(
+                snap.placement,
+                Placement::Elsewhere | Placement::UnknownElsewhere
+            );
+        if (snap.placement != Placement::StoppedElsewhere && !forced) || snap.moved_to.is_some() {
             return Err(RuntimeError::InvalidState(f.refusal()));
         }
         // The owner's verdict, from its sealed snapshot (see `crate::foreign`): a hand-over that
         // could not resume the conversation would close the session for nothing.
-        if !snap.continuable {
+        if !forced && !snap.continuable {
             return Err(RuntimeError::InvalidState(match &snap.not_continuable {
                 Some(NotContinuable::AgentCannotResume) => {
                     format!("driver {} cannot resume sessions", snap.driver)
@@ -1714,13 +1760,18 @@ impl SessionManager {
         // In flight until `launch` is done: a scan meanwhile must not take the missing
         // `session.json` for an interrupted hand-over.
         let _in_flight = HandingOver::new(&self.inner.handing_over, new_id.clone());
-        let moved_gen =
-            crate::claim::claim_next_start(&f.dir, Some(node.clone()), Some(moved_to.clone()))
-                .await
-                .map_err(|r| RuntimeError::InvalidState(r.reason))?;
+        let moved_gen = crate::claim::claim_next_start(
+            &f.dir,
+            Some(node.clone()),
+            Some(moved_to.clone()),
+            forced,
+        )
+        .await
+        .map_err(|r| RuntimeError::InvalidState(r.reason))?;
         // The owner's plan (`Core::continue_plan`): resume a conversation the agent stored, or
-        // start afresh under the id chosen for one it never stored.
-        let (resume, origin) = if snap.continue_starts_fresh {
+        // start afresh under the id chosen for one it never stored. A takeover has no plan (the
+        // owner's snapshot is not readable here) and resumes.
+        let (resume, origin) = if !forced && snap.continue_starts_fresh {
             (ResumeRequest::New, Origin::FreshUnder(native_session_id))
         } else {
             (ResumeRequest::Resume { native_session_id }, Origin::Request)

@@ -19,7 +19,7 @@
 //! | [`methods::SESSIONS_LIST`] | — | [`SessionList`] |
 //! | [`methods::SESSIONS_CREATE`] | [`CreateSession`] | [`CreateSessionReply`] |
 //! | [`methods::SESSIONS_FORK`] | [`ForkSession`] | [`CreateSessionReply`] (the new session; its snapshot names the parent in `forked_from`) |
-//! | [`methods::SESSIONS_CONTINUE`] | [`SessionRef`] | [`Ack`] |
+//! | [`methods::SESSIONS_CONTINUE`] | [`ContinueRequest`] | [`ContinueReply`] |
 //! | [`methods::SESSIONS_STOP`] | [`SessionRef`] | [`Ack`] |
 //! | [`methods::SESSIONS_DELETE`] | [`SessionRef`] | [`Ack`] |
 //! | [`methods::SESSIONS_RENAME`] | [`RenameSession`] | [`Ack`] |
@@ -333,6 +333,10 @@ pub struct ExitSummary {
     pub at_ms: u64,
     /// A stop was requested before the exit.
     pub requested: bool,
+    /// Why the runtime itself stopped the process, e.g. "taken over by <host>"; absent for a
+    /// user's stop and every other exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Why a session cannot be continued ([`SessionSnapshot::not_continuable`]).
@@ -1126,6 +1130,17 @@ pub struct CreateSessionReply {
     /// Config items the driver could not honour (the launch did not fail).
     #[serde(default)]
     pub unsupported: Vec<Unsupported>,
+}
+
+/// `sessions.continue`. `takeover` forces a hand-over of a session another node may still be
+/// running (`elsewhere`) or whose state is unknown (`unknown_elsewhere`); without it those are
+/// refused. Accepted risk: until the owner next refreshes, both nodes run the conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ContinueRequest {
+    pub id: SessionId,
+    #[serde(default)]
+    pub takeover: bool,
 }
 
 /// Names one session.

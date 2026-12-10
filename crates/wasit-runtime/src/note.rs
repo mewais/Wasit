@@ -62,8 +62,13 @@ pub(crate) enum RuntimeNote {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace: Option<TraceId>,
     },
-    /// A graceful stop was requested (`Protocol::encode(Shutdown)`).
-    Stop { token: String },
+    /// A graceful stop was requested (`Protocol::encode(Shutdown)`). `reason` says why when the
+    /// runtime stopped it on its own (a takeover by another node); a user's stop has none.
+    Stop {
+        token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// The handshake deadline passed while the process was alive; the session is flagged
     /// `slow_start`, and nothing is killed. Non-fatal: it stays `starting` until the handshake
     /// completes (the user may stop it), and the process exiting still fails it.

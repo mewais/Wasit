@@ -648,6 +648,8 @@ pub(crate) struct Core {
     partial: HashMap<Kind, String>,
     handshake_done: bool,
     stop_requested: bool,
+    /// Why the runtime stopped this generation on its own (`RuntimeNote::Stop::reason`).
+    stop_reason: Option<String>,
     handshake_timeout: Option<u64>,
     start_t: Option<u64>,
     lost: Option<String>,
@@ -938,6 +940,7 @@ impl Core {
             partial: HashMap::new(),
             handshake_done: false,
             stop_requested: false,
+            stop_reason: None,
             handshake_timeout: None,
             start_t: None,
             lost: None,
@@ -1193,6 +1196,7 @@ impl Core {
         self.handshake_done = false;
         self.snap.slow_start = false;
         self.stop_requested = false;
+        self.stop_reason = None;
         self.handshake_timeout = None;
         self.start_t = None;
         self.lost = None;
@@ -1289,6 +1293,7 @@ impl Core {
             signal: info.signal,
             at_ms: rec.t,
             requested: self.stop_requested,
+            reason: self.stop_reason.clone(),
         });
         self.causes.push(PhaseCause::Exited {
             code: info.code,
@@ -1406,15 +1411,20 @@ impl Core {
                     }
                 }
             }
-            NoteKind::Runtime(RuntimeNote::Stop { token }) => {
+            NoteKind::Runtime(RuntimeNote::Stop { token, reason }) => {
                 out.resolved.push((token, CommandStatus::Sent));
                 if !self.process_running() {
                     return;
                 }
                 self.stop_requested = true;
                 out.stop_applied = true;
+                let message = match &reason {
+                    Some(r) => format!("stop requested: {r}"),
+                    None => "stop requested".into(),
+                };
+                self.stop_reason = self.stop_reason.take().or(reason);
                 em.push(SessionEventKind::Notice {
-                    message: "stop requested".into(),
+                    message,
                     code: NoticeCode::StopRequested,
                 });
                 match &mut self.gen {
@@ -4633,10 +4643,16 @@ mod tests {
             );
             c.apply(&j.push(Kind::Err, json!("boom")));
             if stop {
-                c.apply(&j.push(
-                    Kind::Note,
-                    RuntimeNote::Stop { token: "s".into() }.to_value(),
-                ));
+                c.apply(
+                    &j.push(
+                        Kind::Note,
+                        RuntimeNote::Stop {
+                            token: "s".into(),
+                            reason: None,
+                        }
+                        .to_value(),
+                    ),
+                );
             }
             if timeout {
                 c.apply(&j.push(
@@ -5269,7 +5285,10 @@ mod tests {
             decision: GateDecision::choose("allow"),
         });
         sim.feed(Kind::Out, json!(RESULT_OK));
-        sim.note(RuntimeNote::Stop { token: "s".into() });
+        sim.note(RuntimeNote::Stop {
+            token: "s".into(),
+            reason: None,
+        });
         sim.feed(Kind::Exited, json!({"code": 0}));
         assert_eq!(
             phases(&sim),
@@ -5371,7 +5390,10 @@ mod tests {
         sim.start(Some("hello"));
         sim.feed(Kind::Out, json!(INIT_OK));
         sim.feed(Kind::Out, json!(RESULT_OK));
-        sim.note(RuntimeNote::Stop { token: "s".into() });
+        sim.note(RuntimeNote::Stop {
+            token: "s".into(),
+            reason: None,
+        });
         sim.feed(Kind::Exited, json!({"code": 0}));
         // What `continue` journals: the stored spec without the first prompt.
         sim.feed(
@@ -5498,7 +5520,10 @@ mod tests {
                 self.command(Command::prompt("hi"));
                 self.feed(Kind::Out, json!(init_line(id)));
             }
-            self.note(RuntimeNote::Stop { token: "s".into() });
+            self.note(RuntimeNote::Stop {
+                token: "s".into(),
+                reason: None,
+            });
             self.feed(Kind::Exited, json!({"code": 0}));
         }
 
@@ -5640,7 +5665,10 @@ mod tests {
         handshake(&mut sim);
         // The agent reports the thread's id; nothing is stored yet.
         assert_eq!(sim.snap().native_session_id.as_deref(), Some(U));
-        sim.note(RuntimeNote::Stop { token: "s".into() });
+        sim.note(RuntimeNote::Stop {
+            token: "s".into(),
+            reason: None,
+        });
         sim.feed(Kind::Exited, json!({"code": 0}));
         assert_eq!(sim.snap().native_session_id.as_deref(), Some(U));
         assert!(!sim.snap().continuable);
@@ -5664,7 +5692,10 @@ mod tests {
                 r#"{{"method":"turn/started","params":{{"threadId":"{U}","turn":{{"id":"u1"}}}}}}"#
             )),
         );
-        sim.note(RuntimeNote::Stop { token: "s2".into() });
+        sim.note(RuntimeNote::Stop {
+            token: "s2".into(),
+            reason: None,
+        });
         sim.feed(Kind::Exited, json!({"code": 0}));
         assert!(sim.snap().continuable, "{:?}", sim.snap().not_continuable);
         assert_eq!(sim.core.continue_plan(), Ok(ContinuePlan::Resume(U.into())));

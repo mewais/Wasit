@@ -767,3 +767,182 @@ async fn unknown_elsewhere_refuses_commands() {
     drop(a);
     b.delete(&id).await.unwrap();
 }
+
+// ── takeover (P4) ───────────────────────────────────────────────────────────
+
+/// An idle (running) opencode session of node B: resumable, so it can be taken over.
+async fn running_resumable(b: &SessionManager, dir: &Path) -> SessionId {
+    let id = b
+        .create(create(dir, "opencode", &Scenario::default()))
+        .await
+        .unwrap()
+        .id;
+    let s = wait_phase(b, &id, "idle").await;
+    assert!(s.native_session_id.is_some());
+    id
+}
+
+fn refused(r: Result<wasit_runtime::wire::ContinueReply, RuntimeError>) -> String {
+    match r {
+        Err(RuntimeError::InvalidState(reason)) => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn takeover_refused_without_flag() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let running = running_resumable(&b, &h.b).await;
+    let unknown = running_resumable(&b, &h.b).await;
+    std::fs::remove_file(
+        h.b.join("sessions")
+            .join(unknown.as_str())
+            .join("owner.json"),
+    )
+    .unwrap();
+    share_agent_state(&h.b, &h.a);
+    let a = manager_on(&h.a, "a").await;
+    assert_eq!(
+        listed(&a, &unknown).await.placement,
+        Placement::UnknownElsewhere
+    );
+    let r = refused(a.continue_session_with(&running, false).await);
+    assert!(r.contains("runs on host-b"), "{r}");
+    let r = refused(a.continue_session_with(&unknown, false).await);
+    assert!(r.contains("state is unknown"), "{r}");
+    for id in [&running, &unknown] {
+        let claims = claim_files(&h.b.join("sessions").join(id.as_str()));
+        assert_eq!(claims.len(), 1, "{claims:?}");
+    }
+    assert!(a.list().iter().all(|s| s.placement != Placement::Local));
+    b.refresh_foreign().await;
+    assert!(b.snapshot(&running).unwrap().phase.is_live());
+    b.delete(&running).await.unwrap();
+    b.delete(&unknown).await.unwrap();
+}
+
+#[tokio::test]
+async fn takeover_of_unknown_elsewhere_hands_over() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = running_resumable(&b, &h.b).await;
+    let native = b.snapshot(&id).unwrap().native_session_id.unwrap();
+    let dir = h.b.join("sessions").join(id.as_str());
+    std::fs::remove_file(dir.join("owner.json")).unwrap();
+    share_agent_state(&h.b, &h.a);
+    let a = manager_on(&h.a, "a").await;
+    assert_eq!(listed(&a, &id).await.placement, Placement::UnknownElsewhere);
+
+    let moved = a
+        .continue_session_with(&id, true)
+        .await
+        .unwrap()
+        .moved_to
+        .expect("handed over");
+    assert_eq!(moved.hostname, "host-a");
+    let new = wait_phase(&a, &moved.id, "idle").await;
+    assert_eq!(new.placement, Placement::Local);
+    assert_eq!(new.native_session_id.as_deref(), Some(native.as_str()));
+    let claims = claim_files(&dir);
+    assert_eq!(claims.len(), 2, "{claims:?}");
+    assert_eq!(claims[1]["takeover"], true);
+    assert_eq!(claims[1]["node"]["key"], "a");
+    assert_eq!(claims[1]["moved_to"]["id"], moved.id.as_str());
+    assert_eq!(listed(&a, &id).await.moved_to.as_ref(), Some(&moved));
+    a.delete(&moved.id).await.unwrap();
+    b.delete(&id).await.unwrap();
+}
+
+/// B runs a session; A takes it over. Returns (B, A, the session, its successor).
+async fn taken_over_running(
+    h: &Home,
+) -> (
+    SessionManager,
+    SessionManager,
+    SessionId,
+    wasit_runtime::wire::MovedTo,
+) {
+    let b = manager_on(&h.b, "b").await;
+    let id = running_resumable(&b, &h.b).await;
+    share_agent_state(&h.b, &h.a);
+    let a = manager_on(&h.a, "a").await;
+    assert_eq!(listed(&a, &id).await.placement, Placement::Elsewhere);
+    let moved = a
+        .continue_session_with(&id, true)
+        .await
+        .unwrap()
+        .moved_to
+        .expect("handed over");
+    wait_phase(&a, &moved.id, "idle").await;
+    (b, a, id, moved)
+}
+
+#[tokio::test]
+async fn takeover_of_running_elsewhere_hands_over_and_owner_stops_its_copy_on_refresh() {
+    let h = home();
+    let (b, a, id, moved) = taken_over_running(&h).await;
+    assert_eq!(moved.key, "a");
+    // Until B refreshes, its copy runs on (the accepted risk).
+    assert!(b.snapshot(&id).unwrap().phase.is_live());
+    b.refresh_foreign().await;
+    let s = wait_snapshot(&b, &id, "stopped", |s| !s.phase.is_live()).await;
+    let exit = s.exit.as_ref().expect("exit summary");
+    assert!(exit.requested, "{exit:?}");
+    assert_eq!(exit.reason.as_deref(), Some("taken over by host-a"));
+    assert_eq!(s.moved_to.as_ref(), Some(&moved));
+    assert!(!s.continuable);
+    // The successor is untouched.
+    assert!(a.snapshot(&moved.id).unwrap().phase.is_live());
+    a.delete(&moved.id).await.unwrap();
+    b.delete(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_continue_after_takeover_refused_naming_successor() {
+    let h = home();
+    let (b, a, id, moved) = taken_over_running(&h).await;
+    b.refresh_foreign().await;
+    wait_snapshot(&b, &id, "stopped", |s| !s.phase.is_live()).await;
+    let r = refused(b.continue_session(&id).await);
+    assert!(r.contains("continued on host-a"), "{r}");
+    assert!(r.contains(moved.id.as_str()), "{r}");
+    assert!(!b.snapshot(&id).unwrap().phase.is_live());
+    a.delete(&moved.id).await.unwrap();
+    b.delete(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn two_takeovers_race_one_wins() {
+    let h = home();
+    let c_dir = h.a.parent().unwrap().join("c");
+    std::fs::create_dir_all(&c_dir).unwrap();
+    let b = manager_on(&h.b, "b").await;
+    let id = running_resumable(&b, &h.b).await;
+    share_agent_state(&h.b, &h.a);
+    share_agent_state(&h.b, &c_dir);
+    let a = manager_on(&h.a, "a").await;
+    let c = manager_on(&c_dir, "c").await;
+    a.refresh_foreign().await;
+    c.refresh_foreign().await;
+    let (ra, rc) = tokio::join!(
+        a.continue_session_with(&id, true),
+        c.continue_session_with(&id, true)
+    );
+    let won: Vec<_> = [&ra, &rc].into_iter().filter(|r| r.is_ok()).collect();
+    assert_eq!(won.len(), 1, "{ra:?} / {rc:?}");
+    let moved = won[0].as_ref().unwrap().moved_to.clone().unwrap();
+    let loser = if ra.is_ok() { rc } else { ra };
+    let r = refused(loser);
+    assert!(r.contains(&moved.hostname), "{r}");
+    let claims = claim_files(&h.b.join("sessions").join(id.as_str()));
+    assert_eq!(claims.len(), 2, "{claims:?}");
+    assert_eq!(claims[1]["moved_to"]["id"], moved.id.as_str());
+    let (winner, other) = if moved.key == "a" { (&a, &c) } else { (&c, &a) };
+    wait_phase(winner, &moved.id, "idle").await;
+    assert!(other.list().iter().all(|s| s.placement != Placement::Local));
+    winner.delete(&moved.id).await.unwrap();
+    b.refresh_foreign().await;
+    wait_snapshot(&b, &id, "stopped", |s| !s.phase.is_live()).await;
+    b.delete(&id).await.unwrap();
+}

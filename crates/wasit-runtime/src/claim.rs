@@ -13,7 +13,14 @@
 //! claims that session's next generation with `moved_to` naming the new session it starts in its
 //! own directory. That single file is the only write ever made in another node's directory, and
 //! it closes the session for good: every later start (its owner's included) finds the move and
-//! is refused, naming the successor. There is no force-takeover.
+//! is refused, naming the successor.
+//!
+//! A takeover (`sessions.continue` with `takeover: true`, owner-approved P4) makes the same
+//! hand-over claim of a session another node may still be running, marked `takeover`. The owner
+//! daemon stops its own copy when it next looks at its sessions' claims (any foreign refresh:
+//! a session list, a host-feed subscription, an adopt). Accepted risk: until then two agents run
+//! on one conversation. No timer shortens that window — the claim is the only signal, and the
+//! owner reads it on demand only.
 //!
 //! A hand-over whose new session then fails to launch is revoked: the node that made it at once
 //! claims the following generation with `revoked` set. The highest claim decides: a hand-over is
@@ -59,6 +66,10 @@ pub(crate) struct Claim {
     /// Set when the claim revokes the hand-over just before it: why its launch failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked: Option<String>,
+    /// Set on a hand-over forced over a session its owner may still be running: the owner stops
+    /// its copy when it finds this claim (see the module doc).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takeover: bool,
 }
 
 impl Claim {
@@ -69,6 +80,7 @@ impl Claim {
             nonce: format!("{:032x}", fastrand::u128(..)),
             moved_to,
             revoked: None,
+            takeover: false,
         }
     }
 
@@ -188,6 +200,15 @@ pub(crate) fn latest(dir: &Path) -> io::Result<Option<(u64, Claim)>> {
     }
 }
 
+/// The session the session in `dir` was taken over by (a hand-over claim marked `takeover` is
+/// its highest claim), with the host that took it.
+pub(crate) fn taken_over(dir: &Path) -> Option<(MovedTo, String)> {
+    let (_, c) = latest(dir).ok().flatten()?;
+    let to = c.moved_to.filter(|_| c.takeover)?;
+    let by = c.node.map_or_else(|| to.hostname.clone(), |n| n.hostname);
+    Some((to, by))
+}
+
 /// The session the session in `dir` was handed over to, if it was.
 pub(crate) fn moved_to(dir: &Path) -> Option<MovedTo> {
     latest(dir).ok().flatten().and_then(|(_, c)| c.moved_to)
@@ -244,9 +265,13 @@ pub(crate) async fn claim_next_start(
     dir: &Path,
     node: Option<NodeIdentity>,
     moved_to: Option<MovedTo>,
+    takeover: bool,
 ) -> Result<u64, Refusal> {
     let dir = dir.to_path_buf();
-    let claim = Claim::new(node, moved_to);
+    let claim = Claim {
+        takeover,
+        ..Claim::new(node, moved_to)
+    };
     let res = tokio::task::spawn_blocking(move || claim_next(&dir, &claim))
         .await
         .map_err(io::Error::other)
