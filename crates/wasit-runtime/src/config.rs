@@ -167,6 +167,10 @@ pub struct RuntimeConfig {
     pub home: Option<PathBuf>,
     /// How the earlier history of a resumed conversation is imported from an agent's storage.
     pub history: crate::history::HistoryConfig,
+    /// The node this runtime runs on. When set, each generation start records it in the
+    /// session's `owner.json`, and adoption ends a generation recorded under an earlier boot of
+    /// this node (see `crate::owner`). `None`: neither happens.
+    pub node: Option<crate::wire::NodeIdentity>,
 }
 
 impl RuntimeConfig {
@@ -185,6 +189,7 @@ impl RuntimeConfig {
             derivation: "dev".into(),
             home: None,
             history: crate::history::HistoryConfig::default(),
+            node: None,
         }
     }
 

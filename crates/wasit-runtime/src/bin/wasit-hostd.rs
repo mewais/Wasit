@@ -242,6 +242,17 @@ fn runtime_config(a: &Args) -> Result<RuntimeConfig, String> {
     let launcher = ShimLauncher::current_exe("shim").map_err(|e| e.to_string())?;
     let mut cfg = RuntimeConfig::new(a.data.clone(), launcher);
     cfg.derivation = BUILD.to_string();
+    // The same key the client derives for this machine's data directory (`MARSAD_MACHINE_KEY`
+    // overrides it on both sides).
+    let explicit = std::env::var("MARSAD_MACHINE_KEY").ok();
+    // (An invalid override only costs the owner records and reboot detection, not the daemon.)
+    cfg.node = match wasit_runtime::machine::node_identity(explicit.as_deref()) {
+        Ok(n) => Some(n),
+        Err(e) => {
+            eprintln!("wasit-hostd: no node identity: {e}");
+            None
+        }
+    };
     for (d, p) in &a.driver_bin {
         let id = DriverId::new(d.clone());
         cfg.registry.get(&id).map_err(|e| e.to_string())?;

@@ -1950,7 +1950,10 @@ impl Actor {
             }
         };
         let id = self.id.clone();
+        let dir = self.dir.clone();
+        let node = self.cfg.node.clone();
         async move {
+            crate::owner::record_start(&id, &dir, node.as_ref()).await;
             if let Some(rx) = unsealed {
                 // A failed unseal leaves the log `Failed` (rebuilt at the next start), and a
                 // stale seal no longer matches the journal's length once the shim writes: the

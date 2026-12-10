@@ -873,6 +873,12 @@ fn sync_subagents(subagents: &mut [SubagentInfo], tasks: &[wasit_core::TaskInfo]
     }
 }
 
+/// Whether `rec` (an `exited` record) is the one the runtime appends for a generation whose node
+/// rebooted (`crate::owner::end_if_rebooted`).
+fn ended_by_reboot(rec: &Record) -> bool {
+    rec.data.get("lost").and_then(|v| v.as_str()) == Some(crate::owner::REBOOTED)
+}
+
 impl Core {
     fn push_known_native_id(&mut self, key: NativeIdKey) {
         if self.known_native_ids.insert(key.clone()) {
@@ -1281,7 +1287,9 @@ impl Core {
                 reason: format!("the CLI did not complete its handshake within {after} ms"),
                 stderr_tail: tail,
             }
-        } else if self.stop_requested || info.code == Some(0) {
+        } else if self.stop_requested || info.code == Some(0) || ended_by_reboot(rec) {
+            // A generation ended by a reboot of its node (`crate::owner`) is stopped, not failed:
+            // nothing went wrong with the CLI, and it can be continued.
             Phase::Exited { code: info.code }
         } else if let Some(c) = info.code {
             Phase::Failed {

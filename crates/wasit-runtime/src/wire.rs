@@ -1607,6 +1607,23 @@ pub struct HostInfo {
     pub os: String,
     pub arch: String,
     pub drivers: Vec<DriverSummary>,
+    /// The node this daemon runs on (`None`: the embedder did not configure one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<NodeIdentity>,
+}
+
+/// One node of a host: the machine a daemon runs on, and the boot it is in. Also the content of
+/// a session's `owner.json` (the node that started its current generation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct NodeIdentity {
+    /// The machine key (the `machines/<key>` directory name, see `machine::machine_key`).
+    pub key: String,
+    /// The kernel's host name (not `$HOSTNAME`, which may be stale or unset).
+    pub hostname: String,
+    /// Identifies the current boot of the machine (`None`: the platform gives none).
+    #[serde(default)]
+    pub boot_id: Option<String>,
 }
 
 /// Where a host's base environment came from (`crate::environment`).

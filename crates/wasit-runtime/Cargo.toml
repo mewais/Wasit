@@ -17,6 +17,9 @@ path = "src/bin/wasit-hostd.rs"
 # diagnostics are installed. For tests/diag_panic.rs; enabled by this package's dev-dependency
 # on itself below, so no build for use has it.
 panic-test = []
+# Test-only hooks on the public API (`SessionManager::hold_replays`), for the integration tests;
+# enabled by the dev-dependency on itself below, never in a build for use.
+test-hooks = []
 # TypeScript definitions of the wire types (ts-rs), for GUI clients.
 ts = ["dep:ts-rs", "wasit-core/ts", "wasit-control/ts", "wasit-diag/ts"]
 
@@ -43,6 +46,6 @@ fastrand = "2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 
 [dev-dependencies]
-wasit-runtime = { path = ".", features = ["panic-test"] }
+wasit-runtime = { path = ".", features = ["panic-test", "test-hooks"] }
 tempfile = "3"
 wasit-fake-cli = { path = "../wasit-fake-cli" }

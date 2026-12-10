@@ -207,3 +207,23 @@ async fn bridge_starts_the_daemon_and_pipes_the_protocol() {
     kill_pid(info.pid as u64);
     let _ = bridge.wait().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_info_reports_node_identity() {
+    let d = TempDir::new();
+    let data = d.path().join("d");
+    let mut daemon = start_daemon(&data).await;
+    let info = client(&data).host_info().await.unwrap();
+    let node = info.node.expect("the daemon reports its node");
+    let key = std::env::var("MARSAD_MACHINE_KEY").ok();
+    assert_eq!(
+        node.key,
+        wasit_runtime::machine::machine_key(key.as_deref()).unwrap()
+    );
+    assert_eq!(node.hostname, wasit_runtime::machine::kernel_host_name());
+    assert!(!node.hostname.is_empty());
+    assert_eq!(node.boot_id, wasit_runtime::machine::boot_id());
+    #[cfg(target_os = "linux")]
+    assert!(node.boot_id.is_some());
+    let _ = daemon.kill().await;
+}

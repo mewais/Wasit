@@ -71,6 +71,68 @@ fn probe_sync(dir: &Path, run: &Path) -> Result<ShimState, Error> {
     }
 }
 
+/// End a generation whose process can no longer exist (its node rebooted since it ran): append a
+/// durable final `exited` record carrying `data` (e.g. `{"lost": "node rebooted"}`, no code or
+/// signal), so every later probe sees [`ShimState::Exited`]. Returns whether it appended.
+///
+/// Nothing is appended when the journal already ends with `exited`, or when a shim holds
+/// `shim.lock` (it is alive whatever the caller believed; the lock is taken exclusively for the
+/// append, so no shim can start in between either). The lock is given back with an explicit
+/// unlock, as in [`probe_at`].
+pub async fn end_lost_generation(
+    dir: &Path,
+    run: &Path,
+    data: serde_json::Value,
+) -> Result<bool, Error> {
+    let dir = dir.to_path_buf();
+    let run = run.to_path_buf();
+    tokio::task::spawn_blocking(move || end_lost_sync(&dir, &run, &data)).await?
+}
+
+fn end_lost_sync(dir: &Path, run: &Path, data: &serde_json::Value) -> Result<bool, Error> {
+    // A missing lock file (a machine-local run directory wiped by the reboot) has no holder.
+    let lock = match File::options()
+        .read(true)
+        .write(true)
+        .open(run.join(LOCK_FILE))
+    {
+        Ok(f) => match f.try_lock() {
+            Ok(()) => Some(f),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let res = append_exited(&dir.join(JOURNAL_FILE), data);
+    if let Some(f) = lock {
+        f.unlock()?;
+    }
+    res
+}
+
+fn append_exited(path: &Path, data: &serde_json::Value) -> Result<bool, Error> {
+    use std::io::Write;
+    if !path.exists() {
+        return Ok(false);
+    }
+    if let Some(r) = crate::journal::last_record(path)? {
+        if r.kind == Kind::Exited {
+            return Ok(false);
+        }
+    }
+    let (seq, _) = crate::journal::recover(path)?;
+    let mut f = File::options().append(true).open(path)?;
+    let t = crate::record::now_ms();
+    writeln!(
+        f,
+        r#"{{"seq":{seq},"t":{t},"kind":"{}","data":{data}}}"#,
+        Kind::Exited.as_str()
+    )?;
+    f.sync_all()?;
+    Ok(true)
+}
+
 /// Create the runtime directory of a session (owner-only on Unix) and, on Unix, take a shared
 /// lock on it for the shim's lifetime (directory cleaners skip locked directories). The lock is
 /// best effort: a filesystem without `flock` on directories just gets no guard.

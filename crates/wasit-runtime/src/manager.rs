@@ -670,6 +670,7 @@ impl SessionManager {
                 .await
                 .map_err(|e| io_err("write session.json", e))?;
             let shim = store::shim_spec(cfg, desc.as_ref(), &dir, &file.spec)?;
+            crate::owner::record_start(&id, &dir, cfg.node.as_ref()).await;
             wasit_shim::spawn_detached(&shim)
                 .await
                 .map_err(|e| RuntimeError::Spawn(e.to_string()))
@@ -850,6 +851,18 @@ impl SessionManager {
             .get(&file.driver)
             .map_err(|e| e.to_string())?;
         let run = self.inner.cfg.session_run_dir(dir);
+        // A generation this node started before a reboot is ended durably first, so that it
+        // reads as stopped rather than as a shim that died (`crate::owner`).
+        let rebooted = match &self.inner.cfg.node {
+            Some(node) => crate::owner::end_if_rebooted(dir, &run, node)
+                .await
+                .unwrap_or_else(|e| {
+                    // The plain probe below still decides: the session then reads as lost.
+                    diag::adopt_failed(id, &format!("end the generation of an earlier boot: {e}"));
+                    false
+                }),
+            None => false,
+        };
         let state = wasit_shim::probe_at(dir, &run)
             .await
             .map_err(|e| e.to_string())?;
@@ -861,7 +874,9 @@ impl SessionManager {
             return Ok(true);
         }
         let phase = match state {
-            ShimState::Exited(info) if info.code == Some(0) => Phase::Exited { code: info.code },
+            ShimState::Exited(info) if info.code == Some(0) || rebooted => {
+                Phase::Exited { code: info.code }
+            }
             ShimState::Exited(info) => Phase::Failed {
                 reason: match (info.code, info.signal) {
                     (Some(c), _) => format!("the CLI exited with code {c}"),
@@ -1819,6 +1834,7 @@ impl SessionManager {
 
     /// Test support: takes every replay permit, so no offline build of a log progresses until
     /// the returned permit is dropped (a log stays `Building` with the prefix it holds).
+    #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub async fn hold_replays(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.inner

@@ -209,6 +209,78 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
+/// This node's identity: its machine key (as [`machine_key`] gives it for `explicit`), its kernel
+/// host name and its boot id.
+pub fn node_identity(explicit: Option<&str>) -> io::Result<crate::wire::NodeIdentity> {
+    Ok(crate::wire::NodeIdentity {
+        key: machine_key(explicit)?,
+        hostname: kernel_host_name(),
+        boot_id: boot_id(),
+    })
+}
+
+/// The kernel's own host name (Linux `/proc/sys/kernel/hostname`, macOS `kern.hostname`, Windows
+/// `COMPUTERNAME`), else [`host_name`]. Unlike [`host_name`] it ignores `$HOSTNAME`, which a
+/// shell may have inherited from another node; it is shown to people, never used as a key.
+pub fn kernel_host_name() -> String {
+    #[cfg(target_os = "linux")]
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
+    #[cfg(target_os = "macos")]
+    let kernel = sysctl("kern.hostname");
+    #[cfg(windows)]
+    let kernel = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let kernel: Option<String> = None;
+    kernel
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(host_name)
+}
+
+/// An id of the machine's current boot, different after every reboot; `None` when the platform
+/// gives none.
+///
+/// * Linux: `/proc/sys/kernel/random/boot_id` (a random UUID per boot).
+/// * macOS: `kern.bootsessionuuid` (a UUID per boot).
+/// * Windows: no boot id exists; the boot time is used instead (now minus `GetTickCount64`),
+///   rounded to 10 s against the jitter of the two readings, as `boot-time:<unix seconds>`. A
+///   reading next to a rounding boundary can differ by one step; that is harmless, because a
+///   boot mismatch only ends a generation whose shim does not hold its lock
+///   (`wasit_shim::end_lost_generation`), and a lock-less generation is not running anyway.
+pub fn boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok();
+    #[cfg(target_os = "macos")]
+    let id = sysctl("kern.bootsessionuuid");
+    #[cfg(windows)]
+    let id = windows_boot_time();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    let id: Option<String> = None;
+    id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+fn sysctl(name: &str) -> Option<String> {
+    let out = wasit_process::std_command("sysctl")
+        .args(["-n", name])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(windows)]
+fn windows_boot_time() -> Option<String> {
+    let up_ms = wasit_process::uptime_ms();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    let boot_s = now_ms.checked_sub(up_ms)? / 1000;
+    Some(format!("boot-time:{}", (boot_s + 5) / 10 * 10))
+}
+
 /// The machine-local runtime directory for application `app` (lowercase, e.g. `marsad`),
 /// created and checked. `explicit` (an override) is used as is, with the same checks.
 pub fn runtime_dir(app: &str, explicit: Option<&Path>) -> io::Result<PathBuf> {

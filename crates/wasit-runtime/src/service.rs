@@ -110,6 +110,7 @@ impl RuntimeService {
             os: std::env::consts::OS.into(),
             arch: std::env::consts::ARCH.into(),
             drivers,
+            node: cfg.node.clone(),
         };
         RuntimeService {
             manager,

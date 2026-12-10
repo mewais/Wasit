@@ -29,6 +29,14 @@ pub mod scan;
 #[cfg(windows)]
 pub mod winprobe;
 
+/// Milliseconds since the machine booted (`GetTickCount64`). Here because the callers forbid
+/// `unsafe`.
+#[cfg(windows)]
+pub fn uptime_ms() -> u64 {
+    // SAFETY: GetTickCount64 takes no arguments, touches no memory of ours and cannot fail.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
 /// Windows process-creation flags (values from the Windows SDK; usable on every platform so
 /// callers need no `cfg` to name them).
 pub mod flags {

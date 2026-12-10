@@ -36,7 +36,7 @@ use proc_windows as platform;
 
 pub use client::{read_journal, ClientOptions, RecordStream, ShimClient};
 pub use error::Error;
-pub use probe::{probe, probe_at, ShimState};
+pub use probe::{end_lost_generation, probe, probe_at, ShimState};
 pub use record::{ExitInfo, Kind, Record};
 pub use server::run;
 pub use spawn::{spawn_detached, ShimHandle, ShimOptions, ShimSpec};
