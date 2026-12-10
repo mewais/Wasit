@@ -46,8 +46,10 @@ wasit_diag::diag_enum! {
         Attached,
         /// A newer controller displaced it.
         Replaced,
-        /// Its socket stayed unwritable for the write timeout; it was disconnected.
-        SlowDropped,
+        /// It accepted no byte for the write timeout (no progress for N ms, a liveness check on
+        /// a dead or stuck controller); it was disconnected. A slow reader that keeps accepting
+        /// bytes is never dropped.
+        NoProgress,
         /// A write to it failed.
         WriteFailed,
         /// The connection ended.
@@ -111,8 +113,8 @@ wasit_diag::diag_events! {
         /// The readiness handshake with whoever launched the shim failed.
         #[diag(ev = "shim.ready_failed", lvl = warn)]
         ReadyFailed { stage: ReadyStage, error: ErrorInfo },
-        /// A controller connection event. `from_seq` with `attached`; `write_timeout_ms` with
-        /// `slow_dropped`; `error` with `write_failed`.
+        /// A controller connection event. `from_seq` with `attached`; `write_timeout_ms` (the
+        /// no-progress limit) with `no_progress`; `error` with `write_failed`.
         #[diag(ev = "shim.controller")]
         Controller {
             event: ControllerEvent,

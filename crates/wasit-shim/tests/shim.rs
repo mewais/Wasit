@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::*;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use wasit_shim::{probe, read_journal, Error, ExitInfo, Kind, ShimClient, ShimState, Sig};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -248,7 +248,9 @@ async fn new_controller_replaces_old() {
 }
 
 /// A controller that stops reading is disconnected; the child is never blocked; nothing is
-/// lost (the rest is in the journal).
+/// lost (the rest is in the journal). The drop is the no-progress liveness check: the peer
+/// accepted no byte for `write_timeout`, so it is logged as `no_progress`, not as a timeout of
+/// the batch it was writing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_controller_is_dropped_and_child_not_blocked() {
     const LINES: usize = 400_000;
@@ -271,14 +273,21 @@ async fn slow_controller_is_dropped_and_child_not_blocked() {
         await_pid_exit(h.shim_pid, T).await,
         "shim waited for a stalled controller"
     );
-    // The shim has exited, so its log is complete: the controller was dropped for not keeping up.
+    // The shim has exited, so its log is complete: the controller was dropped for making no
+    // progress at all, and no other drop reason was logged.
     let log = shim_log(d.path());
     let dropped: Vec<_> = events(&log, "shim.controller")
         .into_iter()
-        .filter(|r| r["event"] == "slow_dropped")
+        .filter(|r| r["event"] == "no_progress")
         .collect();
     assert_eq!(dropped.len(), 1, "log: {log:?}");
     assert_eq!(dropped[0]["write_timeout_ms"], 300);
+    assert!(
+        events(&log, "shim.controller")
+            .iter()
+            .all(|r| r["event"] != "slow_dropped"),
+        "log: {log:?}"
+    );
 
     // The stalled connection received only a prefix, gap-free.
     let mut rd = BufReader::new(rd);
@@ -318,6 +327,109 @@ async fn slow_controller_is_dropped_and_child_not_blocked() {
     let outs_before = last as usize - 1; // seq 1 is `spawned`
     assert_eq!(outs_before + texts(&rest, Kind::Out).len(), LINES);
     assert_eq!(rest.last().unwrap().exit_info().unwrap().code, Some(0));
+}
+
+/// A consumer that is slow but keeps accepting bytes is not dropped. The reader takes about
+/// 68 KiB/s (4 KiB every 60 ms) for 3× the write timeout, and each batch the child produces takes
+/// several timeouts to drain, so a whole-batch deadline would cut it mid-frame.
+///
+/// The rate is well above the 20 KiB/s of the design example on purpose: a Unix socket frees send
+/// space only when the reader has consumed a whole skb (up to about half the send buffer, ~100
+/// KiB), so a 20 KiB/s reader can leave the shim with no accepted byte for ~4 s (observed). A
+/// limit that short would drop a live reader at that rate, which is a property of the kernel
+/// granularity and is reported as such, not hidden by the test. The pacing is the test's own
+/// tokio interval, not a sleep-as-sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_but_progressing_reader_is_not_dropped() {
+    const WT: Duration = Duration::from_millis(3000);
+    let d = TempDir::new();
+    let mut sp = child_spec(d.path(), "yes", &["400000"]);
+    sp.options.controller_write_timeout = WT;
+    // Linger ends the shim when nothing is delivered for this long; this reader's accepts come
+    // in bursts, so a short linger would end the live stream and hide the drop under test.
+    sp.options.linger = Duration::from_secs(10);
+    let h = start_spec(sp).await;
+
+    let (mut rd, mut wr) = raw_connect(d.path()).await;
+    wr.write_all(b"{\"type\":\"attach\",\"from_seq\":1}\n")
+        .await
+        .unwrap();
+    let mut pace = tokio::time::interval(Duration::from_millis(60));
+    pace.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut chunk = [0u8; 4096];
+    let started = tokio::time::Instant::now();
+    let mut total = 0usize;
+    while started.elapsed() < WT * 3 {
+        pace.tick().await;
+        let n = tokio::time::timeout(T, rd.read(&mut chunk))
+            .await
+            .expect("reader stalled")
+            .unwrap();
+        assert!(
+            n > 0,
+            "shim dropped a progressing reader after {total} bytes"
+        );
+        total += n;
+    }
+    assert!(total > 0);
+
+    // Read the rest unpaced: the child may already have exited (its output is journaled far
+    // faster than the reader takes it), and the shim must end the stream itself, after
+    // `exited`, without having dropped this reader for lack of progress.
+    while tokio::time::timeout(T, rd.read(&mut chunk))
+        .await
+        .expect("stream did not end")
+        .unwrap()
+        > 0
+    {}
+    assert!(await_pid_exit(h.shim_pid, T).await, "shim did not exit");
+    let log = shim_log(d.path());
+    assert!(
+        events(&log, "shim.controller")
+            .iter()
+            .all(|r| r["event"] != "no_progress" && r["event"] != "slow_dropped"),
+        "log: {log:?}"
+    );
+}
+
+/// A reader that reads nothing is dropped once it has accepted no byte for `write_timeout`:
+/// the shim logs one `no_progress` with that timeout, closes the connection, and the child is
+/// never blocked by it. The stalled reader sees only what the kernel buffered before the stall.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_reader_is_dropped_after_write_timeout() {
+    let d = TempDir::new();
+    let mut sp = child_spec(d.path(), "yes", &["400000"]);
+    sp.options.controller_write_timeout = Duration::from_millis(400);
+    sp.options.linger = Duration::from_secs(1);
+    let h = start_spec(sp).await;
+
+    let (rd, mut wr) = raw_connect(d.path()).await;
+    wr.write_all(b"{\"type\":\"attach\",\"from_seq\":1}\n")
+        .await
+        .unwrap();
+    assert!(
+        await_pid_exit(h.child_pid, T).await,
+        "child blocked by a stalled reader"
+    );
+    assert!(
+        await_pid_exit(h.shim_pid, T).await,
+        "shim kept a reader that accepted nothing"
+    );
+    let log = shim_log(d.path());
+    let dropped: Vec<_> = events(&log, "shim.controller")
+        .into_iter()
+        .filter(|r| r["event"] == "no_progress")
+        .collect();
+    assert_eq!(dropped.len(), 1, "log: {log:?}");
+    assert_eq!(dropped[0]["write_timeout_ms"], 400);
+
+    // Closed by the shim: draining what was buffered ends in EOF, not in a read that waits.
+    let mut rd = BufReader::new(rd);
+    let mut sink = Vec::new();
+    tokio::time::timeout(T, rd.read_to_end(&mut sink))
+        .await
+        .expect("connection still open")
+        .unwrap();
 }
 
 /// A client whose consumer stops polling never blocks its own requests: the ack queued behind

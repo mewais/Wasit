@@ -16,7 +16,7 @@ pub struct ShimOptions {
     /// After `exited` is durable, keep serving until a controller has received it or no record
     /// was delivered to any controller for this long.
     pub linger: Duration,
-    /// Disconnect a controller whose socket stays unwritable this long.
+    /// Disconnect a controller that accepts no byte for this long (no-progress limit).
     pub controller_write_timeout: Duration,
     /// Cap on line payload bytes per record; longer lines are split (`partial: true`).
     pub max_record_bytes: usize,

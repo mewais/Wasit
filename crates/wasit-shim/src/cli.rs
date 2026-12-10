@@ -25,7 +25,8 @@ pub(crate) struct Config {
     /// After `exited` is durable, keep serving until a controller has received it or no record
     /// was delivered for this long.
     pub linger: Duration,
-    /// A frame write to the controller taking longer than this disconnects it.
+    /// A controller that accepts no byte for this long is disconnected (no-progress limit, not a
+    /// limit on how long a frame or batch may take).
     pub write_timeout: Duration,
     /// Maximum bytes of line payload per record.
     pub max_record: usize,

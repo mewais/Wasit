@@ -8,7 +8,8 @@
 //! with `seq >= from_seq` and then follows the watch channel — the file is the only source, so
 //! there is no file→live seam at all: no gap, no duplicate. The controller never slows the
 //! child: the pump lags behind the file instead, and a controller whose socket stays unwritable
-//! for `write_timeout` is disconnected (it re-attaches from its last seq).
+//! for `write_timeout` (no byte accepted in that time) is disconnected (it re-attaches from its
+//! last seq).
 
 use std::ffi::OsString;
 use std::io::{self, Write as _};
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncSeekExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
@@ -564,6 +565,70 @@ async fn pump_inner(shared: &Shared, from_seq: u64, out: &mpsc::Sender<Out>) -> 
     }
 }
 
+/// Why a batch did not reach the controller in full.
+enum WriteFailure {
+    /// The socket failed, or accepted zero bytes (`WriteZero`).
+    Io(io::Error),
+    /// The peer accepted no byte for the whole write timeout.
+    NoProgress,
+}
+
+/// Writes `batch` to the controller. `accepted` is called with the running count of bytes the
+/// peer has accepted, after each write that accepted any.
+///
+/// The timeout bounds each `write` call, and a call that accepts any bytes is progress: the next
+/// call gets a fresh timeout. So the limit is "no progress for `wt`", not "the whole batch within
+/// `wt`": a slow consumer that keeps reading is never cut mid-frame, while a stalled one is
+/// caught after `wt` of silence. A stall mid-frame leaves a torn last line at the peer; that
+/// cannot be avoided once bytes are accepted, and the connection is dead either way. A stall at
+/// a frame boundary closes the stream cleanly on that boundary.
+async fn write_progressing(
+    wr: &mut (impl AsyncWrite + Unpin),
+    batch: &[u8],
+    wt: Duration,
+    mut accepted: impl FnMut(usize),
+) -> Result<(), WriteFailure> {
+    let mut off = 0;
+    while off < batch.len() {
+        match timeout(wt, wr.write(&batch[off..])).await {
+            Ok(Ok(0)) => return Err(WriteFailure::Io(io::ErrorKind::WriteZero.into())),
+            Ok(Ok(n)) => {
+                off += n;
+                accepted(off);
+            }
+            Ok(Err(e)) => return Err(WriteFailure::Io(e)),
+            Err(_) => return Err(WriteFailure::NoProgress),
+        }
+    }
+    Ok(())
+}
+
+/// Publishes the seq of the last whole frame within the first `accepted` bytes of a batch. The
+/// delivery watermark (which the linger waits on) moves with the peer's progress, not with whole
+/// batches: a slow consumer's batch can take many timeouts to drain.
+fn mark_delivered(delivered: &watch::Sender<u64>, ends: &[(usize, Option<u64>)], accepted: usize) {
+    let max_seq = ends
+        .iter()
+        .take_while(|(end, _)| *end <= accepted)
+        .filter_map(|(_, seq)| *seq)
+        .max();
+    if let Some(s) = max_seq {
+        delivered.send_if_modified(|d| {
+            let newer = s > *d;
+            if newer {
+                *d = s;
+            }
+            newer
+        });
+    }
+}
+
+/// Appends one frame to a batch, recording where it ends and the seq it carries.
+fn push_frame(batch: &mut Vec<u8>, ends: &mut Vec<(usize, Option<u64>)>, o: &Out) {
+    batch.extend_from_slice(o.frame.as_bytes());
+    ends.push((batch.len(), o.seq));
+}
+
 async fn write_loop(
     shared: Arc<Shared>,
     mut wr: BoxWrite,
@@ -574,6 +639,8 @@ async fn write_loop(
     let mut shut = shared.shutdown.subscribe();
     let mut replaced_live = true;
     let mut batch: Vec<u8> = Vec::new();
+    // Each frame of `batch` as (end offset, seq): delivery is counted per whole frame.
+    let mut ends: Vec<(usize, Option<u64>)> = Vec::new();
     loop {
         tokio::select! {
             biased;
@@ -590,32 +657,23 @@ async fn write_loop(
             o = rx.recv() => {
                 let Some(first) = o else { break };
                 batch.clear();
-                batch.extend_from_slice(first.frame.as_bytes());
-                let mut max_seq = first.seq;
+                ends.clear();
+                push_frame(&mut batch, &mut ends, &first);
                 while batch.len() < MAX_WRITE_BATCH {
                     match rx.try_recv() {
-                        Ok(o) => {
-                            batch.extend_from_slice(o.frame.as_bytes());
-                            if o.seq.is_some() {
-                                max_seq = o.seq;
-                            }
-                        }
+                        Ok(o) => push_frame(&mut batch, &mut ends, &o),
                         Err(_) => break,
                     }
                 }
-                match timeout(wt, wr.write_all(&batch)).await {
-                    Ok(Ok(())) => {
-                        if let Some(s) = max_seq {
-                            shared.delivered.send_if_modified(|d| {
-                                let newer = s > *d;
-                                if newer {
-                                    *d = s;
-                                }
-                                newer
-                            });
-                        }
-                    }
-                    Ok(Err(e)) => {
+                // Only whole frames the peer accepted count as delivered, so a torn tail is
+                // re-sent by the re-attach that follows it.
+                let result = write_progressing(&mut wr, &batch, wt, |accepted| {
+                    mark_delivered(&shared.delivered, &ends, accepted)
+                })
+                .await;
+                match result {
+                    Ok(()) => {}
+                    Err(WriteFailure::Io(e)) => {
                         emit(ShimEvent::Controller {
                             event: ControllerEvent::WriteFailed,
                             from_seq: None,
@@ -624,9 +682,9 @@ async fn write_loop(
                         });
                         break;
                     }
-                    Err(_) => {
+                    Err(WriteFailure::NoProgress) => {
                         emit(ShimEvent::Controller {
-                            event: ControllerEvent::SlowDropped,
+                            event: ControllerEvent::NoProgress,
                             from_seq: None,
                             write_timeout_ms: Some(Ms::of(wt)),
                             error: None,
@@ -1133,4 +1191,85 @@ async fn supervise(mut r: Running) -> i32 {
         linger_ms,
     });
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{ready, Context, Poll};
+
+    use super::*;
+
+    /// Bytes a [`Paced`] writer accepts per call.
+    const CHUNK: usize = 1024;
+
+    /// A writer that accepts `CHUNK` bytes, then waits `gap` before it accepts again: a consumer
+    /// of a known pace, on tokio's clock.
+    struct Paced {
+        gap: Duration,
+        next: Pin<Box<tokio::time::Sleep>>,
+    }
+
+    impl Paced {
+        fn new(gap: Duration) -> Self {
+            Paced {
+                gap,
+                next: Box::pin(tokio::time::sleep(Duration::ZERO)),
+            }
+        }
+    }
+
+    impl AsyncWrite for Paced {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            ready!(this.next.as_mut().poll(cx));
+            this.next
+                .as_mut()
+                .reset(tokio::time::Instant::now() + this.gap);
+            Poll::Ready(Ok(buf.len().min(CHUNK)))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A slow writer whose batch takes many timeouts to drain is not cut: every write accepts
+    /// bytes within the timeout, so the no-progress limit never fires. 16 writes 20 ms apart take
+    /// 320 ms against a 100 ms limit, so a whole-batch deadline would fail this.
+    #[tokio::test]
+    async fn slow_writer_batch_longer_than_timeout_is_not_cut() {
+        let batch = vec![b'x'; 16 * CHUNK];
+        let mut w = Paced::new(Duration::from_millis(20));
+        let mut accepted = 0;
+        let r =
+            write_progressing(&mut w, &batch, Duration::from_millis(100), |n| accepted = n).await;
+        assert!(r.is_ok(), "a progressing writer was cut");
+        assert_eq!(accepted, batch.len());
+    }
+
+    /// A writer that accepts nothing after its first chunk is reported as no progress once the
+    /// timeout passes with no byte accepted. The bytes before the stall are reported as accepted,
+    /// so the caller can count the frames that went through whole.
+    #[tokio::test]
+    async fn stalled_writer_is_no_progress_after_the_timeout() {
+        let batch = vec![b'x'; 4 * CHUNK];
+        let mut w = Paced::new(Duration::from_secs(3600));
+        let mut accepted = 0;
+        let started = tokio::time::Instant::now();
+        let r =
+            write_progressing(&mut w, &batch, Duration::from_millis(100), |n| accepted = n).await;
+        assert!(matches!(r, Err(WriteFailure::NoProgress)));
+        assert_eq!(accepted, CHUNK);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }
