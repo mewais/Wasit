@@ -20,6 +20,14 @@
 //! in force only while it is the highest; after a revocation (or any other start) the session is
 //! continuable again, from any node, under the normal rules.
 //!
+//! A hand-over is claimed before its new session exists, never after: the successor must not
+//! run (and resume the conversation) unless the claim was won. So a daemon that dies between the
+//! claim and the successor's `session.json` leaves a hand-over to nothing. The node that made it
+//! repairs it ([`revoke_if_still_moved`]), on its daemon's start and on each scan of the other
+//! nodes' sessions: a hand-over to this node's key whose successor has no `session.json` and is
+//! not being launched right now is revoked like a failed launch. Only the claiming node may do
+//! this: another node cannot tell a dead launch from one still under way.
+//!
 //! Writes in another node's directory are kept to the claim itself: the temporary file is
 //! created inside `claims/` (never next to the session's own files) and removed right after the
 //! link; `claims/` itself is created only for a session of a build without claims.
@@ -212,6 +220,22 @@ pub(crate) async fn revoke(
     tokio::task::spawn_blocking(move || claim(&dir, moved + 1, &c))
         .await
         .map_err(io::Error::other)?
+}
+
+/// Revoke the hand-over to `to` if it is still the session's highest claim (blocking); returns
+/// whether this call revoked it.
+pub(crate) fn revoke_if_still_moved(
+    dir: &Path,
+    to: &MovedTo,
+    node: Option<NodeIdentity>,
+    reason: String,
+) -> io::Result<bool> {
+    match latest(dir)? {
+        Some((gen, c)) if c.moved_to.as_ref() == Some(to) => {
+            Ok(claim(dir, gen + 1, &Claim::revoking(node, reason))? == Outcome::Won)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// [`claim_next`] off the async runtime, for a start by `node`. Any failure refuses the start:

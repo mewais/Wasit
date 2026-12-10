@@ -145,6 +145,9 @@ struct Inner {
     /// The other nodes' sessions on the shared home, as last scanned (see [`crate::foreign`]);
     /// read-only, never in `sessions`.
     foreign: Mutex<BTreeMap<SessionId, crate::foreign::Foreign>>,
+    /// The successors of hand-overs this daemon is launching now (claim made, `launch` not
+    /// done): their missing `session.json` is not an interrupted hand-over.
+    handing_over: Mutex<HashSet<SessionId>>,
 }
 
 impl Drop for Inner {
@@ -318,6 +321,30 @@ fn ask_error(e: RuntimeError) -> CommandError {
     }
 }
 
+/// Marks a hand-over's successor as being launched for as long as it lives.
+struct HandingOver<'a> {
+    set: &'a Mutex<HashSet<SessionId>>,
+    id: SessionId,
+}
+
+impl<'a> HandingOver<'a> {
+    fn new(set: &'a Mutex<HashSet<SessionId>>, id: SessionId) -> Self {
+        set.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone());
+        HandingOver { set, id }
+    }
+}
+
+impl Drop for HandingOver<'_> {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
 /// Where a new session's conversation comes from, besides what its request says
 /// ([`SessionManager::launch`]).
 enum Origin {
@@ -456,6 +483,7 @@ impl SessionManager {
                 restarts: tokio::sync::Mutex::new(()),
                 exports: Exports::default(),
                 foreign: Mutex::new(BTreeMap::new()),
+                handing_over: Mutex::new(HashSet::new()),
             }),
         })
     }
@@ -863,8 +891,9 @@ impl SessionManager {
                 }
             }
         }
-        // Hand-overs made while this daemon was down.
-        self.refresh_moved().await;
+        // Hand-overs made while this daemon was down, and its own hand-overs a crash cut short
+        // (`refresh_foreign` also brings this node's sessions in line with their claims).
+        self.refresh_foreign().await;
         Ok(report)
     }
 
@@ -1043,7 +1072,10 @@ impl SessionManager {
             weak.upgrade()
                 .is_some_and(|i| lock(&i.sessions).contains_key(id))
         };
-        let now = crate::foreign::scan(&self.inner.cfg, &prev, is_local).await;
+        let mut now = crate::foreign::scan(&self.inner.cfg, &prev, is_local.clone()).await;
+        if self.revoke_interrupted_handovers(&now).await {
+            now = crate::foreign::scan(&self.inner.cfg, &now, is_local).await;
+        }
         for (id, f) in &now {
             if prev
                 .get(id)
@@ -1057,6 +1089,64 @@ impl SessionManager {
         }
         *lock_foreign(&self.inner.foreign) = now;
         self.refresh_moved().await;
+    }
+
+    /// Revoke the hand-overs this node made whose launch never committed (see
+    /// [`crate::claim`]): the latest claim of a foreign session names a successor under this
+    /// node's key that has no `session.json` and is not being launched. Returns whether any was.
+    async fn revoke_interrupted_handovers(
+        &self,
+        foreign: &BTreeMap<SessionId, crate::foreign::Foreign>,
+    ) -> bool {
+        let Some(node) = self.inner.cfg.node.clone() else {
+            return false;
+        };
+        let dangling: Vec<(SessionId, PathBuf, MovedTo, PathBuf)> = {
+            let launching = self
+                .inner
+                .handing_over
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            foreign
+                .iter()
+                .filter_map(|(id, f)| {
+                    let to = f.snapshot.moved_to.as_ref()?;
+                    (to.key == node.key && !launching.contains(&to.id)).then(|| {
+                        (
+                            id.clone(),
+                            f.dir.clone(),
+                            to.clone(),
+                            self.session_dir(&to.id).join(store::SESSION_FILE),
+                        )
+                    })
+                })
+                .collect()
+        };
+        if dangling.is_empty() {
+            return false;
+        }
+        let reason = format!("continue on {} was interrupted", node.hostname);
+        tokio::task::spawn_blocking(move || {
+            let mut any = false;
+            for (id, dir, to, successor) in dangling {
+                // A successor with its `session.json` was committed: the hand-over holds.
+                if successor.exists() {
+                    continue;
+                }
+                match crate::claim::revoke_if_still_moved(
+                    &dir,
+                    &to,
+                    Some(node.clone()),
+                    reason.clone(),
+                ) {
+                    Ok(done) => any |= done,
+                    Err(e) => diag::persist_failed(&id, &e),
+                }
+            }
+            any
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Bring this node's ended sessions in line with their claims: which another node
@@ -1607,6 +1697,9 @@ impl SessionManager {
             id: new_id.clone(),
             hostname: node.hostname.clone(),
         };
+        // In flight until `launch` is done: a scan meanwhile must not take the missing
+        // `session.json` for an interrupted hand-over.
+        let _in_flight = HandingOver::new(&self.inner.handing_over, new_id.clone());
         let moved_gen =
             crate::claim::claim_next_start(&f.dir, Some(node.clone()), Some(moved_to.clone()))
                 .await

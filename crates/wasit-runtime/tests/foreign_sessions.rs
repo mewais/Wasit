@@ -588,3 +588,74 @@ async fn owner_snapshot_keeps_moved_to_after_actor_update() {
     assert!(!s.continuable);
     a.delete(&moved.id).await.unwrap();
 }
+
+/// Write the hand-over claim `gen` of the session in `session`, as a daemon that died right
+/// after it would have left it.
+fn write_moved_claim(session: &Path, gen: u64, key: &str, to: &SessionId) {
+    let claim = serde_json::json!({
+        "node": node(key),
+        "nonce": format!("test-{gen}-{to}"),
+        "moved_to": {"key": key, "id": to, "hostname": format!("host-{key}")},
+    });
+    std::fs::write(
+        session.join("claims").join(gen.to_string()),
+        serde_json::to_vec(&claim).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_handover_is_revoked_on_restart() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let dangling = stopped_resumable(&b, &h.b).await;
+    let committed = stopped_resumable(&b, &h.b).await;
+    let others = stopped_resumable(&b, &h.b).await;
+    drop(b);
+    let dir = |id: &SessionId| h.b.join("sessions").join(id.as_str());
+
+    // A real successor on node A for `committed`.
+    let a = manager_on(&h.a, "a").await;
+    let successor = idle_session(&a, &h.a).await;
+    drop(a);
+    let nowhere = SessionId::random();
+    write_moved_claim(&dir(&dangling), 2, "a", &nowhere);
+    write_moved_claim(&dir(&committed), 2, "a", &successor);
+    write_moved_claim(&dir(&others), 2, "c", &SessionId::random());
+
+    share_agent_state(&h.b, &h.a);
+    // Node A's daemon starts again: only its own hand-over to nothing is revoked.
+    let a = manager_on(&h.a, "a").await;
+    let claims = claim_files(&dir(&dangling));
+    assert_eq!(claims.len(), 3, "{claims:?}");
+    assert_eq!(claims[2]["node"]["key"], "a");
+    assert_eq!(
+        claims[2]["revoked"], "continue on host-a was interrupted",
+        "{claims:?}"
+    );
+    let s = listed(&a, &dangling).await;
+    assert_eq!(s.moved_to, None);
+    assert!(s.continuable, "{:?}", s.not_continuable);
+
+    assert_eq!(claim_files(&dir(&committed)).len(), 2);
+    assert_eq!(listed(&a, &committed).await.moved_to.unwrap().id, successor);
+    // Another node's hand-over is that node's to repair, on any refresh.
+    a.refresh_foreign().await;
+    assert_eq!(claim_files(&dir(&others)).len(), 2);
+    assert_eq!(
+        listed(&a, &others).await.moved_to.unwrap().hostname,
+        "host-c"
+    );
+
+    // The repaired session continues normally.
+    let moved = a
+        .continue_session(&dangling)
+        .await
+        .unwrap()
+        .moved_to
+        .unwrap();
+    assert_eq!(claim_files(&dir(&dangling)).len(), 4);
+    wait_phase(&a, &moved.id, "idle").await;
+    a.delete(&moved.id).await.unwrap();
+    a.delete(&successor).await.unwrap();
+}
