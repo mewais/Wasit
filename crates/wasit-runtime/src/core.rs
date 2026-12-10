@@ -886,9 +886,13 @@ fn sync_subagents(subagents: &mut [SubagentInfo], tasks: &[wasit_core::TaskInfo]
 }
 
 /// Whether `rec` (an `exited` record) is the one the runtime appends for a generation whose node
-/// rebooted (`crate::owner::end_if_rebooted`).
+/// rebooted (`crate::owner::end_if_rebooted`), or that ran under an earlier machine key
+/// (`crate::rehome`): either is a stop, not a failure.
 fn ended_by_reboot(rec: &Record) -> bool {
-    rec.data.get("lost").and_then(|v| v.as_str()) == Some(crate::owner::REBOOTED)
+    matches!(
+        rec.data.get("lost").and_then(|v| v.as_str()),
+        Some(crate::owner::REBOOTED | crate::owner::MACHINE_CHANGED)
+    )
 }
 
 impl Core {

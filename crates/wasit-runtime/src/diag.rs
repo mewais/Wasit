@@ -96,6 +96,10 @@ wasit_diag::diag_events! {
         /// A temporary file of the host's setup could not be removed.
         #[diag(ev = "env.scratch_remove_failed", lvl = warn)]
         ScratchRemoveFailed { error: ErrorInfo },
+        /// A session or node directory of this machine's earlier key could not be moved here
+        /// (`crate::rehome`); it stays where it was.
+        #[diag(ev = "rehome.move_failed", lvl = warn)]
+        RehomeFailed { error: ErrorInfo },
         /// A driver could not be registered in the default registry (a build bug).
         #[diag(ev = "runtime.registry_error", lvl = error)]
         RegistryFailed { driver: Ident },
@@ -290,6 +294,13 @@ pub(crate) fn env_setup(ok: bool, ms: u64) {
 #[cfg(unix)]
 pub(crate) fn scratch_remove_failed(e: &io::Error) {
     wasit_diag::emit(&RuntimeEvent::ScratchRemoveFailed {
+        error: ErrorInfo::io(e),
+    });
+}
+
+/// A directory of this machine's earlier key could not be moved (`crate::rehome`).
+pub(crate) fn rehome_failed(e: &io::Error) {
+    wasit_diag::emit(&RuntimeEvent::RehomeFailed {
         error: ErrorInfo::io(e),
     });
 }

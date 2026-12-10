@@ -23,6 +23,10 @@ pub(crate) const OWNER_FILE: &str = "owner.json";
 /// The reason recorded in the `exited` record that ends a generation of a rebooted node.
 pub(crate) const REBOOTED: &str = "node rebooted";
 
+/// The reason recorded in the `exited` record that ends a generation this machine ran under an
+/// earlier machine key (`crate::rehome`).
+pub(crate) const MACHINE_CHANGED: &str = "machine changed";
+
 /// Record `node` as the owner of the session in `dir` (atomically, see the module doc).
 pub(crate) fn write(dir: &Path, node: &NodeIdentity) -> io::Result<()> {
     let body = serde_json::to_vec(node).map_err(io::Error::other)?;

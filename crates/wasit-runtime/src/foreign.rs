@@ -79,7 +79,7 @@ pub(crate) fn write_node_record(data_dir: &Path, node: &NodeIdentity) -> io::Res
 }
 
 /// The node record of the machine directory `machine_dir`, when it has a readable one.
-fn read_node_record(machine_dir: &Path) -> Option<NodeRecord> {
+pub(crate) fn read_node_record(machine_dir: &Path) -> Option<NodeRecord> {
     let bytes = std::fs::read(machine_dir.join(NODE_FILE)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
