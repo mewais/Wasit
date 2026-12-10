@@ -20,9 +20,24 @@
 //!    holds its lock (`wasit_shim::end_lost_generation`, the same guard as after a reboot);
 //! 3. the sibling's `wasl/` and `store/` move here when this machine has none yet.
 //!
+//! A session is moved only when no live owner holds its locks. The owner of a session, while it
+//! runs (the old key's daemon, or a shim it started), holds the derived log's `writer.lock`
+//! exclusively and the shim's `shim.lock` exclusively; a new daemon that found the log's
+//! `writer.lock` held would block in `flock` on it forever. So before the rename each of those
+//! two locks is taken with a non-blocking try: if either is held, the session is skipped and
+//! stays foreign (see [`Report::left`]). The taken locks are kept across the rename, so an owner
+//! racing the move cannot take them mid-move; the shim lock is given back before the generation
+//! is ended (which takes it itself), the writer lock after that. Nothing here waits on a lock.
+//!
+//! Wasit knows no lock file of the sibling's `wasl/` or `store/` directories (those belong to
+//! Marsad's layout, which this crate does not reference), so their move is not guarded by
+//! locks; it is still skipped when the destination exists.
+//!
 //! The old directory and its `node.json` are left; nothing is copied. A second run finds nothing
 //! left to move.
 
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::wire::SessionId;
@@ -140,17 +155,34 @@ async fn move_sessions(from: &Path, target: &Path, run_dir: &Path, report: &mut 
         if !entry.file_type().await.is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let to = target.join(id.as_str());
+        let (src, to) = (entry.path(), target.join(id.as_str()));
         if tokio::fs::symlink_metadata(&to).await.is_ok() {
             report.left.push((id, "the id is already local".into()));
             continue;
         }
-        if let Err(e) = tokio::fs::rename(entry.path(), &to).await {
+        let mut locks = match SessionLocks::take(&src, run_dir, &id) {
+            Ok(l) => l,
+            Err(Refused::Owned(what)) => {
+                report
+                    .left
+                    .push((id, format!("{what} is held by a live owner")));
+                continue;
+            }
+            Err(Refused::Io(e)) => {
+                crate::diag::rehome_failed(&e);
+                report.left.push((id, e.to_string()));
+                continue;
+            }
+        };
+        if let Err(e) = tokio::fs::rename(&src, &to).await {
             crate::diag::rehome_failed(&e);
             report.left.push((id, e.to_string()));
             continue;
         }
         report.adopted.push(id.clone());
+        // `end_lost_generation` takes the shim lock itself, so it must be given back first; the
+        // writer lock stays held until the generation is ended.
+        locks.shim.release();
         let run = lock_dir(run_dir, &to, &id);
         match wasit_shim::end_lost_generation(
             &to,
@@ -169,8 +201,89 @@ async fn move_sessions(from: &Path, target: &Path, run_dir: &Path, report: &mut 
     }
 }
 
-/// Where the shim lock of the moved session `dir` is: its runtime directory, else (a shim of a
-/// build that kept it in the data directory) the data directory, as `RuntimeConfig` resolves it.
+/// Why a session's locks could not all be taken.
+enum Refused {
+    /// A live owner holds this lock file (named for the report).
+    Owned(&'static str),
+    /// A lock file could not be opened or probed.
+    Io(io::Error),
+}
+
+/// The locks a live owner of a session holds while it runs, taken by [`SessionLocks::take`].
+struct SessionLocks {
+    /// Held (given back on drop) until the caller's end of the session's move.
+    _writer: Hold,
+    shim: Hold,
+}
+
+impl SessionLocks {
+    /// Takes the derived log's `writer.lock` (in `dir`) and the shim lock (see [`lock_dir`]) with
+    /// non-blocking exclusive tries. Either held by an owner refuses the whole session.
+    fn take(dir: &Path, run_dir: &Path, id: &SessionId) -> Result<Self, Refused> {
+        let writer = match Hold::try_take(&crate::eventlog::Paths::new(dir).dir.join(WRITER_LOCK)) {
+            Ok(Taken::Free(h)) => h,
+            Ok(Taken::Owned) => return Err(Refused::Owned(WRITER_LOCK)),
+            Err(e) => return Err(Refused::Io(e)),
+        };
+        let shim_path = lock_dir(run_dir, dir, id).join(wasit_shim::LOCK_FILE);
+        let shim = match Hold::try_take(&shim_path) {
+            Ok(Taken::Free(h)) => h,
+            Ok(Taken::Owned) => return Err(Refused::Owned(wasit_shim::LOCK_FILE)),
+            Err(e) => return Err(Refused::Io(e)),
+        };
+        Ok(Self {
+            _writer: writer,
+            shim,
+        })
+    }
+}
+
+/// Outcome of a non-blocking try on a lock file.
+enum Taken {
+    /// No live owner: held by this process now (`Hold(None)` when the file does not exist).
+    Free(Hold),
+    /// Held by a live owner.
+    Owned,
+}
+
+/// An exclusive lock taken by this process, given back explicitly by [`Hold::release`] (or on
+/// drop), not by closing the descriptor: see `wasit_shim::probe` on forked copies of a
+/// descriptor keeping a `flock` alive.
+struct Hold(Option<File>);
+
+impl Hold {
+    fn try_take(path: &Path) -> io::Result<Taken> {
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => Ok(Taken::Free(Hold(Some(f)))),
+                Err(TryLockError::WouldBlock) => Ok(Taken::Owned),
+                Err(TryLockError::Error(e)) => Err(e),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Taken::Free(Hold(None))),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(f) = self.0.take() {
+            // Nothing to do with a failed unlock: the descriptor is closed right after.
+            let _ = f.unlock();
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The derived log's writer lock file name (`eventlog`'s `LOCK_FILE`, which is private to it).
+const WRITER_LOCK: &str = "writer.lock";
+
+/// Where the shim lock of the session directory `dir` is: its runtime directory, else (a shim of
+/// a build that kept it in the data directory) the data directory, as `RuntimeConfig` resolves
+/// it. Called before the move and after it, which resolve the same file.
 fn lock_dir(run_dir: &Path, dir: &Path, id: &SessionId) -> PathBuf {
     let run = run_dir.join(SESSIONS_DIR).join(id.as_str());
     if !run.join(wasit_shim::LOCK_FILE).exists() && dir.join(wasit_shim::LOCK_FILE).exists() {
@@ -184,6 +297,8 @@ mod tests {
     use super::*;
 
     const HOST: &str = "box7";
+    /// Only a failure guard: a correct rehome returns at once, never waiting on a lock.
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
     const SPAWNED: &str = "{\"seq\":1,\"t\":1,\"kind\":\"spawned\",\"data\":{}}\n";
 
     struct Home {
@@ -260,18 +375,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_live_shim_lock_keeps_the_generation_running() {
+    async fn a_live_shim_lock_skips_the_session() {
         let h = home();
         h.node("old", HOST);
         let id = h.session("old", None);
         let run = h.run.join(SESSIONS_DIR).join(id.as_str());
         std::fs::create_dir_all(&run).unwrap();
         let lock = std::fs::File::create(run.join(wasit_shim::LOCK_FILE)).unwrap();
-        lock.lock().unwrap();
-        let r = h.run(HOST).await;
+        lock.try_lock().unwrap();
+        let r = tokio::time::timeout(TIMEOUT, h.run(HOST))
+            .await
+            .expect("rehome must not wait on a held lock");
+        assert!(r.adopted.is_empty() && r.ended.is_empty());
+        assert_eq!(r.left.len(), 1);
+        assert!(!h.local(&id).exists());
+        let old = h.machine("old").join(SESSIONS_DIR).join(id.as_str());
+        assert_eq!(journal(&old), SPAWNED);
+    }
+
+    #[tokio::test]
+    async fn locked_writer_lock_skips_the_session() {
+        let h = home();
+        h.node("old", HOST);
+        let id = h.session("old", None);
+        let old = h.machine("old").join(SESSIONS_DIR).join(id.as_str());
+        std::fs::create_dir_all(old.join("derived")).unwrap();
+        let owner = std::fs::File::create(old.join("derived").join("writer.lock")).unwrap();
+        owner.try_lock().unwrap();
+        let r = tokio::time::timeout(TIMEOUT, h.run(HOST))
+            .await
+            .expect("rehome must not wait on a held lock");
+        assert!(r.adopted.is_empty() && r.ended.is_empty());
+        assert_eq!(r.left.len(), 1);
+        assert!(r.left[0].1.contains(WRITER_LOCK));
+        assert!(!h.local(&id).exists());
+        assert_eq!(journal(&old), SPAWNED);
+        // The owner's lock is still its own: nothing was taken or released on its behalf.
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(old.join("derived").join(WRITER_LOCK))
+            .unwrap();
+        assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(owner);
+    }
+
+    #[tokio::test]
+    async fn unlocked_moves_as_before() {
+        let h = home();
+        h.node("old", HOST);
+        let id = h.session("old", None);
+        let old = h.machine("old").join(SESSIONS_DIR).join(id.as_str());
+        std::fs::create_dir_all(old.join("derived")).unwrap();
+        std::fs::File::create(old.join("derived").join(WRITER_LOCK)).unwrap();
+        let run = h.run.join(SESSIONS_DIR).join(id.as_str());
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::File::create(run.join(wasit_shim::LOCK_FILE)).unwrap();
+        let r = tokio::time::timeout(TIMEOUT, h.run(HOST))
+            .await
+            .expect("rehome must not wait on a lock");
         assert_eq!(r.adopted, vec![id.clone()]);
-        assert!(r.ended.is_empty());
-        assert_eq!(journal(&h.local(&id)), SPAWNED);
+        assert_eq!(r.ended, vec![id.clone()]);
+        assert!(r.left.is_empty());
+        // The locks were given back: the moved writer lock is free for its next owner.
+        let moved = h.local(&id).join("derived").join(WRITER_LOCK);
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(moved)
+            .unwrap();
+        f.try_lock().expect("writer lock released after the move");
     }
 
     #[tokio::test]
