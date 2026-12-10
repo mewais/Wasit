@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use futures::FutureExt;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use wasit_control::TraceId;
 use wasit_core::{Command, DriverDescriptor, ResumeMode, SpawnSpec};
@@ -170,6 +170,18 @@ pub(crate) struct ActorInit {
     pub event_log: Option<EventLog>,
     /// The session's hand-over to another node, as its stored snapshot last showed it.
     pub moved_to: Option<crate::wire::MovedTo>,
+    /// The manager's offline-replay permits: a catch-up from the journal file takes one, so
+    /// that a boot adopting many running sessions reads few journals at once.
+    pub replays: Arc<Semaphore>,
+}
+
+/// Where a loading actor reads history from (design C1/C2).
+enum Catchup {
+    /// From its source as it comes: a shim's attach stream, or a finished session's journal.
+    Source,
+    /// From the journal file of a running shim, at disk speed; at the file's end the actor
+    /// attaches the shim from the next seq for the live tail. The permit is held until then.
+    File(OwnedSemaphorePermit),
 }
 
 enum Op {
@@ -207,8 +219,12 @@ struct Pending {
 }
 
 enum Source {
-    Live(Arc<ShimClient>, RecordStream),
+    /// A live shim's stream, and the journal's last seq when it was attached from an adoption
+    /// (`None` for a re-attach or a new shim): the catch-up target, see `Actor::catchup_to`.
+    Live(Arc<ShimClient>, RecordStream, Option<u64>),
     Offline(RecordStream, ShimState),
+    /// The journal file of a running shim, read from its first record (see [`Catchup::File`]).
+    Catchup(RecordStream, OwnedSemaphorePermit),
     /// Could not reach a live shim; retry with backoff.
     Retry(String),
     /// A new process generation could not be spawned.
@@ -266,6 +282,14 @@ pub(crate) struct Actor {
     /// The seq of an exit record applied while loading: sealed by `finish_loading`, once the
     /// deferred messages (which may start a new generation) have been handled.
     seal_when_loaded: Option<u64>,
+    /// The catch-up target while loading from a live shim: the seq of the journal's last record
+    /// when the adoption attached. Everything up to it is history, so nothing a record says
+    /// ends the load before it (a session can have exited and been continued many times
+    /// over); only the boundary, the stream's end, or an `exited` record at or beyond it
+    /// (after which the attach note can never be journaled) does.
+    catchup_to: Option<u64>,
+    catchup: Catchup,
+    replays: Arc<Semaphore>,
     /// The cursor of the last event already in the event log: replaying the journal on start
     /// re-derives those events, and only the ones beyond this are appended.
     log_cursor: u64,
@@ -374,15 +398,42 @@ async fn sleep_until_opt(t: Option<Instant>) {
     }
 }
 
-/// Connect to a live shim and attach from `from`, or read the journal of a finished one.
-fn adopt_source(dir: PathBuf, run: PathBuf, from: u64) -> BoxFuture<'static, Source> {
+/// Connect to a live shim and attach from `from`, or read the journal of a finished one. A
+/// running shim's whole history (`from == 1`) is read from its journal file first instead:
+/// the shim serves an attach at the pace of one socket and cuts off a slow reader, while the
+/// file reads at disk speed (the attach follows at its end, see [`Catchup::File`]).
+fn adopt_source(
+    dir: PathBuf,
+    run: PathBuf,
+    from: u64,
+    replays: Arc<Semaphore>,
+) -> BoxFuture<'static, Source> {
     async move {
         match wasit_shim::probe_at(&dir, &run).await {
+            Ok(ShimState::Running) if from == 1 => {
+                // The semaphore is never closed.
+                let Ok(permit) = replays.acquire_owned().await else {
+                    return Source::Retry("replay permits closed".into());
+                };
+                match wasit_shim::read_journal(&dir, 1).await {
+                    Ok(s) => Source::Catchup(s, permit),
+                    Err(e) => Source::Retry(format!("read journal: {e}")),
+                }
+            }
             Ok(ShimState::Running) => match ShimClient::connect(&run).await {
                 Ok(c) => {
                     let c = Arc::new(c);
+                    // Read before attaching, so the target never lies beyond our attach note.
+                    let journal = dir.join("journal.ndjson");
+                    let target = tokio::task::spawn_blocking(move || {
+                        crate::manager::last_complete_seq(&journal)
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .flatten();
                     match c.attach(from).await {
-                        Ok(s) => Source::Live(c, s),
+                        Ok(s) => Source::Live(c, s, target),
                         Err(e) => Source::Retry(format!("attach: {e}")),
                     }
                 }
@@ -401,7 +452,7 @@ fn adopt_source(dir: PathBuf, run: PathBuf, from: u64) -> BoxFuture<'static, Sou
 fn reattach_source(client: Arc<ShimClient>, from: u64) -> BoxFuture<'static, Source> {
     async move {
         match client.attach(from).await {
-            Ok(s) => Source::Live(client, s),
+            Ok(s) => Source::Live(client, s, None),
             Err(e) => Source::Retry(format!("re-attach: {e}")),
         }
     }
@@ -417,7 +468,7 @@ fn spawn_source(spec: wasit_shim::ShimSpec, from: u64) -> BoxFuture<'static, Sou
             Ok(c) => {
                 let c = Arc::new(c);
                 match c.attach(from).await {
-                    Ok(s) => Source::Live(c, s),
+                    Ok(s) => Source::Live(c, s, None),
                     Err(e) => Source::Retry(format!("attach: {e}")),
                 }
             }
@@ -456,7 +507,12 @@ impl Actor {
         }
         let (file_tx, file_rx) = mpsc::unbounded_channel();
         let writer = tokio::spawn(persist(init.dir.clone(), init.file.clone(), file_rx));
-        let source = adopt_source(init.dir.clone(), init.cfg.session_run_dir(&init.dir), 1);
+        let source = adopt_source(
+            init.dir.clone(),
+            init.cfg.session_run_dir(&init.dir),
+            1,
+            init.replays.clone(),
+        );
         let start_earlier = init.file.earlier.clone();
         let mut event_log = init.event_log;
         let log_writer = event_log.as_mut().and_then(|l| l.take_writer());
@@ -493,6 +549,9 @@ impl Actor {
             pending: HashMap::new(),
             deferred: VecDeque::new(),
             seal_when_loaded: None,
+            catchup_to: None,
+            catchup: Catchup::Source,
+            replays: init.replays,
             log_cursor: 0,
             continuation: Continuation::Idle,
             start_trace: init.start_trace,
@@ -564,7 +623,17 @@ impl Actor {
 
     fn on_source(&mut self, s: Source) {
         match s {
-            Source::Live(client, stream) => {
+            Source::Live(client, stream, target) => {
+                // A re-attach keeps the adoption's target: seqs are the journal's own.
+                self.catchup_to = target.or(self.catchup_to);
+                // The file catch-up already applied the journal's end, an exit after which no
+                // attach note can follow: there is nothing more to wait for.
+                if self.loading
+                    && self.core.process_ended()
+                    && target.is_some_and(|t| t <= self.core.last_seq())
+                {
+                    self.finish_loading();
+                }
                 self.client = Some(client);
                 self.stream = Some(stream);
                 self.stream_is_live = true;
@@ -598,6 +667,12 @@ impl Actor {
                 for r in waiting.stops {
                     self.request_stop(r);
                 }
+            }
+            Source::Catchup(stream, permit) => {
+                self.stream = Some(stream);
+                self.stream_is_live = false;
+                self.offline_state = None;
+                self.catchup = Catchup::File(permit);
             }
             Source::Offline(stream, state) => {
                 self.stream = Some(stream);
@@ -679,6 +754,18 @@ impl Actor {
 
     fn stream_ended(&mut self) {
         self.stream = None;
+        if let Catchup::File(permit) = std::mem::replace(&mut self.catchup, Catchup::Source) {
+            // The end of the file, not of the shim: attach it for what follows (or, if it has
+            // gone meanwhile, read the rest of its journal offline).
+            drop(permit);
+            self.source = Some(adopt_source(
+                self.dir.clone(),
+                self.cfg.session_run_dir(&self.dir),
+                self.core.last_seq() + 1,
+                self.replays.clone(),
+            ));
+            return;
+        }
         if self.stream_is_live {
             self.drop_connection();
             if self.core.process_ended() {
@@ -699,6 +786,7 @@ impl Actor {
                 self.dir.clone(),
                 self.cfg.session_run_dir(&self.dir),
                 self.core.last_seq() + 1,
+                self.replays.clone(),
             ));
         } else {
             let state = self.offline_state.take();
@@ -811,8 +899,13 @@ impl Actor {
         // started (or is starting) the next generation, which unseals the log before its shim
         // can grow the journal. Sealing then would land after that unseal and leave the log
         // sealed while live.
+        // A seal also needs the process to have ended now: an exit read on the way to the end
+        // of a journal whose next generation still runs must never seal (see `on_record`).
         if let Some(seq) = self.seal_when_loaded.take() {
-            if self.continuation.is_idle() && self.spawn_after_close.is_none() {
+            if self.core.process_ended()
+                && self.continuation.is_idle()
+                && self.spawn_after_close.is_none()
+            {
                 self.seal_log(seq);
             }
         }
@@ -840,6 +933,19 @@ impl Actor {
             }
         }
         self.snapshot_dirty = true;
+        // A catch-up over a log that already holds this record's events wrote its blobs then:
+        // writing them again is only disk work (a blob is its content's id).
+        let derived = self.loading
+            && out
+                .events
+                .iter()
+                .chain(&out.earlier)
+                .map(|e| e.cursor)
+                .max()
+                .is_some_and(|c| c <= self.log_cursor);
+        if derived {
+            out.blobs.clear();
+        }
         for (id, bytes) in std::mem::take(&mut out.blobs) {
             crate::media::write_blob(&self.dir, id, bytes);
         }
@@ -847,6 +953,8 @@ impl Actor {
         let continued = if out.spawned {
             // A new process generation: an import given up on may go on with it.
             self.import_aborted = false;
+            // An exit read earlier in the journal is no longer how the session ends.
+            self.seal_when_loaded = None;
             // The core shows the new generation now.
             self.continuation.spawned()
         } else {
@@ -910,13 +1018,16 @@ impl Actor {
             self.outbox
                 .retain(|op| matches!(op, Op::Note { token: Some(_), .. }));
             // While loading, the seal waits for `finish_loading` (see there); a live exit seals
-            // at once.
+            // at once. An exit only ends the load at the catch-up target: before it, a later
+            // generation may follow (the load then ends at the boundary or the stream's end).
             if self.loading {
                 self.seal_when_loaded = Some(rec.seq);
+                if self.catchup_to.is_some_and(|t| rec.seq >= t) {
+                    self.finish_loading();
+                }
             } else {
                 self.seal_log(rec.seq);
             }
-            self.finish_loading();
         }
         if !self.core.handshake_pending() {
             self.handshake_deadline = None;
@@ -1275,6 +1386,7 @@ impl Actor {
                 self.dir.clone(),
                 self.cfg.session_run_dir(&self.dir),
                 self.core.last_seq() + 1,
+                self.replays.clone(),
             ));
         }
         let expired: Vec<String> = self
@@ -2229,6 +2341,7 @@ mod tests {
             start_trace: None,
             event_log: None,
             moved_to: None,
+            replays: Arc::new(Semaphore::new(1)),
         });
         // The initial adoption is over: the first generation ended.
         a.source = None;
@@ -2615,7 +2728,8 @@ mod tests {
         });
         assert!(a.last_published > 0, "the replay published nothing");
         assert!(answer.try_recv().is_err(), "answered while loading");
-        // The journal's exit record ends the load.
+        // The journal's exit record, its last one when the adoption attached, ends the load.
+        a.catchup_to = Some(2);
         a.on_record(Record {
             seq: 2,
             t: 2,
@@ -2646,6 +2760,425 @@ mod tests {
         assert!(matches!(refused.try_recv(), Ok(Err(RuntimeError::Busy(_)))));
         a.deferred.clear();
         a.loading = false;
+    }
+
+    /// A record of `kind` at `seq`, as the shim journals it.
+    fn rec(seq: u64, kind: Kind, data: serde_json::Value) -> Record {
+        Record {
+            seq,
+            t: seq,
+            kind,
+            data,
+            partial: false,
+        }
+    }
+
+    /// Two generations: the first exits (seq 3), the second is spawned and still runs, with a
+    /// gate pending in the first that a later record resolves.
+    fn two_generations() -> Vec<Record> {
+        vec![
+            rec(
+                1,
+                Kind::Spawned,
+                serde_json::json!({"pid": 7, "argv": ["claude"]}),
+            ),
+            rec(2, Kind::Err, serde_json::json!("one")),
+            rec(3, Kind::Exited, serde_json::json!({"code": 0})),
+            rec(
+                4,
+                Kind::Spawned,
+                serde_json::json!({"pid": 8, "argv": ["claude"]}),
+            ),
+            rec(5, Kind::Err, serde_json::json!("two")),
+            rec(6, Kind::Err, serde_json::json!("three")),
+        ]
+    }
+
+    /// An actor that is loading the journal from its start into a fresh core, with an event log
+    /// and a live subscriber, as an adoption of a running session does.
+    async fn loading_with_log() -> (Actor, Scratch, mpsc::Receiver<SessionEvent>) {
+        let (mut a, s) = ended();
+        a.core = Core::for_session(
+            a.desc.clone(),
+            &a.file.meta(),
+            Some(a.cfg.mode_hints.get(&a.file.meta().driver)),
+        );
+        let mut log = EventLog::open(&s.0, "test", 0, None).await.unwrap();
+        a.log_writer = log.take_writer();
+        a.event_log = Some(log);
+        a.loading = true;
+        a.stream_is_live = true;
+        let (sub, rx) = Subscriber::new(1 << 16);
+        a.subs.push(sub);
+        (a, s, rx)
+    }
+
+    /// The seal the actor's event log ended up with: `(journal_len, last_seq)` from `meta.json`,
+    /// once the writer has finished.
+    async fn written_seal(a: &mut Actor, dir: &std::path::Path) -> Option<u64> {
+        a.event_log = None;
+        if let Some(w) = a.log_writer.take() {
+            w.await.unwrap();
+        }
+        let meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("derived").join("meta.json")).unwrap())
+                .unwrap();
+        meta["seal"]["last_seq"].as_u64()
+    }
+
+    /// The bug this guards: an `exited` of the first generation ended the load at once, so the
+    /// actor published every later intermediate state and sealed the log with the first
+    /// generation's snapshot while the second ran.
+    #[tokio::test]
+    async fn two_generation_journal_stays_silent_until_end() {
+        let (mut a, s, mut sub) = loading_with_log().await;
+        a.catchup_to = Some(6);
+        let shown = a.snapshot_tx.subscribe();
+        let before = shown.borrow().clone();
+        let records = two_generations();
+        let last = records.len() - 1;
+        let mut flips = 0;
+        for (i, r) in records.into_iter().enumerate() {
+            let was = a.loading;
+            a.on_record(r);
+            a.publish_snapshot();
+            if was && !a.loading {
+                flips += 1;
+            }
+            if i < last {
+                assert!(a.loading, "loading ended at record {}", i + 1);
+                assert!(
+                    Arc::ptr_eq(&shown.borrow(), &before),
+                    "published while loading"
+                );
+                assert!(
+                    sub.try_recv().is_err(),
+                    "offered to a subscriber while loading"
+                );
+            }
+        }
+        // The attach note at the target + 1 is the boundary: the load ends there, once.
+        a.on_boundary();
+        assert_eq!(flips, 0);
+        assert!(!a.loading);
+        a.publish_snapshot();
+        assert_eq!(shown.borrow().generation, 2);
+        assert!(a.core.process_running());
+        assert!(a.seal_when_loaded.is_none());
+        assert_eq!(
+            written_seal(&mut a, &s.0).await,
+            None,
+            "sealed while generation 2 runs"
+        );
+    }
+
+    /// The same journal read offline (the shim gone): the load ends at the stream's end, not at
+    /// the first generation's exit, and nothing is sealed for a process that never exited.
+    #[tokio::test]
+    async fn two_generation_offline_journal_ends_loading_at_its_end() {
+        let (mut a, s, _sub) = loading_with_log().await;
+        a.stream_is_live = false;
+        for r in two_generations() {
+            a.on_record(r);
+            assert!(a.loading);
+        }
+        a.stream_ended();
+        assert!(!a.loading);
+        assert_eq!(written_seal(&mut a, &s.0).await, None);
+    }
+
+    /// A live shim whose process has exited cannot journal the attach note: the exit that is the
+    /// journal's last record at the catch-up target ends the load, and seals.
+    #[tokio::test]
+    async fn exit_as_last_record_still_finishes_loading() {
+        let (mut a, s, _sub) = loading_with_log().await;
+        let mut records = two_generations();
+        records.push(rec(7, Kind::Exited, serde_json::json!({"code": 0})));
+        a.catchup_to = Some(7);
+        for r in records {
+            assert!(a.loading);
+            a.on_record(r);
+        }
+        assert!(!a.loading, "the last exit did not end the load");
+        assert_eq!(a.core.snapshot().generation, 2);
+        assert_eq!(written_seal(&mut a, &s.0).await, Some(7));
+    }
+
+    /// One generation, ended: loads and seals as before.
+    #[tokio::test]
+    async fn single_generation_unchanged() {
+        let (mut a, s, _sub) = loading_with_log().await;
+        a.catchup_to = Some(3);
+        let records = two_generations().into_iter().take(3).collect::<Vec<_>>();
+        for r in records {
+            assert!(a.loading);
+            a.on_record(r);
+        }
+        assert!(!a.loading);
+        a.publish_snapshot();
+        assert!(matches!(a.snapshot_tx.borrow().phase, Phase::Exited { .. }));
+        assert_eq!(written_seal(&mut a, &s.0).await, Some(3));
+    }
+
+    /// A claude journal whose tool result carries an inline image (a blob), then more output.
+    fn journal_with_a_blob() -> Vec<Record> {
+        let data = wasit_core::content::b64_encode(&[7u8; 4096]);
+        let image = serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "image", "source": {"type": "base64", "data": data, "media_type": "image/png"}}
+            ]}
+        ]}});
+        let text = serde_json::json!({"type": "assistant", "message": {"id": "m1", "role": "assistant",
+            "content": [{"type": "text", "text": "seen"}]}});
+        let call = serde_json::json!({"type": "assistant", "message": {"id": "m0", "role": "assistant",
+            "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.png"}}]}});
+        let start = RuntimeNote::Start {
+            spec: Box::new(SpawnSpec::default()),
+            trace: None,
+            earlier: None,
+        };
+        vec![
+            rec(
+                1,
+                Kind::Spawned,
+                serde_json::json!({"pid": 7, "argv": ["claude"]}),
+            ),
+            rec(2, Kind::Note, start.to_value()),
+            rec(3, Kind::Out, serde_json::json!(call.to_string())),
+            rec(4, Kind::Out, serde_json::json!(image.to_string())),
+            rec(5, Kind::Out, serde_json::json!(text.to_string())),
+            rec(6, Kind::Exited, serde_json::json!({"code": 0})),
+        ]
+    }
+
+    /// Every file under the session's blob store.
+    fn blob_files(dir: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(crate::media::blobs_dir(dir))
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    /// An actor catching up over an event log that already holds every event of the journal
+    /// (a restart) redoes none of the derived work: no blob written, nothing appended.
+    #[tokio::test]
+    async fn catch_up_with_complete_derived_log_writes_no_blobs_and_no_log_appends() {
+        // First load: the log and the blob store are derived.
+        let (mut a, s, _sub) = loading_with_log().await;
+        a.catchup_to = Some(6);
+        for r in journal_with_a_blob() {
+            a.on_record(r);
+        }
+        assert!(!a.loading);
+        assert_eq!(written_seal(&mut a, &s.0).await, Some(6));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while blob_files(&s.0).is_empty() {
+            assert!(Instant::now() < deadline, "the first load wrote no blob");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let paths = crate::eventlog::Paths::new(&s.0);
+        let events = std::fs::read(&paths.events).unwrap();
+        assert!(!events.is_empty());
+        std::fs::remove_dir_all(crate::media::blobs_dir(&s.0)).unwrap();
+
+        // The restart: a fresh core over the complete log.
+        a.core = Core::for_session(
+            a.desc.clone(),
+            &a.file.meta(),
+            Some(a.cfg.mode_hints.get(&a.file.meta().driver)),
+        );
+        let mut log = EventLog::open(&s.0, "test", 0, None).await.unwrap();
+        a.log_writer = log.take_writer();
+        a.event_log = Some(log);
+        a.log_cursor = crate::replay::last_cursor(&paths).await.unwrap();
+        assert!(a.log_cursor > 0);
+        a.loading = true;
+        a.catchup_to = None;
+        for r in journal_with_a_blob() {
+            a.on_record(r);
+        }
+        a.event_log = None;
+        if let Some(w) = a.log_writer.take() {
+            w.await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(blob_files(&s.0).is_empty(), "a blob was written again");
+        assert_eq!(
+            std::fs::read(&paths.events).unwrap(),
+            events,
+            "the log was appended to"
+        );
+    }
+
+    /// A claude journal of `n` records with a realistic mix: prompts, assistant text, tool calls
+    /// with large results (a few very large), subagent scopes, and a new process generation
+    /// every quarter. Returns its size in bytes.
+    fn write_realistic_journal(path: &std::path::Path, n: u64) -> u64 {
+        use std::io::Write as _;
+        struct Journal {
+            w: std::io::BufWriter<std::fs::File>,
+            seq: u64,
+            bytes: u64,
+        }
+        impl Journal {
+            fn put(&mut self, kind: Kind, data: serde_json::Value) {
+                self.seq += 1;
+                let line = serde_json::to_string(&rec(self.seq, kind, data)).unwrap();
+                writeln!(self.w, "{line}").unwrap();
+                self.bytes += line.len() as u64 + 1;
+            }
+        }
+        let mut j = Journal {
+            w: std::io::BufWriter::new(std::fs::File::create(path).unwrap()),
+            seq: 0,
+            bytes: 0,
+        };
+        let generation_every = (n / 4).max(8);
+        let start = || {
+            RuntimeNote::Start {
+                spec: Box::new(SpawnSpec::default()),
+                trace: None,
+                earlier: None,
+            }
+            .to_value()
+        };
+        let out = |v: serde_json::Value| serde_json::json!(v.to_string());
+        let filler = "lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(80);
+        j.put(
+            Kind::Spawned,
+            serde_json::json!({"pid": 7, "argv": ["claude"]}),
+        );
+        j.put(Kind::Note, start());
+        let mut i = 0u64;
+        while j.seq < n - 1 {
+            i += 1;
+            if j.seq.is_multiple_of(generation_every) && j.seq + 3 < n {
+                j.put(Kind::Exited, serde_json::json!({"code": 0}));
+                j.put(
+                    Kind::Spawned,
+                    serde_json::json!({"pid": 7 + i, "argv": ["claude"]}),
+                );
+                j.put(Kind::Note, start());
+                continue;
+            }
+            let call = format!("toolu_{i}");
+            let line = match i % 10 {
+                0 => serde_json::json!({"type": "user", "message": {"role": "user",
+                    "content": [{"type": "text", "text": format!("prompt {i}")}]}}),
+                1..=3 => {
+                    serde_json::json!({"type": "assistant", "message": {"id": format!("m{i}"),
+                    "role": "assistant", "content": [{"type": "text", "text": &filler[..400]}]}})
+                }
+                4 => serde_json::json!({"type": "assistant", "message": {"id": format!("m{i}"),
+                    "role": "assistant", "content": [{"type": "tool_use", "id": call,
+                    "name": "Bash", "input": {"command": "cat big.log"}}]}}),
+                5 => {
+                    // Mostly ~4 KB results, one in fifty a large one (~45 KB).
+                    let size = if i % 500 == 5 {
+                        filler.len() * 10
+                    } else {
+                        4000
+                    };
+                    let text: String = filler.chars().cycle().take(size).collect();
+                    serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": format!("toolu_{}", i - 1), "content": text}]}})
+                }
+                6 => serde_json::json!({"type": "assistant", "message": {"id": format!("m{i}"),
+                    "role": "assistant", "content": [{"type": "tool_use", "id": call,
+                    "name": "Task", "input": {"description": "sub", "prompt": "look"}}]}}),
+                7 => {
+                    serde_json::json!({"type": "assistant", "parent_tool_use_id": format!("toolu_{}", i - 1),
+                    "message": {"id": format!("m{i}"), "content": [{"type": "text", "text": &filler[..600]}]}})
+                }
+                8 => {
+                    serde_json::json!({"type": "user", "parent_tool_use_id": format!("toolu_{}", i - 2),
+                    "message": {"role": "user", "content": [{"type": "tool_result",
+                    "tool_use_id": format!("toolu_{}", i - 2), "content": &filler[..1200]}]}})
+                }
+                _ => serde_json::json!({"type": "assistant", "message": {"id": format!("m{i}"),
+                    "role": "assistant", "content": [{"type": "text", "text": &filler[..200]}]}}),
+            };
+            j.put(Kind::Out, out(line));
+        }
+        j.put(Kind::Exited, serde_json::json!({"code": 0}));
+        j.w.flush().unwrap();
+        j.bytes
+    }
+
+    /// Time to read and parse the journal alone, and to load it through the actor as an
+    /// adoption of a running session does (file catch-up, with an event log): `(parse, load)`.
+    async fn measure_load(n: u64) -> (Duration, Duration, u64) {
+        let (mut a, s, _sub) = loading_with_log().await;
+        a.subs.clear();
+        a.stream_is_live = false;
+        let bytes = write_realistic_journal(&s.0.join("journal.ndjson"), n);
+
+        let t = std::time::Instant::now();
+        let mut stream = wasit_shim::read_journal(&s.0, 1).await.unwrap();
+        let mut count = 0u64;
+        while let Some(r) = stream.next().await {
+            r.unwrap();
+            count += 1;
+        }
+        let parse = t.elapsed();
+        assert_eq!(count, n);
+
+        let t = std::time::Instant::now();
+        let permit = a.replays.clone().acquire_owned().await.unwrap();
+        a.on_source(Source::Catchup(
+            wasit_shim::read_journal(&s.0, 1).await.unwrap(),
+            permit,
+        ));
+        // As `run` drives it: records, then the source that follows the file's end (no shim
+        // runs here, so the rest of the journal is read offline and ends the load).
+        while a.loading {
+            if a.stream.is_some() {
+                let item = next_record(&mut a.stream).await;
+                a.on_stream_item(item);
+            } else if let Some(src) = a.source.take() {
+                let src = src.await;
+                a.on_source(src);
+            } else {
+                panic!("loading with nothing to read");
+            }
+        }
+        let load = t.elapsed();
+        assert_eq!(a.core.last_seq(), n);
+        assert!(
+            a.core.snapshot().generation >= 4,
+            "{}",
+            a.core.snapshot().generation
+        );
+        drop(s);
+        (parse, load, bytes)
+    }
+
+    /// B4 of the transcript-loading design: a 300k-record (~300 MB) journal. Run with
+    /// `cargo test --release -p wasit-runtime --lib -- --ignored load_300k_records`.
+    #[tokio::test]
+    #[ignore = "measurement: ~300 MB journal, run in release"]
+    async fn load_300k_records() {
+        let (parse, load, bytes) = measure_load(300_000).await;
+        eprintln!(
+            "300k records, {} MB: read+parse {parse:?}, load (parse+apply+log) {load:?}, apply ~{:?}",
+            bytes / 1_000_000,
+            load.saturating_sub(parse)
+        );
+    }
+
+    /// The CI guard of [`load_300k_records`]: 30k records load in under 2 s (release; a
+    /// debug build is given ten times that).
+    #[tokio::test]
+    async fn load_30k_records_quickly() {
+        let (parse, load, bytes) = measure_load(30_000).await;
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_secs(2)
+        };
+        assert!(
+            load < budget,
+            "30k records ({bytes} B): parse {parse:?}, load {load:?} over {budget:?}"
+        );
     }
 
     /// A prompt journaled into the window of a continue whose process ends at once is refused by

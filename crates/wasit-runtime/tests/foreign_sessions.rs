@@ -115,7 +115,7 @@ async fn foreign_stopped_session_listed_as_stopped() {
         s.node,
         Some(SessionNode {
             key: "b".into(),
-            hostname: "host-b".into()
+            hostname: Some("host-b".into())
         })
     );
     assert!(!s.phase.is_live(), "{:?}", s.phase);
@@ -139,7 +139,7 @@ async fn foreign_running_session_listed_elsewhere_with_node() {
     let a = manager_on(&h.a, "a").await;
     let s = listed(&a, &id).await;
     assert_eq!(s.placement, Placement::Elsewhere);
-    assert_eq!(s.node.as_ref().unwrap().hostname, "host-b");
+    assert_eq!(s.node.as_ref().unwrap().hostname.as_deref(), Some("host-b"));
     assert_eq!(s.node.as_ref().unwrap().key, "b");
     assert_eq!(s.pid, None);
     assert!(!s.continuable && !s.can_interrupt);
@@ -658,4 +658,112 @@ async fn interrupted_handover_is_revoked_on_restart() {
     wait_phase(&a, &moved.id, "idle").await;
     a.delete(&moved.id).await.unwrap();
     a.delete(&successor).await.unwrap();
+}
+
+/// A running session of node B made to look like one from before owner records existed.
+async fn ownerless_session(b: &SessionManager, h: &Home) -> SessionId {
+    let id = idle_session(b, &h.b).await;
+    std::fs::remove_file(h.b.join("sessions").join(id.as_str()).join("owner.json")).unwrap();
+    id
+}
+
+#[tokio::test]
+async fn sibling_without_owner_record_is_unknown_not_running() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = ownerless_session(&b, &h).await;
+    // B's machine record is gone too (a node whose daemon predates it): nothing names it.
+    std::fs::remove_file(h.b.join("node.json")).unwrap();
+
+    let a = manager_on(&h.a, "a").await;
+    let s = listed(&a, &id).await;
+    assert_eq!(s.placement, Placement::UnknownElsewhere);
+    // The key is known (it names the directory); the host name is not, and is not the key.
+    assert_eq!(
+        s.node,
+        Some(SessionNode {
+            key: "b".into(),
+            hostname: None,
+        })
+    );
+    assert_eq!(s.pid, None);
+    assert!(!s.continuable && !s.can_interrupt);
+    assert_eq!(
+        serde_json::to_value(&s).unwrap()["placement"],
+        "unknown_elsewhere"
+    );
+    drop(a);
+    b.delete(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn node_json_written_at_boot_and_named_by_siblings() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.b.join("node.json")).unwrap()).unwrap();
+    assert_eq!(rec["key"], "b");
+    assert_eq!(rec["hostname"], "host-b");
+    assert_eq!(rec["boot_id"], "boot-1");
+    assert!(rec["last_seen_ms"].as_u64().unwrap() > 0, "{rec}");
+    // No temporary file is left beside it.
+    let names: Vec<_> = std::fs::read_dir(&h.b)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(!names.iter().any(|n| n.ends_with(".tmp")), "{names:?}");
+    let id = ownerless_session(&b, &h).await;
+
+    let a = manager_on(&h.a, "a").await;
+    assert!(h.a.join("node.json").exists());
+    let s = listed(&a, &id).await;
+    assert_eq!(s.placement, Placement::UnknownElsewhere);
+    assert_eq!(
+        s.node,
+        Some(SessionNode {
+            key: "b".into(),
+            hostname: Some("host-b".into())
+        })
+    );
+    drop(a);
+    b.delete(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_elsewhere_refuses_commands() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = ownerless_session(&b, &h).await;
+    let dir = h.b.join("sessions").join(id.as_str());
+
+    let a = manager_on(&h.a, "a").await;
+    assert_eq!(listed(&a, &id).await.placement, Placement::UnknownElsewhere);
+    let before = tree(&dir);
+    match a.command(&id, Command::prompt("hi")).await {
+        Err(CommandError::Rejected { reason }) => {
+            assert!(reason.contains("open it there"), "{reason}");
+            assert!(reason.contains("host-b"), "{reason}");
+            assert!(!reason.contains("runs on"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    for r in [
+        a.stop(&id).await,
+        a.rename(&id, Some("x".into())).await,
+        a.delete(&id).await,
+    ] {
+        match r {
+            Err(RuntimeError::InvalidState(reason)) => {
+                assert!(reason.contains("state is unknown"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(a.continue_session(&id).await.is_err());
+    // Its history stays readable.
+    a.history(&id, None, 50).await.unwrap();
+    assert!(dir.exists());
+    assert_eq!(tree(&dir), before);
+    drop(a);
+    b.delete(&id).await.unwrap();
 }

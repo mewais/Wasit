@@ -61,7 +61,7 @@ pub type SessionEventStream = EventStream<SessionEvent>;
 /// Stream of `host.sessions` events with their cursors.
 pub type HostEventStream = EventStream<(String, HostEvent)>;
 
-fn last_complete_seq(path: &Path) -> io::Result<Option<u64>> {
+pub(crate) fn last_complete_seq(path: &Path) -> io::Result<Option<u64>> {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -470,6 +470,19 @@ impl SessionManager {
                 )));
             }
         }
+        if let Some(node) = cfg.node.clone() {
+            // Lets siblings on a shared home name this machine (see `crate::foreign`). Best
+            // effort: without it they say "another machine".
+            let dir = cfg.data_dir.clone();
+            let written =
+                tokio::task::spawn_blocking(move || crate::foreign::write_node_record(&dir, &node))
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|r| r);
+            if let Err(e) = written {
+                tracing::warn!(error = %e, "could not write node.json");
+            }
+        }
         let feed = HostFeed::new();
         let feed_task = tokio::spawn(feed.clone().run());
         Ok(SessionManager {
@@ -830,6 +843,7 @@ impl SessionManager {
             start_trace,
             event_log,
             moved_to: e.snapshot.borrow().moved_to.clone(),
+            replays: self.inner.replays.clone(),
         });
         let writer = actor.take_writer();
         let log_writer = actor.take_log_writer();

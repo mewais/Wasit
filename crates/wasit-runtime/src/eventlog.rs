@@ -317,7 +317,7 @@ impl Paths {
         self.dir.join(INDEX_DIR)
     }
 
-    fn new(dir: &Path) -> Self {
+    pub(crate) fn new(dir: &Path) -> Self {
         let dir = dir.join("derived");
         Paths {
             events: dir.join(EVENTS_FILE),
@@ -615,7 +615,8 @@ fn stream_events(
 }
 
 /// The snapshot a sealed log holds for a finished session, read from `meta.json` alone: `None`
-/// unless the log was written in this `FORMAT` and sealed at `journal_len` bytes of the journal.
+/// unless the log was written in this `FORMAT` and sealed at `journal_len` bytes of the journal
+/// and at its last record's seq.
 /// Takes no lock and changes nothing; a writer that opens the log later recovers it as usual.
 pub(crate) async fn sealed_snapshot(
     session_dir: &Path,
@@ -628,7 +629,17 @@ pub(crate) async fn sealed_snapshot(
         return None;
     }
     let seal = meta.seal?;
-    (seal.journal_len == journal_len).then_some(*seal.snapshot)
+    if seal.journal_len != journal_len {
+        return None;
+    }
+    // The length alone is not enough: a seal written for an earlier generation's exit after
+    // the whole journal was on disk has the right length and the wrong end.
+    let journal = session_dir.join("journal.ndjson");
+    let last_seq = tokio::task::spawn_blocking(move || crate::manager::last_complete_seq(&journal))
+        .await
+        .ok()?
+        .ok()?;
+    (last_seq == Some(seal.last_seq)).then_some(*seal.snapshot)
 }
 
 /// A page of another node's derived log, read without its writer lock and without creating,
@@ -918,7 +929,7 @@ fn recover(
     // reads must not see a prefix as the whole.
     let mut state = LogState::Building;
     if let Some(seal) = meta.seal.as_ref() {
-        if seal.journal_len == journal_len {
+        if seal.journal_len == journal_len && last_seq == Some(seal.last_seq) {
             state = LogState::Ready;
         } else if seal.journal_len > journal_len {
             // The journal is shorter than the one the log was sealed for: it was replaced or
@@ -1616,6 +1627,44 @@ mod tests {
         let meta = read_meta(&paths.meta).unwrap().unwrap();
         assert!(meta.seal.is_none());
         assert_ne!(meta.epoch.unwrap(), "aaaa");
+    }
+
+    /// A seal written for a first generation's exit after the whole two-generation journal was
+    /// on disk: its length matches, its last seq does not. Neither the adoption's quick read nor
+    /// the writer's recovery may take it as complete.
+    #[tokio::test]
+    async fn bad_seal_with_lower_last_seq_is_ignored_at_adopt() {
+        let dir = temp();
+        let paths = Paths::new(dir.path());
+        fs::create_dir_all(&paths.dir).await.unwrap();
+        let journal: String = [
+            r#"{"seq":1,"t":1,"kind":"spawned","data":{"pid":7,"argv":["claude"]}}"#,
+            r#"{"seq":2,"t":2,"kind":"exited","data":{"code":0}}"#,
+            r#"{"seq":3,"t":3,"kind":"spawned","data":{"pid":8,"argv":["claude"]}}"#,
+        ]
+        .map(|l| format!("{l}\n"))
+        .concat();
+        std::fs::write(dir.path().join("journal.ndjson"), &journal).unwrap();
+        let len = journal.len() as u64;
+        let seal = |last_seq| Meta {
+            format: FORMAT,
+            build: "b".into(),
+            epoch: Some("aaaa".into()),
+            seal: Some(Seal {
+                journal_len: len,
+                last_seq,
+                snapshot: Box::new(dummy_snapshot()),
+            }),
+        };
+        write_meta(&paths.meta, &seal(2)).unwrap();
+        assert!(sealed_snapshot(dir.path(), len).await.is_none());
+        let log = EventLog::open(dir.path(), "b", len, Some(3)).await.unwrap();
+        assert!(matches!(*log.state.borrow(), LogState::Building));
+        assert!(read_meta(&paths.meta).unwrap().unwrap().seal.is_none());
+        drop(log);
+        // The good seal still counts.
+        write_meta(&paths.meta, &seal(3)).unwrap();
+        assert!(sealed_snapshot(dir.path(), len).await.is_some());
     }
 
     #[tokio::test]

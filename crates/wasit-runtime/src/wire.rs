@@ -666,6 +666,12 @@ pub enum Placement {
     /// Another node's session whose journal ends with an exit record: it stopped there. Its
     /// history can be read here; it cannot be continued from this node.
     StoppedElsewhere,
+    /// A session in another machine's directory on this shared home that has no owner record
+    /// (`owner.json`, written by builds since then) and no exit record: nothing durable says
+    /// whether it runs, stopped or died with its node, so its state is unknown (never shown as
+    /// running). Its `node` names that machine only when the machine's `node.json` exists. Only
+    /// its history can be read here; nothing else applies (not even delete).
+    UnknownElsewhere,
 }
 
 impl Placement {
@@ -702,8 +708,11 @@ pub struct ContinueReply {
 pub struct SessionNode {
     /// The node's machine key (its `machines/<key>` directory name).
     pub key: String,
-    /// The node's host name, as its owner record names it (the key when there is none).
-    pub hostname: String,
+    /// The node's host name, as its owner record or machine record names it. `None` when neither
+    /// names it: the machine key is never substituted here (it is `key`'s job alone), so a reader
+    /// that wants a display name must say "another machine" itself. Omitted on the wire when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 /// The lineage of a forked session: the session it was forked from and the conversation it

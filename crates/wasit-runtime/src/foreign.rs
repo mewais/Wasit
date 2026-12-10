@@ -8,9 +8,15 @@
 //! files alone:
 //!
 //! * its journal ends with an `exited` record → it stopped there ([`Placement::StoppedElsewhere`]);
-//! * otherwise → as far as this node can tell, it runs there ([`Placement::Elsewhere`]). A node
-//!   that went down leaves its sessions so until its daemon starts again (design: errs toward
-//!   "still running there").
+//! * otherwise, when its `owner.json` names the node that started it → as far as this node can
+//!   tell, it runs there ([`Placement::Elsewhere`]). A node that went down leaves its sessions
+//!   so until its daemon starts again (design: errs toward "still running there");
+//! * otherwise (no owner record: written before owner records existed) → its state is unknown
+//!   ([`Placement::UnknownElsewhere`]). A journal without an exit record is all such a session
+//!   has, and an unclean death leaves exactly that, so it is never called running.
+//!
+//! Each daemon records its node in its own directory at start (`machines/<key>/node.json`,
+//! [`write_node_record`]), so a session without an owner record can still name its machine.
 //!
 //! Siblings are scanned on demand (a session list, a host-feed subscription, a request naming a
 //! session this daemon does not own), never by a timer. A directory watch would not help: inotify
@@ -23,11 +29,66 @@ use std::sync::Arc;
 
 use crate::config::RuntimeConfig;
 use crate::core::blank_snapshot;
-use crate::wire::{MovedTo, Phase, Placement, SessionId, SessionNode, SessionSnapshot};
+use crate::wire::{
+    MovedTo, NodeIdentity, Phase, Placement, SessionId, SessionNode, SessionSnapshot,
+};
+
+/// `machines/<key>/node.json`: which machine a data directory belongs to, written by that
+/// machine's daemon at its start. Siblings read it only to name the machine.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NodeRecord {
+    pub key: String,
+    pub hostname: String,
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    /// When the daemon that wrote it started (ms since the Unix epoch).
+    pub last_seen_ms: u64,
+}
+
+/// Record `node` in this daemon's own data directory (temporary file renamed into place, so a
+/// sibling reading over NFS sees a whole record). Never called on a sibling's directory.
+pub(crate) fn write_node_record(data_dir: &Path, node: &NodeIdentity) -> io::Result<()> {
+    use std::io::Write;
+    let last_seen_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let rec = NodeRecord {
+        key: node.key.clone(),
+        hostname: node.hostname.clone(),
+        boot_id: node.boot_id.clone(),
+        last_seen_ms,
+    };
+    let body = serde_json::to_vec(&rec).map_err(io::Error::other)?;
+    let tmp = data_dir.join(format!(
+        ".{NODE_FILE}.{}.{:08x}.tmp",
+        std::process::id(),
+        fastrand::u32(..)
+    ));
+    let written = (|| {
+        let mut f = wasit_diag::private::open(&tmp, |o| {
+            o.write(true).create_new(true);
+        })?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, data_dir.join(NODE_FILE))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// The node record of the machine directory `machine_dir`, when it has a readable one.
+fn read_node_record(machine_dir: &Path) -> Option<NodeRecord> {
+    let bytes = std::fs::read(machine_dir.join(NODE_FILE)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 /// The directory that holds every node's data directory (`machines/<key>`).
 const MACHINES_DIR: &str = "machines";
 const JOURNAL: &str = "journal.ndjson";
+/// A daemon's record of its own node, in its data directory ([`NodeRecord`]).
+pub(crate) const NODE_FILE: &str = "node.json";
 /// How much of a journal's end is read to find its last record: an `exited` record is far
 /// smaller, so a last line longer than this is not one.
 const TAIL: u64 = 64 * 1024;
@@ -53,8 +114,18 @@ impl Foreign {
             .snapshot
             .node
             .as_ref()
-            .map_or("another node", |n| n.hostname.as_str());
+            .and_then(|n| n.hostname.as_deref())
+            .unwrap_or("another node");
         match self.snapshot.placement {
+            Placement::UnknownElsewhere => {
+                let from = self
+                    .snapshot
+                    .node
+                    .as_ref()
+                    .and_then(|n| n.hostname.as_deref())
+                    .unwrap_or("another machine");
+                format!("the session is from {from}, sharing this home; its state is unknown here — open it there")
+            }
             Placement::StoppedElsewhere => {
                 format!("the session stopped on {host} — switch to that node to continue it")
             }
@@ -92,6 +163,8 @@ struct Found {
     dir: PathBuf,
     journal_len: u64,
     moved: Option<MovedTo>,
+    /// The machine's own record (`node.json`), when it has one.
+    machine: Option<NodeRecord>,
 }
 
 fn list_sessions(data_dir: &Path, is_local: &dyn Fn(&SessionId) -> bool) -> Vec<Found> {
@@ -100,6 +173,7 @@ fn list_sessions(data_dir: &Path, is_local: &dyn Fn(&SessionId) -> bool) -> Vec<
         let Ok(rd) = std::fs::read_dir(&sessions) else {
             continue;
         };
+        let machine = sessions.parent().and_then(read_node_record);
         for e in rd.filter_map(Result::ok) {
             let Some(id) = e.file_name().to_str().and_then(SessionId::parse) else {
                 continue;
@@ -117,6 +191,7 @@ fn list_sessions(data_dir: &Path, is_local: &dyn Fn(&SessionId) -> bool) -> Vec<
                 dir,
                 journal_len,
                 moved,
+                machine: machine.clone(),
             });
         }
     }
@@ -206,16 +281,27 @@ async fn describe(cfg: &RuntimeConfig, f: &Found) -> Option<SessionSnapshot> {
             (snap, Placement::StoppedElsewhere)
         }
         // Its live state is known only to its node: the phase is a placeholder.
-        None => (
+        None if owner.is_some() => (
             blank_snapshot(&meta, desc.as_ref(), Phase::Idle, true),
             Placement::Elsewhere,
+        ),
+        // No owner record: nothing durable says it runs (see the module doc).
+        None => (
+            blank_snapshot(&meta, desc.as_ref(), Phase::Idle, true),
+            Placement::UnknownElsewhere,
         ),
     };
     snap.placement = placement;
     snap.moved_to = f.moved.clone();
+    // The host name comes from a record that names it, or is unknown: the machine key is never
+    // put in its place (Marsad shows the key only as a detail, from `key`).
+    let hostname = owner
+        .map(|o| o.hostname)
+        .or_else(|| f.machine.as_ref().map(|m| m.hostname.clone()))
+        .filter(|h| !h.trim().is_empty());
     snap.node = Some(SessionNode {
         key: f.key.clone(),
-        hostname: owner.map_or_else(|| f.key.clone(), |o| o.hostname),
+        hostname,
     });
     // Nothing that acts on the session applies here but a continue of a stopped one.
     snap.pid = None;
