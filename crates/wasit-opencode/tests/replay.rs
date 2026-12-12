@@ -16,12 +16,34 @@ fn load(name: &str) -> Vec<Record> {
         .unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
+/// The recorded `initialize` line carries the `clientInfo.version` of the crate that
+/// recorded it. Rewrite only that field to the current crate version so replay does not
+/// break on every version bump; every other byte of the expected lines is compared as-is.
+fn expected_for_current_version(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+                return line.clone();
+            };
+            match value.pointer_mut("/params/clientInfo/version") {
+                Some(version) => {
+                    *version = Value::String(env!("CARGO_PKG_VERSION").into());
+                    value.to_string()
+                }
+                None => line.clone(),
+            }
+        })
+        .collect()
+}
+
 fn run(name: &str, flavor: Flavor) -> Replay {
     let records = load(name);
     let r = replay(&mut AcpProtocol::new(flavor.client_name()), &records);
     assert!(r.encode_errors.is_empty(), "{name}: {:?}", r.encode_errors);
     assert_eq!(
-        r.written, r.expected_written,
+        r.written,
+        expected_for_current_version(&r.expected_written),
         "{name}: written lines differ"
     );
     let again = replay(&mut AcpProtocol::new(flavor.client_name()), &records);
