@@ -719,7 +719,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasit-claude"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tokio",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "wasit-codex"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tokio",
@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "wasit-control"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "fastrand",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "wasit-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "fastrand",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "wasit-diag"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "wasit-fake-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "libc",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "wasit-opencode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "getrandom",
  "serde_json",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "wasit-process"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "tokio",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "wasit-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "wasit-shim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-core",
  "libc",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "wasit-smoke"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "tokio",

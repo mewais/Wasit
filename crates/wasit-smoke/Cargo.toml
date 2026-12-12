@@ -1,6 +1,6 @@
 [package]
 name = "wasit-smoke"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Manual harness: drive a real agent CLI through its Wasit Protocol, print events, answer gates, record transcripts."
 

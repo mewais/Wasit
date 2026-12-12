@@ -1,6 +1,6 @@
 [package]
 name = "wasit-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Wasit core: the agent event model, the pure Protocol trait, driver descriptors and registry. No I/O."
 

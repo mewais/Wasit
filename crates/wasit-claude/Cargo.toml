@@ -1,6 +1,6 @@
 [package]
 name = "wasit-claude"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Wasit driver for Claude Code (stream-json control protocol): a pure Protocol plus its DriverDescriptor."
 
