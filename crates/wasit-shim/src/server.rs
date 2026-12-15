@@ -121,8 +121,13 @@ fn not_ready(e: &Error) {
     ready_line(json!({ "ready": false, "error": e.to_string() }));
 }
 
+/// The journal's durable end: the file length after the last written batch, and the seq of
+/// that batch's last record (0 when the journal has no records; seqs start at 1).
 #[derive(Debug, Clone, Copy, Default)]
 struct Written {
+    // Not read yet: carried so a reader can tell which records the watermark covers.
+    #[allow(dead_code)]
+    seq: u64,
     offset: u64,
 }
 
@@ -133,12 +138,37 @@ struct JState {
     ended: bool,
 }
 
+/// The journal's in-memory side, shared by the appenders and the [`Flusher`]: the pending
+/// batch and seq counter, the flusher's wake-up, and the durable-end watermark. Kept apart from
+/// [`Shared`] so a flusher can be built over it alone (and over any [`JournalFile`]).
+struct Journal {
+    state: Mutex<JState>,
+    flush_notify: Notify,
+    written: watch::Sender<Written>,
+}
+
+impl Journal {
+    /// A journal whose file holds records up to `next_seq - 1` in its first `len` bytes.
+    fn new(next_seq: u64, len: u64) -> Self {
+        Journal {
+            state: Mutex::new(JState {
+                next_seq,
+                pending: Vec::new(),
+                ended: false,
+            }),
+            flush_notify: Notify::new(),
+            written: watch::Sender::new(Written {
+                seq: next_seq.saturating_sub(1),
+                offset: len,
+            }),
+        }
+    }
+}
+
 struct Shared {
     cfg: Config,
     journal_path: PathBuf,
-    journal: Mutex<JState>,
-    flush_notify: Notify,
-    written: watch::Sender<Written>,
+    journal: Arc<Journal>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     signaler: Signaler,
     controller: Mutex<Option<(u64, oneshot::Sender<()>)>>,
@@ -159,7 +189,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Shared {
     /// Append one record. `data` is already-encoded JSON. Returns its seq.
     fn append(&self, kind: Kind, data: &str, partial: bool) -> u64 {
-        let mut j = lock(&self.journal);
+        let mut j = lock(&self.journal.state);
         let seq = j.next_seq;
         j.next_seq += 1;
         let t = now_ms();
@@ -171,7 +201,7 @@ impl Shared {
             kind.as_str()
         );
         drop(j);
-        self.flush_notify.notify_one();
+        self.journal.flush_notify.notify_one();
         seq
     }
 
@@ -185,7 +215,7 @@ impl Shared {
 
     /// Append the final `exited` record and refuse controller notes from now on.
     fn append_exited(&self, data: &serde_json::Value) -> u64 {
-        lock(&self.journal).ended = true;
+        lock(&self.journal.state).ended = true;
         self.append_value(Kind::Exited, data)
     }
 
@@ -195,7 +225,7 @@ impl Shared {
         if text.len() > self.cfg.max_record {
             return Err(format!("note longer than {} bytes", self.cfg.max_record));
         }
-        let mut j = lock(&self.journal);
+        let mut j = lock(&self.journal.state);
         if j.ended {
             return Err("the child has exited".into());
         }
@@ -208,7 +238,7 @@ impl Shared {
             r#"{{"seq":{seq},"t":{t},"kind":"note","data":{text}}}"#
         );
         drop(j);
-        self.flush_notify.notify_one();
+        self.journal.flush_notify.notify_one();
         Ok(seq)
     }
 
@@ -221,8 +251,8 @@ impl Shared {
     /// Wait while the unflushed batch is above the backlog limit (disk slower than the child).
     async fn wait_backlog(&self) {
         loop {
-            let mut rx = self.written.subscribe();
-            let pending = lock(&self.journal).pending.len();
+            let mut rx = self.journal.written.subscribe();
+            let pending = lock(&self.journal.state).pending.len();
             if pending <= BACKLOG_MAX {
                 return;
             }
@@ -282,30 +312,74 @@ impl Shared {
     }
 }
 
-struct Flusher {
-    shared: Arc<Shared>,
-    file: tokio::fs::File,
+/// The file operations the [`Flusher`] performs on the journal: production uses
+/// `tokio::fs::File`; tests substitute files that stall or fail.
+trait JournalFile: Send + 'static {
+    fn write_all<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> impl std::future::Future<Output = io::Result<()>> + Send + 'a;
+    fn flush(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_;
+    fn sync_data(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_;
+    fn sync_all(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_;
+}
+
+impl JournalFile for tokio::fs::File {
+    fn write_all<'a>(
+        &'a mut self,
+        buf: &'a [u8],
+    ) -> impl std::future::Future<Output = io::Result<()>> + Send + 'a {
+        AsyncWriteExt::write_all(self, buf)
+    }
+    fn flush(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_ {
+        AsyncWriteExt::flush(self)
+    }
+    fn sync_data(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_ {
+        tokio::fs::File::sync_data(self)
+    }
+    fn sync_all(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_ {
+        tokio::fs::File::sync_all(self)
+    }
+}
+
+struct Flusher<F: JournalFile> {
+    journal: Arc<Journal>,
+    file: F,
     offset: u64,
     spare: Vec<u8>,
     dirty: bool,
 }
 
-impl Flusher {
+impl<F: JournalFile> Flusher<F> {
+    /// A flusher appending to `file`, which is `len` bytes long (the journal's durable end).
+    fn new(journal: Arc<Journal>, file: F, len: u64) -> Self {
+        Flusher {
+            journal,
+            file,
+            offset: len,
+            spare: Vec::new(),
+            dirty: false,
+        }
+    }
+
     async fn write_out(&mut self) -> io::Result<()> {
-        {
-            let mut j = lock(&self.shared.journal);
+        let seq = {
+            let mut j = lock(&self.journal.state);
             if j.pending.is_empty() {
                 return Ok(());
             }
             std::mem::swap(&mut j.pending, &mut self.spare);
-        }
+            // Every appended record is in the swapped batch, so its last seq is next_seq - 1.
+            j.next_seq - 1
+        };
         self.file.write_all(&self.spare).await?;
         // tokio::fs::File completes writes in the background; flush waits for them.
         self.file.flush().await?;
         self.offset += self.spare.len() as u64;
         self.spare.clear();
         self.dirty = true;
-        self.shared.written.send_replace(Written {
+        self.journal.written.send_replace(Written {
+            seq,
             offset: self.offset,
         });
         Ok(())
@@ -320,13 +394,18 @@ impl Flusher {
         Ok(())
     }
 
-    async fn run(mut self, mut sync_rx: mpsc::Receiver<oneshot::Sender<io::Result<()>>>) {
+    /// Runs until the sync channel closes (`None`) or a write or sync fails: then returns the
+    /// text for `Shared::fatal`, which the caller publishes.
+    async fn run(
+        mut self,
+        mut sync_rx: mpsc::Receiver<oneshot::Sender<io::Result<()>>>,
+    ) -> Option<String> {
         let mut tick = tokio::time::interval(FSYNC_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let shared = self.shared.clone();
+            let journal = self.journal.clone();
             let failed: Option<(JournalStage, ErrorInfo, String)> = tokio::select! {
-                _ = shared.flush_notify.notified() => {
+                _ = journal.flush_notify.notified() => {
                     self.write_out().await.err().map(|e| failure(JournalStage::Write, &e))
                 }
                 _ = tick.tick() => {
@@ -353,7 +432,7 @@ impl Flusher {
                                 error: Some(diag::io(&e)),
                             });
                         }
-                        return;
+                        return None;
                     }
                 },
             };
@@ -362,10 +441,7 @@ impl Flusher {
                     stage,
                     error: Some(error),
                 });
-                self.shared
-                    .fatal
-                    .send_replace(Some(format!("journal write failed: {text}")));
-                return;
+                return Some(format!("journal write failed: {text}"));
             }
         }
     }
@@ -511,7 +587,7 @@ async fn pump(shared: Arc<Shared>, from_seq: u64, out: mpsc::Sender<Out>) {
 }
 
 async fn pump_inner(shared: &Shared, from_seq: u64, out: &mpsc::Sender<Out>) -> io::Result<()> {
-    let mut wrx = shared.written.subscribe();
+    let mut wrx = shared.journal.written.subscribe();
     let w0 = *wrx.borrow_and_update();
     let path = shared.journal_path.clone();
     let start = {
@@ -943,13 +1019,7 @@ async fn start(cfg: Config) -> Result<Running, Error> {
         .collect();
     let shared = Arc::new(Shared {
         journal_path,
-        journal: Mutex::new(JState {
-            next_seq,
-            pending: Vec::new(),
-            ended: false,
-        }),
-        flush_notify: Notify::new(),
-        written: watch::Sender::new(Written { offset: len }),
+        journal: Arc::new(Journal::new(next_seq, len)),
         stdin: tokio::sync::Mutex::new(Some(sp.stdin)),
         signaler: sp.signaler,
         controller: Mutex::new(None),
@@ -972,16 +1042,15 @@ async fn start(cfg: Config) -> Result<Running, Error> {
         }),
     );
     let (sync_tx, sync_rx) = mpsc::channel(4);
-    tokio::spawn(
-        Flusher {
-            shared: shared.clone(),
-            file,
-            offset: len,
-            spare: Vec::new(),
-            dirty: false,
-        }
-        .run(sync_rx),
-    );
+    {
+        let flusher = Flusher::new(shared.journal.clone(), file, len);
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            if let Some(fatal) = flusher.run(sync_rx).await {
+                shared.fatal.send_replace(Some(fatal));
+            }
+        });
+    }
     let readers = [
         tokio::spawn(read_stream(shared.clone(), sp.stdout, Kind::Out)),
         tokio::spawn(read_stream(shared.clone(), sp.stderr, Kind::Err)),
@@ -1271,5 +1340,86 @@ mod tests {
         assert!(matches!(r, Err(WriteFailure::NoProgress)));
         assert_eq!(accepted, CHUNK);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// An in-memory [`JournalFile`]: the bytes written so far, readable by the test.
+    #[derive(Clone, Default)]
+    struct MemFile {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl JournalFile for MemFile {
+        fn write_all<'a>(
+            &'a mut self,
+            buf: &'a [u8],
+        ) -> impl Future<Output = io::Result<()>> + Send + 'a {
+            lock(&self.bytes).extend_from_slice(buf);
+            std::future::ready(Ok(()))
+        }
+        fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
+            std::future::ready(Ok(()))
+        }
+        fn sync_data(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
+            std::future::ready(Ok(()))
+        }
+        fn sync_all(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    /// Appends one record to `journal` the way `Shared::append` does.
+    fn push(journal: &Journal, line: &str) -> u64 {
+        let mut j = lock(&journal.state);
+        let seq = j.next_seq;
+        j.next_seq += 1;
+        j.pending.extend_from_slice(line.as_bytes());
+        j.pending.push(b'\n');
+        seq
+    }
+
+    /// A journal plus a flusher over an in-memory file, starting at `next_seq` / `len`.
+    fn mem_flusher(next_seq: u64, len: u64) -> (Arc<Journal>, MemFile, Flusher<MemFile>) {
+        let journal = Arc::new(Journal::new(next_seq, len));
+        let file = MemFile::default();
+        let flusher = Flusher::new(journal.clone(), file.clone(), len);
+        (journal, file, flusher)
+    }
+
+    /// A swapped batch lands in the file whole, and the watermark moves to its end offset and
+    /// its last seq.
+    #[tokio::test]
+    async fn flusher_writes_batch_and_publishes_watermark() {
+        let (journal, file, mut flusher) = mem_flusher(5, 100);
+        let w0 = *journal.written.borrow();
+        assert_eq!((w0.seq, w0.offset), (4, 100));
+        assert_eq!(push(&journal, "a"), 5);
+        assert_eq!(push(&journal, "bc"), 6);
+        flusher.write_out().await.unwrap();
+        assert_eq!(&*lock(&file.bytes), b"a\nbc\n");
+        assert!(lock(&journal.state).pending.is_empty());
+        let w = *journal.written.borrow();
+        assert_eq!((w.seq, w.offset), (6, 105));
+        // Nothing pending: no write, no watermark change.
+        flusher.write_out().await.unwrap();
+        assert_eq!(journal.written.borrow().offset, 105);
+    }
+
+    /// `run` drains on notify, and on sync-channel close does a final sync and returns no fatal.
+    #[tokio::test]
+    async fn flusher_run_drains_and_exits_cleanly() {
+        let (journal, file, flusher) = mem_flusher(1, 0);
+        assert_eq!(journal.written.borrow().seq, 0);
+        let (tx, rx) = mpsc::channel(1);
+        let task = tokio::spawn(flusher.run(rx));
+        push(&journal, "x");
+        journal.flush_notify.notify_one();
+        let (stx, srx) = oneshot::channel();
+        tx.send(stx).await.unwrap();
+        srx.await.unwrap().unwrap();
+        drop(tx);
+        assert_eq!(task.await.unwrap(), None);
+        assert_eq!(&*lock(&file.bytes), b"x\n");
+        let w = *journal.written.borrow();
+        assert_eq!((w.seq, w.offset), (1, 2));
     }
 }
