@@ -133,6 +133,60 @@ fn resume_loads_and_turns_the_history_replay_into_history_events() {
     assert_eq!(ev.len(), 1);
 }
 
+const LOAD_GONE: &str = "Kilo could not load this conversation — it may no longer exist on this machine (for example its data folder was cleaned); start a new session in this folder.";
+
+/// The reason a refused `session/load` (or `session/new`) reports, from the one error reply.
+fn open_refusal(id: u64, error: &str) -> String {
+    let mut p = loading(SpawnSpec::default());
+    let step = p.on_line(&format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{error}}}"#));
+    match step.events.as_slice() {
+        [AgentEvent::CommandRejected { command, message }] => {
+            assert_eq!(command, "session/open");
+            message.clone()
+        }
+        other => panic!("expected one open refusal, got {other:?}"),
+    }
+}
+
+/// Kilo refuses `session/load` of a conversation whose data is gone with a bare internal error
+/// naming the `session` service: the reason says the conversation is gone and what to do.
+#[test]
+fn refused_session_load_with_session_service_says_the_conversation_is_gone() {
+    let error = r#"{"code":-32603,"message":"Internal error: OpenCode service failure","data":{"service":"session"}}"#;
+    assert_eq!(open_refusal(2, error), LOAD_GONE);
+}
+
+/// The same code without the `session` service detail keeps the agent's own message.
+#[test]
+fn refused_session_load_without_service_data_is_unchanged() {
+    let error = r#"{"code":-32603,"message":"Internal error: OpenCode service failure"}"#;
+    assert_eq!(
+        open_refusal(2, error),
+        "Internal error: OpenCode service failure"
+    );
+}
+
+/// Another code, even naming the `session` service, is not the missing-conversation case.
+#[test]
+fn refused_session_load_with_another_code_is_unchanged() {
+    let error = r#"{"code":-32602,"message":"Invalid params","data":{"service":"session"}}"#;
+    assert_eq!(open_refusal(2, error), "Invalid params");
+}
+
+/// A refused `session/new` is not a load: the missing-conversation reason never applies.
+#[test]
+fn refused_session_new_with_session_service_is_unchanged() {
+    let error = r#"{"code":-32603,"message":"Internal error: OpenCode service failure","data":{"service":"session"}}"#;
+    let mut p = AcpProtocol::new("x");
+    p.start(&SpawnSpec::default());
+    p.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+    let step = p.on_line(&format!(r#"{{"jsonrpc":"2.0","id":2,"error":{error}}}"#));
+    assert!(matches!(
+        step.events.as_slice(),
+        [AgentEvent::CommandRejected { message, .. }] if message == "Internal error: OpenCode service failure"
+    ));
+}
+
 #[test]
 fn continue_lists_then_loads_latest() {
     let mut p = AcpProtocol::new("x");

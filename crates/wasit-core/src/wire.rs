@@ -25,6 +25,9 @@ pub enum RpcIn {
         id: Value,
         code: i64,
         message: String,
+        /// The error's optional `data` member, as the CLI sent it (structured detail the
+        /// `message` does not carry).
+        data: Option<Value>,
     },
 }
 
@@ -54,6 +57,7 @@ impl RpcIn {
                             .and_then(Value::as_str)
                             .unwrap_or("json-rpc error")
                             .to_string(),
+                        data: err.get("data").cloned(),
                     })
                 } else {
                     Some(RpcIn::Response {
@@ -208,7 +212,8 @@ mod tests {
             Some(RpcIn::Error {
                 id: json!(1),
                 code: -32600,
-                message: "bad".into()
+                message: "bad".into(),
+                data: None,
             })
         );
         assert_eq!(RpcIn::classify(&json!({"type": "x"})), None);

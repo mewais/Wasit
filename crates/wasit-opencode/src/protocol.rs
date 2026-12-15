@@ -751,7 +751,7 @@ impl AcpProtocol {
         }
     }
 
-    fn on_error(&mut self, id: &Value, message: String) -> Step {
+    fn on_error(&mut self, id: &Value, code: i64, message: String, data: Option<&Value>) -> Step {
         let Some(req) = id.as_u64().and_then(|n| self.outstanding.remove(&n)) else {
             return events(vec![AgentEvent::Unknown {
                 raw: json!({"id": id, "error": {"message": message}}),
@@ -799,6 +799,15 @@ impl AcpProtocol {
                 }
             }
             Req::LoadChild(session) => events(self.tasks.load_result(&session, Some(&message))),
+            // Kilo answers a `session/load` of a conversation whose data is gone (its folder was
+            // cleaned) with a bare internal error from its `session` service. The structured
+            // code and service identify that case; the message text is not matched.
+            Req::Open if self.loading && is_missing_session_refusal(code, data) => {
+                events(vec![AgentEvent::CommandRejected {
+                    command: Req::Open.command().into(),
+                    message: MISSING_SESSION_REASON.into(),
+                }])
+            }
             other => events(vec![AgentEvent::CommandRejected {
                 command: other.command().into(),
                 message,
@@ -1712,7 +1721,12 @@ impl Protocol for AcpProtocol {
         };
         let mut step = match RpcIn::classify(&v) {
             Some(RpcIn::Response { id, result }) => self.on_response(&id, result),
-            Some(RpcIn::Error { id, message, .. }) => self.on_error(&id, message),
+            Some(RpcIn::Error {
+                id,
+                code,
+                message,
+                data,
+            }) => self.on_error(&id, code, message, data.as_ref()),
             Some(RpcIn::Request { id, method, params }) => self.on_request(id, method, params),
             Some(RpcIn::Notification { method, params }) if method == "session/update" => {
                 events(self.on_update(&params))
@@ -1807,6 +1821,15 @@ fn chunk_events(kind: &str, update: &Value) -> Vec<AgentEvent> {
             .into_iter()
             .collect(),
     }
+}
+
+/// The reason reported when Kilo cannot load a conversation that no longer exists on this machine.
+const MISSING_SESSION_REASON: &str = "Kilo could not load this conversation — it may no longer exist on this machine (for example its data folder was cleaned); start a new session in this folder.";
+
+/// Kilo's refusal of a `session/load` whose conversation is gone: JSON-RPC internal error
+/// (-32603) with `data.service == "session"`.
+fn is_missing_session_refusal(code: i64, data: Option<&Value>) -> bool {
+    code == -32603 && data.and_then(|d| d.get("service")).and_then(Value::as_str) == Some("session")
 }
 
 /// The name a bridge control command goes by in the events (`CommandRejected`).
