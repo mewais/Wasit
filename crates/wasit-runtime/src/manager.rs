@@ -955,7 +955,11 @@ impl SessionManager {
             return Ok(true);
         }
         let phase = match state {
-            ShimState::Exited(info) if info.code == Some(0) || rebooted => {
+            ShimState::Exited(info)
+                if info.code == Some(0)
+                    || rebooted
+                    || crate::wire::terminating_signal(info.code, info.signal).is_some() =>
+            {
                 Phase::Exited { code: info.code }
             }
             ShimState::Exited(info) => Phase::Failed {

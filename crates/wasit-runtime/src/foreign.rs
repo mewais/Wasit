@@ -30,7 +30,8 @@ use std::sync::Arc;
 use crate::config::RuntimeConfig;
 use crate::core::blank_snapshot;
 use crate::wire::{
-    MovedTo, NodeIdentity, Phase, Placement, SessionId, SessionNode, SessionSnapshot,
+    terminating_signal, MovedTo, NodeIdentity, Phase, Placement, SessionId, SessionNode,
+    SessionSnapshot,
 };
 
 /// `machines/<key>/node.json`: which machine a data directory belongs to, written by that
@@ -232,7 +233,9 @@ fn exit_record(journal: &Path) -> io::Result<Option<serde_json::Value>> {
 /// one reads it).
 fn stopped_phase(data: &serde_json::Value) -> Phase {
     let code = data["code"].as_i64().map(|c| c as i32);
-    if code == Some(0) || data.get("lost").is_some() {
+    let signal = data["signal"].as_i64().map(|s| s as i32);
+    // A termination by signal is a stop, as the owner records it (`wire::terminating_signal`).
+    if code == Some(0) || data.get("lost").is_some() || terminating_signal(code, signal).is_some() {
         return Phase::Exited { code };
     }
     Phase::Failed {

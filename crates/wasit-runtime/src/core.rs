@@ -59,10 +59,10 @@ use wasit_shim::{Kind, Record};
 
 use crate::note::{classify, EarlierPlan, NoteKind, RuntimeNote};
 use crate::wire::{
-    event_cursor, synthetic_cursor, AnomalyKind, CommandStatus, EarlierGaps, EarlierHistory,
-    EarlierSource, EarlierState, EarlierUnavailable, ExitSummary, GateClearing, NotContinuable,
-    NoticeCode, PendingGate, Phase, PhaseCause, ResumeCommand, SessionEvent, SessionEventKind,
-    SessionSnapshot, StartResume, SubagentInfo, TurnInfo, TurnOutcome,
+    event_cursor, synthetic_cursor, terminating_signal, AnomalyKind, CommandStatus, EarlierGaps,
+    EarlierHistory, EarlierSource, EarlierState, EarlierUnavailable, ExitSummary, GateClearing,
+    NotContinuable, NoticeCode, PendingGate, Phase, PhaseCause, ResumeCommand, SessionEvent,
+    SessionEventKind, SessionSnapshot, StartResume, SubagentInfo, TurnInfo, TurnOutcome,
 };
 
 /// Bounded diagnostics.
@@ -1316,9 +1316,14 @@ impl Core {
                 reason: format!("the CLI did not complete its handshake within {after} ms"),
                 stderr_tail: tail,
             }
-        } else if self.stop_requested || info.code == Some(0) || ended_by_reboot(rec) {
-            // A generation ended by a reboot of its node (`crate::owner`) is stopped, not failed:
-            // nothing went wrong with the CLI, and it can be continued.
+        } else if self.stop_requested
+            || info.code == Some(0)
+            || ended_by_reboot(rec)
+            || terminating_signal(info.code, info.signal).is_some()
+        {
+            // A generation ended by a reboot of its node (`crate::owner`), or by a terminating signal
+            // (a daemon stop, a logout: see `wire::terminating_signal`), is stopped, not failed: nothing
+            // went wrong with the CLI, and it can be continued.
             Phase::Exited { code: info.code }
         } else if let Some(c) = info.code {
             Phase::Failed {
@@ -4630,7 +4635,7 @@ mod tests {
     #[test]
     fn exits_are_classified() {
         let desc = wasit_claude::descriptor();
-        let run = |code: Option<i32>, stop: bool, timeout: bool| {
+        let run_sig = |code: Option<i32>, stop: bool, timeout: bool, sig: i32| {
             let mut c = Core::new(desc.clone(), &meta());
             let mut j = J::new();
             c.apply(&j.push(Kind::Spawned, json!({"pid": 1})));
@@ -4666,18 +4671,33 @@ mod tests {
             }
             let data = match code {
                 Some(c) => json!({"code": c}),
-                None => json!({"signal": 9}),
+                None => json!({"signal": sig}),
             };
             c.apply(&j.push(Kind::Exited, data));
             c.snapshot().phase.clone()
         };
+        let run = |code: Option<i32>, stop: bool, timeout: bool| run_sig(code, stop, timeout, 9);
         assert_eq!(run(Some(0), false, false), Phase::Exited { code: Some(0) });
         assert_eq!(run(None, true, false), Phase::Exited { code: None });
         assert!(
             matches!(run(Some(3), false, false), Phase::Failed { reason, stderr_tail } if reason.contains("code 3") && stderr_tail == vec!["boom".to_string()])
         );
+        // A termination by a terminating signal (explicit, or the 128+N code a wrapper reports for it) is a stop.
+        assert_eq!(
+            run(Some(143), false, false),
+            Phase::Exited { code: Some(143) }
+        );
+        assert_eq!(
+            run(Some(130), false, false),
+            Phase::Exited { code: Some(130) }
+        );
+        assert_eq!(run(None, false, false), Phase::Exited { code: None });
+        assert_eq!(run_sig(None, false, false, 1), Phase::Exited { code: None });
         assert!(
-            matches!(run(None, false, false), Phase::Failed { reason, .. } if reason.contains("signal 9"))
+            matches!(run_sig(None, false, false, 11), Phase::Failed { reason, .. } if reason.contains("signal 11"))
+        );
+        assert!(
+            matches!(run(Some(139), false, false), Phase::Failed { reason, .. } if reason.contains("code 139"))
         );
         assert!(
             matches!(run(None, false, true), Phase::Failed { reason, .. } if reason.contains("handshake"))

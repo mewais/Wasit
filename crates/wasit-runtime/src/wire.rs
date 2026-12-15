@@ -339,6 +339,17 @@ pub struct ExitSummary {
     pub reason: Option<String>,
 }
 
+/// The signals that end a CLI from outside (a daemon stop, a node shutdown, a logout) rather than by a fault in it.
+pub const TERMINATING_SIGNALS: [i32; 4] = [1, 2, 9, 15];
+
+/// The terminating signal that ended a process, if its exit says so: the explicit `signal`, else the 128+N code a shell or
+/// wrapper reports for a process killed by signal N (143 is TERM). `None` for any other exit. A termination is an end, not a
+/// failure of the CLI: its exit reads as stopped, and the desktop names the signal from the same exit.
+pub fn terminating_signal(code: Option<i32>, signal: Option<i32>) -> Option<i32> {
+    let n = signal.or_else(|| code.filter(|&c| c > 128).map(|c| c - 128))?;
+    TERMINATING_SIGNALS.contains(&n).then_some(n)
+}
+
 /// Why a session cannot be continued ([`SessionSnapshot::not_continuable`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
