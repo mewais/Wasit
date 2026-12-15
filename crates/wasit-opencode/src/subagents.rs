@@ -856,11 +856,12 @@ pub fn execute<W: Write>(ep: &Endpoint, cmd: &Command, out: &Out<W>) {
             if let Command::RunShell { command, .. } = cmd {
                 let parsed = r.json().unwrap_or(Value::Null);
                 let (output, truncated) = cap_output(extract_output(&parsed));
-                let exit = extract_exit(&parsed);
                 out.notify(&json!({
                     "kind": "shell",
                     "command": command,
-                    "exit": exit,
+                    // Kilo's shell endpoint never reports an exit code (see
+                    // reference/kilo/shell_exit.json), so the exit is unknown here, not zero.
+                    "exit": null,
                     "output": output,
                     "truncated": truncated,
                 }));
@@ -926,22 +927,6 @@ fn extract_output(v: &Value) -> String {
         }
     }
     String::new()
-}
-
-fn extract_exit(v: &Value) -> Option<i32> {
-    v.get("exit")
-        .and_then(Value::as_i64)
-        .and_then(|x| i32::try_from(x).ok())
-        .or_else(|| {
-            v.get("parts").and_then(Value::as_array).and_then(|parts| {
-                parts.iter().find_map(|p| {
-                    p.get("state")
-                        .and_then(|s| s.get("exitCode"))
-                        .and_then(Value::as_i64)
-                        .and_then(|x| i32::try_from(x).ok())
-                })
-            })
-        })
 }
 
 /// Read the server's event stream until it ends, reporting every mapped event. Background jobs

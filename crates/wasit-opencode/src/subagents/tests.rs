@@ -769,10 +769,19 @@ fn empty_agent_is_refused() {
 
 #[test]
 fn shell_success_reports_output_and_exit() {
+    // Kilo 7.8.8's real shell response (reference/kilo/shell_exit.json, case `echo hi`).
     let body = json!({
-        "parts": [
-            {"state": {"metadata": {"output": "hi\n"}, "exitCode": 0}}
-        ]
+        "info": {"role": "assistant"},
+        "parts": [{
+            "type": "tool",
+            "tool": "bash",
+            "state": {
+                "status": "completed",
+                "input": {"command": "echo hi"},
+                "output": "hi\n",
+                "metadata": {"output": "hi\n"},
+            }
+        }]
     })
     .to_string();
     let (ep, server) = serve(vec![Served::Json(200, body)]);
@@ -792,9 +801,46 @@ fn shell_success_reports_output_and_exit() {
     let notes = read_out(&out);
     assert_eq!(notes[0]["kind"], "shell");
     assert_eq!(notes[0]["command"], "echo hi");
-    assert_eq!(notes[0]["exit"], 0);
+    // Kilo reports no exit code for any shell command, so the exit is null, not 0.
+    assert!(notes[0]["exit"].is_null());
     assert_eq!(notes[0]["output"], "hi\n");
     assert_eq!(notes[0]["truncated"], false);
+}
+
+#[test]
+fn shell_failure_keeps_output_and_reports_no_exit() {
+    // Real response for `echo out; echo err >&2; exit 3`: status is still "completed".
+    let body = json!({
+        "info": {"role": "assistant"},
+        "parts": [{
+            "type": "tool",
+            "tool": "bash",
+            "state": {
+                "status": "completed",
+                "input": {"command": "echo out; echo err >&2; exit 3"},
+                "output": "out\nerr\n",
+                "metadata": {"output": "out\nerr\n"},
+            }
+        }]
+    })
+    .to_string();
+    let (ep, server) = serve(vec![Served::Json(200, body)]);
+    let out = Out::new(Vec::new());
+    execute(
+        &ep,
+        &Command::RunShell {
+            session: "ses_shell".into(),
+            agent: "assistant".into(),
+            model: None,
+            command: "echo out; echo err >&2; exit 3".into(),
+        },
+        &out,
+    );
+    server.join().unwrap();
+    let notes = read_out(&out);
+    assert_eq!(notes[0]["kind"], "shell");
+    assert!(notes[0]["exit"].is_null());
+    assert_eq!(notes[0]["output"], "out\nerr\n");
 }
 
 #[test]

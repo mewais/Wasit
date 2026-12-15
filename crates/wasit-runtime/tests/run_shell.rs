@@ -113,6 +113,26 @@ async fn runtime_shell_is_journaled_and_replays() {
     assert_eq!(replayed[0].cursor, shell_event.cursor, "same cursor");
 }
 
+/// The exit code of a successful runtime-run shell command is recorded.
+#[tokio::test]
+async fn runtime_shell_exit_code_is_kept() {
+    let d = TempDir::new();
+    let mgr = manager(d.path()).await;
+    let id = idle(&mgr, d.path()).await;
+
+    run_shell(&mgr, &id, "true").await;
+
+    let evs = events(&mgr, &id).await;
+    let shells = local_shells(&evs);
+    assert_eq!(shells.len(), 1, "{evs:#?}");
+    match &shells[0].kind {
+        SessionEventKind::Agent {
+            event: AgentEvent::LocalShell { exit_code, .. },
+        } => assert_eq!(*exit_code, Some(0)),
+        other => panic!("not a LocalShell event: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn runtime_shell_output_is_capped() {
     let d = TempDir::new();

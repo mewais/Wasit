@@ -1,0 +1,166 @@
+{
+ "kilo_version": "7.8.8",
+ "endpoint": "POST /session/{id}/shell",
+ "request_body": {
+  "agent": "code",
+  "command": "<per case>"
+ },
+ "note": "Trimmed from live captures of Kilo 7.8.8. The bash tool part's state has output and metadata.output but no exit code in any case, including non-zero exits. Ids are per-run.",
+ "cases": [
+  {
+   "command": "true",
+   "info": {
+    "role": "assistant",
+    "modelID": "gpt-5.6-terra-pro",
+    "providerID": "openai",
+    "agent": "code",
+    "mode": "code"
+   },
+   "parts": [
+    {
+     "type": "tool",
+     "tool": "bash",
+     "state": {
+      "status": "completed",
+      "input": {
+       "command": "true"
+      },
+      "output": "",
+      "title": "",
+      "metadata": {
+       "output": ""
+      },
+      "time": {
+       "start": 1797297740734,
+       "end": 1797297740761
+      }
+     }
+    }
+   ]
+  },
+  {
+   "command": "exit 3",
+   "info": {
+    "role": "assistant",
+    "modelID": "gpt-5.6-terra-pro",
+    "providerID": "openai",
+    "agent": "code",
+    "mode": "code"
+   },
+   "parts": [
+    {
+     "type": "tool",
+     "tool": "bash",
+     "state": {
+      "status": "completed",
+      "input": {
+       "command": "exit 3"
+      },
+      "output": "",
+      "title": "",
+      "metadata": {
+       "output": ""
+      },
+      "time": {
+       "start": 1797297740804,
+       "end": 1797297740825
+      }
+     }
+    }
+   ]
+  },
+  {
+   "command": "ls /tmp/kilo/proj/nonexist",
+   "info": {
+    "role": "assistant",
+    "modelID": "gpt-5.6-terra-pro",
+    "providerID": "openai",
+    "agent": "code",
+    "mode": "code"
+   },
+   "parts": [
+    {
+     "type": "tool",
+     "tool": "bash",
+     "state": {
+      "status": "completed",
+      "input": {
+       "command": "ls /tmp/kilo/proj/nonexist"
+      },
+      "output": "ls: cannot access '/tmp/kilo/proj/nonexist': No such file or directory\n",
+      "title": "",
+      "metadata": {
+       "output": "ls: cannot access '/tmp/kilo/proj/nonexist': No such file or directory\n"
+      },
+      "time": {
+       "start": 1797297746052,
+       "end": 1797297746077
+      }
+     }
+    }
+   ]
+  },
+  {
+   "command": "echo out; echo err >&2; exit 3",
+   "info": {
+    "role": "assistant",
+    "modelID": "gpt-5.6-terra-pro",
+    "providerID": "openai",
+    "agent": "code",
+    "mode": "code"
+   },
+   "parts": [
+    {
+     "type": "tool",
+     "tool": "bash",
+     "state": {
+      "status": "completed",
+      "input": {
+       "command": "echo out; echo err >&2; exit 3"
+      },
+      "output": "out\nerr\n",
+      "title": "",
+      "metadata": {
+       "output": "out\nerr\n"
+      },
+      "time": {
+       "start": 1797297745922,
+       "end": 1797297745948
+      }
+     }
+    }
+   ]
+  },
+  {
+   "command": "echo hi",
+   "info": {
+    "role": "assistant",
+    "modelID": "gpt-5.6-terra-pro",
+    "providerID": "openai",
+    "agent": "code",
+    "mode": "code"
+   },
+   "parts": [
+    {
+     "type": "tool",
+     "tool": "bash",
+     "state": {
+      "status": "completed",
+      "input": {
+       "command": "echo hi"
+      },
+      "output": "hi\n",
+      "title": "",
+      "metadata": {
+       "output": "hi\n"
+      },
+      "time": {
+       "start": 1797297745796,
+       "end": 1797297745826
+      }
+     }
+    }
+   ]
+  }
+ ]
+}
