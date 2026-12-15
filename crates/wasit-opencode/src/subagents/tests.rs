@@ -1,6 +1,9 @@
 //! Channel B against the recorded Kilo 7.8.8 fixtures (`wasit-fake-cli/reference/kilo`) and a
 //! scripted fake HTTP/SSE server. The server answers one connection per scripted reply, in order;
 //! the tests use no sleeps and no retries.
+//!
+//! API under test: bridge tokens must carry the model id (`provider/model`). `Note::Tokens` needs
+//! a `model: String` field built from the message.updated `providerID`/`modelID` pair.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -74,6 +77,7 @@ const ALLOWED_KEYS: &[&str] = &[
     "cost",
     // The assistant message a token report belongs to (an id, not its content).
     "message",
+    "model",
     "id",
     "permission",
     // The patterns a permission asks for: the one content exception (the user approves them).
@@ -162,6 +166,39 @@ fn bg_recording_maps_to_content_free_notifications() {
     // Job state is refreshed for the parent whenever the child changes, never otherwise.
     assert!(!refreshes.is_empty());
     assert!(refreshes.iter().all(|r| *r == parent));
+}
+
+#[test]
+fn message_updated_tokens_note_carries_model() {
+    let mut tracker = Tracker::default();
+    let payload = json!({
+        "type": "message.updated",
+        "properties": {
+            "sessionID": "ses_owner",
+            "info": {
+                "id": "msg_1",
+                "sessionID": "ses_owner",
+                "role": "assistant",
+                "providerID": "fake",
+                "modelID": "big",
+                "tokens": {
+                    "input": 10,
+                    "output": 2,
+                    "reasoning": 1,
+                    "cache": {"read": 0, "write": 0}
+                }
+            }
+        }
+    });
+    let mapped = tracker.on_event(&payload);
+    let tokens = mapped
+        .notes
+        .iter()
+        .find(|n| n["kind"] == "tokens")
+        .expect("tokens note emitted");
+    assert_eq!(tokens["session"], "ses_owner");
+    assert_eq!(tokens["message"], "msg_1");
+    assert_eq!(tokens["model"], "fake/big");
 }
 
 #[test]
@@ -975,13 +1012,14 @@ fn bridge_notes_are_read_by_kind_and_unknown_ones_are_none() {
     );
     assert_eq!(
         note(
-            json!({"kind": "tokens", "session": "ses_c", "message": "msg_1", "input": 100.0,
+            json!({"kind": "tokens", "session": "ses_c", "message": "msg_1", "model": "fake/fake-model", "input": 100.0,
                     "output": 20.0, "reasoning": 0.0, "cache_read": 0.0, "cache_write": 0.0,
                     "cost": 0.25})
         ),
         Some(Note::Tokens {
             session: "ses_c".into(),
             message: "msg_1".into(),
+            model: "fake/fake-model".into(),
             input: 100,
             output: 20,
             reasoning: 0,

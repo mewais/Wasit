@@ -54,12 +54,12 @@ use wasit_core::wire::{
 use wasit_core::{
     AgentEvent, Attachment, Command, CompactionInfo, ContentPart, DriverError, Encoded, EndReason,
     GateChoice, GateChoiceKind, GateDecision, GateOwner, GateReason, GateRequest, InputDropReason,
-    InputId, LocalShellOrigin, MediaSource, ModelInfo, OutLine, PlanEntry, Protocol,
+    InputId, LocalShellOrigin, MediaSource, ModelInfo, ModelUsage, OutLine, PlanEntry, Protocol,
     QuestionAnswer, QuestionPrompt, ResumeMode, SessionMode, SlashCommandInfo, SpawnSpec, Step,
     ToolKind, TurnTrigger, Usage,
 };
 
-use crate::subagents::track::{Effects, Tasks};
+use crate::subagents::track::{Effects, Spend, Tasks};
 use crate::subagents::{self, Note};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +163,9 @@ pub struct AcpProtocol {
     session_tokens: Usage,
     /// The session cost as of the last turn's end (non-bridge).
     cost_base: Option<f64>,
+    /// Cumulative per-model spend for this process. Key is "providerID/modelID". Each message id
+    /// is counted once (the latest report wins), so streaming updates do not inflate totals.
+    per_model: HashMap<String, HashMap<String, Spend>>,
 }
 
 impl AcpProtocol {
@@ -214,6 +217,7 @@ impl AcpProtocol {
             session_cost: None,
             session_tokens: Usage::default(),
             cost_base: None,
+            per_model: HashMap::new(),
         }
     }
 
@@ -780,7 +784,7 @@ impl AcpProtocol {
                     num_turns: 0,
                     usage,
                     turn_usage,
-                    per_model: HashMap::new(),
+                    per_model: self.per_model_usage(),
                     reply: Some(message),
                     origin: None,
                 });
@@ -850,12 +854,45 @@ impl AcpProtocol {
             num_turns: 0,
             usage,
             turn_usage,
-            per_model: HashMap::new(),
+            per_model: self.per_model_usage(),
             reply: None,
             origin: None,
         });
         step.extend(self.drain());
         step
+    }
+
+    /// Sum the recorded per-model spend into the public map, including both the owner session
+    /// and its subagent children.
+    fn per_model_usage(&self) -> HashMap<String, ModelUsage> {
+        let mut merged: HashMap<String, HashMap<String, Spend>> = self.per_model.clone();
+        for (model, spend) in self.tasks.per_model_usage() {
+            let bucket = merged.entry(model).or_default();
+            bucket.insert("__child_total__".to_string(), spend);
+        }
+        merged
+            .into_iter()
+            .map(|(model, messages)| {
+                let total = messages.values().fold(Spend::default(), |a, s| Spend {
+                    input: a.input + s.input,
+                    output: a.output + s.output,
+                    reasoning: a.reasoning + s.reasoning,
+                    cache_read: a.cache_read + s.cache_read,
+                    cache_write: a.cache_write + s.cache_write,
+                    cost: a.cost + s.cost,
+                    model: a.model.clone().or_else(|| s.model.clone()),
+                });
+                (
+                    model,
+                    ModelUsage {
+                        input_tokens: total.input,
+                        output_tokens: total.output,
+                        cost_usd: total.cost,
+                        estimated: false,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// Closes a turn's usage: `tokens` is the prompt result's `usage` (`Null` when the prompt
@@ -1269,11 +1306,61 @@ impl AcpProtocol {
                     reason: None,
                 }])
             }
+            Note::Tokens {
+                session,
+                message,
+                model,
+                input,
+                output,
+                reasoning,
+                cache_read,
+                cache_write,
+                cost,
+            } => {
+                if self.session_id.as_deref() == Some(session.as_str()) {
+                    self.record_per_model(
+                        &model,
+                        &message,
+                        Spend {
+                            input,
+                            output,
+                            reasoning,
+                            cache_read,
+                            cache_write,
+                            cost,
+                            model: Some(model.clone()).filter(|m| !m.is_empty()),
+                        },
+                    );
+                }
+                let fx = self.tasks.note(Note::Tokens {
+                    session,
+                    message,
+                    model,
+                    input,
+                    output,
+                    reasoning,
+                    cache_read,
+                    cache_write,
+                    cost,
+                });
+                self.with_effects(fx)
+            }
             note => {
                 let fx = self.tasks.note(note);
                 self.with_effects(fx)
             }
         }
+    }
+
+    /// Record or replace one message's spend under its model. Latest value wins per message id.
+    fn record_per_model(&mut self, model: &str, message: &str, spend: Spend) {
+        if model.is_empty() || message.is_empty() {
+            return;
+        }
+        self.per_model
+            .entry(model.to_string())
+            .or_default()
+            .insert(message.to_string(), spend);
     }
 
     /// The step for a tracker effect: its events, and a load request per child it names.
@@ -1323,7 +1410,7 @@ impl AcpProtocol {
             num_turns: 0,
             usage,
             turn_usage,
-            per_model: HashMap::new(),
+            per_model: self.per_model_usage(),
             reply: None,
             origin: None,
         }]);

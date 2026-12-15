@@ -49,14 +49,15 @@ struct PendingCall {
 }
 
 /// One assistant message's tokens and cost, as the bridge last reported them.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Spend {
-    input: u64,
-    output: u64,
-    reasoning: u64,
-    cache_read: u64,
-    cache_write: u64,
-    cost: f64,
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Spend {
+    pub input: u64,
+    pub output: u64,
+    pub reasoning: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost: f64,
+    pub model: Option<String>,
 }
 
 /// Whether the child's session was loaded on the owner's connection.
@@ -84,6 +85,8 @@ struct Child {
     tool_uses: u64,
     /// Per assistant message, so a message reported again replaces its own figures.
     spend: HashMap<String, Spend>,
+    /// The model this child runs, learned from the first token report that names one.
+    model: Option<String>,
 }
 
 impl Child {
@@ -100,6 +103,7 @@ impl Child {
             finished_calls: HashSet::new(),
             tool_uses: 0,
             spend: HashMap::new(),
+            model: None,
         }
     }
 
@@ -166,6 +170,34 @@ impl Default for Tasks {
 }
 
 impl Tasks {
+    /// Cumulative per-model spend for all children, keyed by model id. Latest value per message id.
+    pub fn per_model_usage(&self) -> HashMap<String, Spend> {
+        let mut out: HashMap<String, HashMap<String, Spend>> = HashMap::new();
+        for child in &self.children {
+            let Some(model) = child.model().map(str::to_string) else {
+                continue;
+            };
+            let bucket = out.entry(model).or_default();
+            for (msg, spend) in &child.spend {
+                bucket.insert(msg.clone(), spend.clone());
+            }
+        }
+        out.into_iter()
+            .map(|(model, messages)| {
+                let total = messages.values().fold(Spend::default(), |a, s| Spend {
+                    input: a.input + s.input,
+                    output: a.output + s.output,
+                    reasoning: a.reasoning + s.reasoning,
+                    cache_read: a.cache_read + s.cache_read,
+                    cache_write: a.cache_write + s.cache_write,
+                    cost: a.cost + s.cost,
+                    model: a.model.clone().or_else(|| s.model.clone()),
+                });
+                (model, total)
+            })
+            .collect()
+    }
+
     /// The owner session the children belong to (known once it is open).
     pub fn set_parent(&mut self, session: &str) {
         self.parent = Some(session.to_string());
@@ -220,6 +252,7 @@ impl Tasks {
             Note::Tokens {
                 session,
                 message,
+                model,
                 input,
                 output,
                 reasoning,
@@ -236,6 +269,7 @@ impl Tasks {
                     cache_read,
                     cache_write,
                     cost,
+                    model: Some(model).filter(|m| !m.is_empty()),
                 },
             ),
             Note::PermissionAsked {
@@ -602,6 +636,9 @@ impl Tasks {
         let Some(i) = self.index(session) else {
             return Effects::default();
         };
+        if let Some(model) = spend.model.clone().filter(|m| !m.is_empty()) {
+            self.children[i].model = Some(model);
+        }
         self.children[i].spend.insert(message, spend);
         Effects::events(self.progress(i).into_iter().collect())
     }
@@ -719,6 +756,7 @@ fn usage(child: &Child) -> TaskUsage {
         cache_read: a.cache_read + s.cache_read,
         cache_write: a.cache_write + s.cache_write,
         cost: a.cost + s.cost,
+        model: a.model.clone().or_else(|| s.model.clone()),
     });
     TaskUsage {
         total_tokens: total.input
@@ -731,6 +769,17 @@ fn usage(child: &Child) -> TaskUsage {
         input_tokens: Some(total.input),
         output_tokens: Some(total.output),
         cost_usd: Some(total.cost),
+    }
+}
+
+impl Child {
+    /// The model id to attribute this child's spend to, if any.
+    fn model(&self) -> Option<&str> {
+        self.model.as_deref().or_else(|| {
+            self.spend
+                .values()
+                .find_map(|s| s.model.as_deref().filter(|m| !m.is_empty()))
+        })
     }
 }
 
@@ -1049,6 +1098,7 @@ mod tests {
         let tok = |msg: &str, input: u64| Note::Tokens {
             session: "ses_c".into(),
             message: msg.into(),
+            model: "fake/model".into(),
             input,
             output: 20,
             reasoning: 0,

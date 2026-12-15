@@ -257,12 +257,20 @@ impl Tracker {
                     return m;
                 }
                 let cache = tokens.get("cache");
+                let provider = str_of(info, "providerID").unwrap_or_default();
+                let model = str_of(info, "modelID").unwrap_or_default();
+                let model_id = if !provider.is_empty() && !model.is_empty() {
+                    format!("{provider}/{model}")
+                } else {
+                    String::new()
+                };
                 m.notes.push(json!({
                     "kind": "tokens",
                     "session": session,
                     // The assistant message the figures belong to: a message is reported
                     // several times while it streams, and the reducer must not add them up twice.
                     "message": str_of(info, "id").unwrap_or_default(),
+                    "model": model_id,
                     "input": num_of(Some(tokens), "input"),
                     "output": num_of(Some(tokens), "output"),
                     "reasoning": num_of(Some(tokens), "reasoning"),
@@ -373,6 +381,8 @@ pub enum Note {
     Tokens {
         session: String,
         message: String,
+        /// The model that produced the message, as "providerID/modelID".
+        model: String,
         input: u64,
         output: u64,
         reasoning: u64,
@@ -458,6 +468,7 @@ pub fn parse_note(params: &Value) -> Option<Note> {
         "tokens" => Note::Tokens {
             session: text("session")?,
             message: text("message").unwrap_or_default(),
+            model: text("model").unwrap_or_default(),
             input: count("input"),
             output: count("output"),
             reasoning: count("reasoning"),

@@ -1,10 +1,15 @@
 use super::*;
 use serde_json::json;
+use std::collections::HashMap;
 use wasit_core::{
     AgentEvent, Command, ContentPart, DriverError, Encoded, EndReason, GateDecision, GateRequest,
     InputDropReason, InputId, LocalShellOrigin, McpServerConfig, McpTransport, QuestionAnswer,
     ResumeMode, RunShellMode, SkillRef, Step, ToolKind, Usage,
 };
+
+// API requirements these tests assume:
+// - TurnCompleted.per_model is populated cumulatively from bridge token notes for both the owner
+//   and its subagents, keyed by model id as "provider/model".
 
 fn w(step: &Step) -> Vec<Value> {
     step.write
@@ -234,6 +239,143 @@ fn prompt_turn_usage_and_queueing() {
     );
     // The held prompt goes out now.
     assert_eq!(w(&step)[0]["params"]["prompt"][0]["text"], "b");
+}
+
+#[test]
+fn per_model_usage_is_cumulative_and_deduplicated_per_message() {
+    let mut p = ready_with_bridge();
+    let step = sent(p.encode(InputId(1010), Command::prompt("go")));
+    let id = prompt_id(&step);
+
+    p.on_line(&kilo_tokens(
+        "ses_1",
+        "msg_owner",
+        "fake/model-a",
+        100,
+        10,
+        0.5,
+    ));
+    // Repeats of the same message replace the prior totals.
+    p.on_line(&kilo_tokens(
+        "ses_1",
+        "msg_owner",
+        "fake/model-a",
+        150,
+        20,
+        0.75,
+    ));
+
+    let ev = p.on_line(&prompt_result(id)).events;
+    let map = per_model(&ev);
+    let a = map.get("fake/model-a").expect("owner model recorded");
+    assert_eq!(a.input_tokens, 150);
+    assert_eq!(a.output_tokens, 20);
+    assert_eq!(a.cost_usd, 0.75);
+    assert!(!a.estimated);
+
+    let step = sent(p.encode(InputId(1011), Command::prompt("next")));
+    let id = prompt_id(&step);
+    p.on_line(&kilo_tokens(
+        "ses_1",
+        "msg_owner_2",
+        "fake/model-b",
+        10,
+        5,
+        0.2,
+    ));
+    let ev = p.on_line(&prompt_result(id)).events;
+    let map = per_model(&ev);
+    let a = map.get("fake/model-a").expect("model a carried forward");
+    assert_eq!(a.input_tokens, 150);
+    assert_eq!(a.output_tokens, 20);
+    assert_eq!(a.cost_usd, 0.75);
+    let b = map.get("fake/model-b").expect("second model added");
+    assert_eq!(b.input_tokens, 10);
+    assert_eq!(b.output_tokens, 5);
+    assert_eq!(b.cost_usd, 0.2);
+}
+
+#[test]
+fn subagent_usage_is_only_in_per_model() {
+    let mut p = ready_with_bridge();
+    let step = p.on_line(
+        r#"{"jsonrpc":"2.0","method":"_wasit/kilo","params":{"kind":"session.created","session":"ses_child","parent":"ses_1"}}"#,
+    );
+    let load_id = w(&step)[0]["id"].as_u64().unwrap();
+    p.on_line(&format!(r#"{{"jsonrpc":"2.0","id":{load_id},"result":{{}}}}"#));
+
+    let step = sent(p.encode(InputId(1012), Command::prompt("child")));
+    let id = prompt_id(&step);
+    p.on_line(&kilo_tokens(
+        "ses_child",
+        "msg_child",
+        "fake/sub-model",
+        50,
+        5,
+        1.0,
+    ));
+    let ev = p.on_line(&prompt_result(id)).events;
+    let usage = turn_usage(&ev);
+    assert_eq!(usage.input_tokens, 0);
+    assert_eq!(usage.output_tokens, 0);
+    assert_eq!(usage.cost_usd, 0.0);
+    let map = per_model(&ev);
+    let child = map
+        .get("fake/sub-model")
+        .expect("child model reported in per_model");
+    assert_eq!(child.input_tokens, 50);
+    assert_eq!(child.output_tokens, 5);
+    assert_eq!(child.cost_usd, 1.0);
+}
+
+#[test]
+fn per_model_map_survives_cancelled_turn() {
+    let mut p = ready_with_bridge();
+    let step = sent(p.encode(InputId(1013), Command::prompt("go")));
+    let id = prompt_id(&step);
+    p.on_line(&kilo_tokens(
+        "ses_1",
+        "msg_cancelled",
+        "fake/model-c",
+        12,
+        3,
+        0.33,
+    ));
+    let ev = p
+        .on_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"cancelled"}}}}"#
+        ))
+        .events;
+    let map = per_model(&ev);
+    let entry = map.get("fake/model-c").expect("per_model carried on cancel");
+    assert_eq!(entry.input_tokens, 12);
+    assert_eq!(entry.output_tokens, 3);
+    assert_eq!(entry.cost_usd, 0.33);
+}
+
+#[test]
+fn per_model_map_survives_error_turn() {
+    let mut p = ready_with_bridge();
+    let step = sent(p.encode(InputId(1014), Command::prompt("boom")));
+    let id = prompt_id(&step);
+    p.on_line(&kilo_tokens(
+        "ses_1",
+        "msg_error",
+        "fake/model-d",
+        20,
+        4,
+        0.4,
+    ));
+    let ev = p
+        .on_line(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-32603,"message":"fail"}}}}"#
+        ))
+        .events;
+    let map = per_model(&ev);
+    let entry = map.get("fake/model-d").expect("per_model carried on error");
+    assert_eq!(entry.input_tokens, 20);
+    assert_eq!(entry.output_tokens, 4);
+    assert_eq!(entry.cost_usd, 0.4);
 }
 
 #[test]
@@ -1177,6 +1319,39 @@ fn prompt_id(step: &Step) -> u64 {
 
 fn prompt_result(id: u64) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"stopReason":"end_turn"}}}}"#)
+}
+
+fn kilo_tokens(
+    session: &str,
+    message: &str,
+    model: &str,
+    input: u64,
+    output: u64,
+    cost: f64,
+) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"_wasit/kilo","params":{{"kind":"tokens","session":"{session}","message":"{message}","model":"{model}","input":{input},"output":{output},"reasoning":0,"cache_read":0,"cache_write":0,"cost":{cost}}}}}"#
+    )
+}
+
+fn per_model(events: &[AgentEvent]) -> HashMap<String, wasit_core::ModelUsage> {
+    events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::TurnCompleted { per_model, .. } => Some(per_model.clone()),
+            _ => None,
+        })
+        .expect("turn completed")
+}
+
+fn turn_usage(events: &[AgentEvent]) -> Usage {
+    events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::TurnCompleted { usage, .. } => Some(usage.clone()),
+            _ => None,
+        })
+        .expect("turn completed")
 }
 
 #[test]
