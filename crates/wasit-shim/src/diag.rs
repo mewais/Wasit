@@ -74,6 +74,18 @@ wasit_diag::diag_enum! {
 }
 
 wasit_diag::diag_enum! {
+    /// The step the journal writer is in (`shim.journal_stalled`).
+    pub(crate) enum JournalPhase {
+        /// Appending a batch to the file.
+        Write,
+        /// Waiting for the appended batch to reach the file.
+        Flush,
+        /// An fsync (`sync_data` or `sync_all`).
+        Sync,
+    }
+}
+
+wasit_diag::diag_enum! {
     /// Who caused a signal.
     pub(crate) enum SignalBy {
         /// The attached controller asked for it.
@@ -132,6 +144,27 @@ wasit_diag::diag_events! {
         /// there is one.
         #[diag(ev = "shim.journal_failed", lvl = error)]
         JournalFailed { stage: JournalStage, error: Option<ErrorInfo> },
+        /// The journal writer's current step has been owed for the report threshold without
+        /// finishing. Reported once per stall and never fatal: a slow disk is not a dead one.
+        /// `since_ms` counts from when the step's work became due; `pending_bytes` are appended
+        /// but not yet handed to the writer, `pending_records` are appended but not written.
+        /// The `thread_*` lists (Linux only, index-aligned) are the shim's threads as
+        /// `/proc/self/task` shows them: name, scheduler state and current syscall number.
+        #[diag(ev = "shim.journal_stalled", lvl = warn)]
+        JournalStalled {
+            phase: JournalPhase,
+            since_ms: Ms,
+            pending_bytes: Bytes,
+            pending_records: u64,
+            written_seq: u64,
+            thread_comms: Option<Vec<Ident>>,
+            thread_states: Option<Vec<Code>>,
+            thread_syscalls: Option<Vec<Code>>,
+        },
+        /// The journal writer finished the step it was reported stalled in, `after_ms` after
+        /// that step's work became due.
+        #[diag(ev = "shim.journal_recovered", lvl = warn)]
+        JournalRecovered { after_ms: Ms },
         /// A write to the child's stdin failed.
         #[diag(ev = "shim.stdin_failed", lvl = warn)]
         StdinFailed { error: ErrorInfo },

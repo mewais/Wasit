@@ -26,8 +26,12 @@ const MAX_FRAME: usize = 64 * 1024 * 1024;
 pub struct ClientOptions {
     /// Connecting and receiving `hello`.
     pub connect_timeout: Duration,
-    /// Sending a request and receiving its ack.
+    /// Sending a request.
     pub request_timeout: Duration,
+    /// Receiving a request's ack once it is sent. The shim acks a request once its record is
+    /// written to the journal, so this is longer than `request_timeout` (a slow disk delays
+    /// acks) and shorter than the runtime's command deadline (30 s), which then still answers.
+    pub ack_timeout: Duration,
     /// Records buffered for a [`RecordStream`].
     pub record_queue: usize,
     /// A full record queue that stays full this long ends the stream with [`Error::Lagged`].
@@ -39,6 +43,7 @@ impl Default for ClientOptions {
         ClientOptions {
             connect_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(10),
+            ack_timeout: Duration::from_secs(25),
             record_queue: 4096,
             lag_timeout: Duration::from_secs(2),
         }
@@ -235,7 +240,7 @@ impl ShimClient {
                     _ => Error::Io(e),
                 }
             })?;
-            match timeout(t, rx).await {
+            match timeout(self.inner.opts.ack_timeout, rx).await {
                 Err(_) => Err(Error::Timeout("waiting for the shim's ack")),
                 Ok(Err(_)) => Err(Error::Disconnected),
                 Ok(Ok(r)) => r,
@@ -469,4 +474,114 @@ fn complete_prefix(path: &Path, len: u64) -> std::io::Result<u64> {
         pos = start;
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{self, AsyncWriteExt, BufReader};
+
+    /// Build a [`ShimClient`] over an in-memory duplex stream and return the shim side.
+    fn duplex_client(opts: ClientOptions) -> (ShimClient, tokio::io::DuplexStream) {
+        let (client_io, shim_io) = tokio::io::duplex(8 * 1024);
+        let (rd, wr) = tokio::io::split(client_io);
+        let inner = Arc::new(Inner {
+            writer: tokio::sync::Mutex::new(Box::new(wr)),
+            pending: Mutex::new(HashMap::new()),
+            records: Mutex::new(None),
+            attach_pending: Mutex::new(None),
+            next_id: AtomicU64::new(1),
+            opts,
+        });
+        let reader = tokio::spawn(read_loop(inner.clone(), BufReader::new(Box::new(rd))));
+        (
+            ShimClient {
+                inner,
+                reader,
+                shim_pid: 123,
+                child_pid: 456,
+            },
+            shim_io,
+        )
+    }
+
+    /// An ack that arrives after the request timeout (scaled to 1s here) must still succeed:
+    /// the client may time out sending, but not waiting for the ack.
+    #[tokio::test]
+    async fn ack_waits_beyond_send_timeout() {
+        let opts = ClientOptions {
+            request_timeout: Duration::from_millis(1_000),
+            ..ClientOptions::default()
+        };
+        let (client, shim_io) = duplex_client(opts);
+
+        // Shim side: read the request, then answer after 15 s.
+        let shim = tokio::spawn(async move {
+            let mut rd = BufReader::new(shim_io);
+            let mut buf = Vec::new();
+            let got = wire::read_frame(&mut rd, &mut buf, MAX_FRAME)
+                .await
+                .map_err(|e| io::Error::new(e.kind(), format!("read frame: {e}")))?;
+            assert!(got, "client closed before sending");
+            let ClientFrame::Note { id, .. } = serde_json::from_slice(&buf).unwrap() else {
+                panic!(
+                    "expected note frame, got {:?}",
+                    String::from_utf8_lossy(&buf)
+                );
+            };
+
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            let ack = wire::encode(&ServerFrame::Ack {
+                id,
+                ok: true,
+                seq: Some(1),
+            });
+            rd.into_inner().write_all(ack.as_bytes()).await
+        });
+
+        let note = tokio::spawn(async move { client.note(json!({"late": true})).await });
+
+        let seq = tokio::time::timeout(Duration::from_secs(2), note)
+            .await
+            .expect("note future hung")
+            .expect("note task panicked")
+            .expect("client timed out waiting for ack");
+        assert_eq!(seq, 1);
+
+        // Shim task should have been able to write the ack.
+        shim.await.unwrap().unwrap();
+    }
+
+    /// A pending ack is answered with an error when the shim dies (fatal).
+    #[tokio::test]
+    async fn fatal_while_waiting_for_ack_returns_error() {
+        let (client, shim_io) = duplex_client(ClientOptions::default());
+
+        let shim = tokio::spawn(async move {
+            let mut rd = BufReader::new(shim_io);
+            let mut buf = Vec::new();
+            let got = wire::read_frame(&mut rd, &mut buf, MAX_FRAME)
+                .await
+                .unwrap();
+            assert!(got, "client closed before sending");
+            // Drop without answering: fatal / flusher ended.
+            drop(rd);
+        });
+
+        let err = client
+            .note(json!({"fatal": true}))
+            .await
+            .expect_err("note succeeded despite fatal flusher");
+        // Spec: pending ack surfaces an error for that request id; here we expect a disconnect.
+        assert!(
+            matches!(
+                err,
+                Error::Timeout(_) | Error::Disconnected | Error::Remote(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        shim.await.unwrap();
+    }
 }

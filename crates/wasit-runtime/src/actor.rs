@@ -272,6 +272,10 @@ pub(crate) struct Actor {
     offline_state: Option<ShimState>,
     client: Option<Arc<ShimClient>>,
     inflight: Option<BoxFuture<'static, (Op, Result<u64, ShimError>)>>,
+    /// The signal lane: an [`Op::Signal`] in flight. Apart from `inflight` so a TERM or KILL
+    /// goes out while a note waits for its ack (which the shim holds until the note is
+    /// written); every other op stays in the ordered lane.
+    signal_inflight: Option<BoxFuture<'static, (Op, Result<u64, ShimError>)>>,
     plan_future: Option<BoxFuture<'static, Option<EarlierPlan>>>,
     pending_spawn: Option<(wasit_shim::ShimSpec, bool)>,
     outbox: VecDeque<Op>,
@@ -318,7 +322,12 @@ pub(crate) struct Actor {
     import_last: bool,
 
     handshake_deadline: Option<Instant>,
-    stop_stage: Option<(Instant, StopStage)>,
+    /// When the stop ladder's next rung, `stop_step`, is due (see [`Actor::arm_stop`]).
+    stop_stage: Option<Instant>,
+    stop_step: StopStage,
+    /// The stop of the current process has acted (stdin closed, TERM queued): a later arming,
+    /// such as the read-back of the stop note, does nothing.
+    stop_armed: bool,
     reconnect_at: Option<Instant>,
     reconnect_attempt: u32,
     /// The new generation's shim, to be spawned when the previous generation's shim has closed
@@ -544,6 +553,7 @@ impl Actor {
             offline_state: None,
             client: None,
             inflight: None,
+            signal_inflight: None,
             plan_future: None,
             pending_spawn: None,
             outbox: VecDeque::new(),
@@ -567,6 +577,8 @@ impl Actor {
             import_last: false,
             handshake_deadline: None,
             stop_stage: None,
+            stop_step: StopStage::CloseStdin,
+            stop_armed: false,
             reconnect_at: None,
             reconnect_attempt: 0,
             spawn_after_close: None,
@@ -607,6 +619,10 @@ impl Actor {
                 }
                 r = opt_fut(&mut self.inflight) => {
                     self.inflight = None;
+                    self.on_op_done(r.0, r.1);
+                }
+                r = opt_fut(&mut self.signal_inflight) => {
+                    self.signal_inflight = None;
                     self.on_op_done(r.0, r.1);
                 }
                 plan = opt_fut(&mut self.plan_future) => {
@@ -820,10 +836,12 @@ impl Actor {
     fn drop_connection(&mut self) {
         self.client = None;
         self.inflight = None;
+        self.signal_inflight = None;
         self.drop_import(false);
         self.live = false;
         self.handshake_deadline = None;
         self.stop_stage = None;
+        self.stop_armed = false;
         if let Some(waiting) = self.continuation.connection_lost() {
             // What was journaled into the new shim's window before the core saw its `spawned`
             // record will not be applied: say so instead of waiting for the deadline.
@@ -850,6 +868,7 @@ impl Actor {
         self.fail_pending(reason);
         self.handshake_deadline = None;
         self.stop_stage = None;
+        self.stop_armed = false;
     }
 
     /// A continue that was starting ended without a new process the runtime can talk to: the
@@ -1020,6 +1039,7 @@ impl Actor {
             self.answer_refused_notes();
             self.handshake_deadline = None;
             self.stop_stage = None;
+            self.stop_armed = false;
             self.outbox
                 .retain(|op| matches!(op, Op::Note { token: Some(_), .. }));
             // While loading, the seal waits for `finish_loading` (see there); a live exit seals
@@ -1154,13 +1174,18 @@ impl Actor {
         }
     }
 
+    /// Starts the stop ladder: close stdin after the grace period, TERM after another, KILL
+    /// after a third. Idempotent per process and connection: the stop is armed by the request
+    /// itself (so a stalled journal cannot hold it up) and again by its note's read-back or a
+    /// re-attach, and only the first starts the ladder. TERM and KILL go out in the signal lane,
+    /// so a note whose ack the shim withholds does not delay them.
     fn arm_stop(&mut self) {
-        if self.stop_stage.is_none() {
-            self.stop_stage = Some((
-                Instant::now() + self.cfg.timeouts.stop_grace,
-                StopStage::CloseStdin,
-            ));
+        if self.stop_armed {
+            return;
         }
+        self.stop_armed = true;
+        self.stop_step = StopStage::CloseStdin;
+        self.stop_stage = Some(Instant::now() + self.cfg.timeouts.stop_grace);
     }
 
     fn publish(&mut self, events: Vec<SessionEvent>) {
@@ -1243,13 +1268,30 @@ impl Actor {
     }
 
     fn pump_ops(&mut self) {
-        if self.inflight.is_some() {
-            return;
-        }
         let Some(client) = self.client.clone() else {
             return;
         };
-        let op = match self.outbox.pop_front() {
+        if self.signal_inflight.is_none() {
+            if let Some(i) = self
+                .outbox
+                .iter()
+                .position(|op| matches!(op, Op::Signal(_)))
+            {
+                if let Some(Op::Signal(sig)) = self.outbox.remove(i) {
+                    let client = client.clone();
+                    self.signal_inflight =
+                        Some(async move { (Op::Signal(sig), client.signal(sig).await) }.boxed());
+                }
+            }
+        }
+        if self.inflight.is_some() {
+            return;
+        }
+        let next = self
+            .outbox
+            .iter()
+            .position(|op| !matches!(op, Op::Signal(_)));
+        let op = match next.and_then(|i| self.outbox.remove(i)) {
             Some(op) => op,
             // Nothing else waits: the next piece of the earlier history may go.
             None if self.live => match self.import_note.take() {
@@ -1264,6 +1306,7 @@ impl Actor {
                     Op::Note { data, .. } | Op::Earlier(data) => client.note(data.clone()).await,
                     Op::Write(line) => client.write(line).await,
                     Op::Close => client.close_stdin().await,
+                    // Signals have their own lane (above); kept for completeness of the match.
                     Op::Signal(sig) => client.signal(*sig).await,
                 };
                 (op, r)
@@ -1342,7 +1385,7 @@ impl Actor {
     fn next_deadline(&self) -> Option<Instant> {
         [
             self.handshake_deadline,
-            self.stop_stage.map(|(t, _)| t),
+            self.stop_stage,
             self.reconnect_at,
             self.pending.values().map(|p| p.deadline).min(),
         ]
@@ -1366,22 +1409,23 @@ impl Actor {
                 });
             }
         }
-        if let Some((t, stage)) = self.stop_stage {
-            if t <= now {
-                let grace = self.cfg.timeouts.stop_grace;
-                self.stop_stage = None;
-                if self.core.process_running() && self.client.is_some() {
-                    match stage {
-                        StopStage::CloseStdin => {
-                            self.push_op(Op::Close);
-                            self.stop_stage = Some((now + grace, StopStage::Term));
-                        }
-                        StopStage::Term => {
-                            self.push_op(Op::Signal(Sig::Term));
-                            self.stop_stage = Some((now + grace, StopStage::Kill));
-                        }
-                        StopStage::Kill => self.push_op(Op::Signal(Sig::Kill)),
+        if self.stop_stage.is_some_and(|t| t <= now) {
+            let grace = self.cfg.timeouts.stop_grace;
+            self.stop_stage = None;
+            // `live`: attached past the boundary; a dropped connection re-arms on re-attach.
+            if self.core.process_running() && self.live {
+                match self.stop_step {
+                    StopStage::CloseStdin => {
+                        self.push_op(Op::Close);
+                        self.stop_step = StopStage::Term;
+                        self.stop_stage = Some(now + grace);
                     }
+                    StopStage::Term => {
+                        self.push_op(Op::Signal(Sig::Term));
+                        self.stop_step = StopStage::Kill;
+                        self.stop_stage = Some(now + grace);
+                    }
+                    StopStage::Kill => self.push_op(Op::Signal(Sig::Kill)),
                 }
             }
         }
@@ -1522,6 +1566,10 @@ impl Actor {
             token: Some(tok.clone()),
             attach: false,
         });
+        // Act now, not when the note is read back: a stalled journal must not hold up a stop.
+        if self.live && self.core.process_running() {
+            self.arm_stop();
+        }
         self.pending.insert(
             tok,
             Pending {
@@ -2225,6 +2273,7 @@ mod tests {
     use crate::wire::CommandOutcome;
     #[cfg(unix)]
     use crate::wire::LocalShellRecord;
+    use futures::future;
     use wasit_core::{GateChoice, GateChoiceKind, GateOwner, GateReason, GateRequest};
     use wasit_shim::{ExitInfo, Kind};
 
@@ -3398,6 +3447,158 @@ mod tests {
         a.on_source(Source::SpawnFailed("gone".into()));
         assert!(matches!(stop.try_recv(), Ok(Ok(()))));
         assert_clean(&a);
+    }
+
+    /// Stop note read-back must not re-arm or double-send TERM/KILL.
+    #[tokio::test]
+    async fn stop_readback_does_not_double_signal() {
+        let (mut a, _s) = running_with(wasit_claude::descriptor());
+        a.live = true;
+        let (reply, _rx) = oneshot::channel();
+        a.on_msg(Msg::Stop { reply });
+        let token = match a.outbox.front() {
+            Some(Op::Note { token: Some(t), .. }) => t.clone(),
+            _ => panic!("stop note not queued"),
+        };
+
+        let rec = Record {
+            seq: 5,
+            t: 5,
+            kind: Kind::Note,
+            data: RuntimeNote::Stop {
+                token: token.clone(),
+                reason: None,
+            }
+            .to_value(),
+            partial: false,
+        };
+
+        a.on_stream_item(Some(Ok(rec.clone())));
+        a.on_timer();
+
+        // Drive ladder: close (t0), TERM (t1), KILL (t2).
+        if let Some(t) = a.stop_stage.as_mut() {
+            *t = Instant::now() - Duration::from_millis(1);
+        }
+        a.on_timer();
+        assert!(
+            a.outbox.iter().any(|op| matches!(op, Op::Close)),
+            "close stdin not queued"
+        );
+
+        if let Some(t) = a.stop_stage.as_mut() {
+            *t = Instant::now() - Duration::from_millis(1);
+        }
+        a.on_timer();
+        let term_count = a
+            .outbox
+            .iter()
+            .filter(|op| matches!(op, Op::Signal(Sig::Term)))
+            .count();
+        assert_eq!(term_count, 1, "TERM must be queued once");
+
+        // Read back the stop note mid-ladder: must not add another TERM.
+        a.on_stream_item(Some(Ok(rec.clone())));
+        a.on_timer();
+        let term_count_after = a
+            .outbox
+            .iter()
+            .filter(|op| matches!(op, Op::Signal(Sig::Term)))
+            .count();
+        assert_eq!(term_count_after, term_count, "stop note re-armed TERM");
+
+        // Final stage: KILL once.
+        a.stop_stage = Some(Instant::now() - Duration::from_millis(1));
+        a.on_timer();
+        let kill_count = a
+            .outbox
+            .iter()
+            .filter(|op| matches!(op, Op::Signal(Sig::Kill)))
+            .count();
+        assert!(kill_count <= 1, "KILL duplicated");
+    }
+
+    /// Interrupt stays journal-first: a stalled journal queues only a note, no signal inline.
+    #[tokio::test]
+    async fn interrupt_is_journal_first_even_when_blocked() {
+        let (mut a, _s) = running_with(wasit_claude::descriptor());
+        a.live = true;
+        let (reply, mut rx) = oneshot::channel();
+        a.on_msg(Msg::Command {
+            command: Command::Interrupt,
+            trace: None,
+            reply,
+        });
+        assert!(
+            rx.try_recv().is_err(),
+            "interrupt answered without journal round-trip"
+        );
+        assert!(
+            a.outbox.iter().all(|op| matches!(op, Op::Note { .. })),
+            "interrupt queued non-note ops"
+        );
+        a.on_timer();
+        assert!(
+            a.outbox.iter().all(|op| matches!(op, Op::Note { .. })),
+            "signal sent before note applied"
+        );
+    }
+
+    /// Stop arms the ladder immediately even if a note is stuck: close stdin first, TERM after the grace, then KILL.
+    #[tokio::test]
+    async fn stop_signals_even_with_inflight_note() {
+        let (mut a, _s) = running_with(wasit_claude::descriptor());
+        a.live = true;
+        // Simulate a request already in flight that will never resolve.
+        a.inflight = Some(Box::pin(async {
+            future::pending::<(Op, Result<u64, ShimError>)>().await
+        }));
+
+        let (reply, mut rx) = oneshot::channel();
+        a.on_msg(Msg::Stop { reply });
+        assert!(
+            rx.try_recv().is_err(),
+            "stop answered before journal reflex"
+        );
+        assert!(a.stop_stage.is_some(), "stop ladder not armed");
+
+        // First grace: close stdin queued, no TERM yet.
+        if let Some(t) = a.stop_stage.as_mut() {
+            *t = Instant::now() - Duration::from_millis(1);
+        }
+        a.on_timer();
+        assert!(
+            a.outbox.iter().any(|op| matches!(op, Op::Close)),
+            "close stdin not queued"
+        );
+        assert!(
+            !a.outbox
+                .iter()
+                .any(|op| matches!(op, Op::Signal(Sig::Term))),
+            "TERM sent before stop_grace"
+        );
+
+        // Second stage: TERM fires even though ordered lane is stuck.
+        if let Some(t) = a.stop_stage.as_mut() {
+            *t = Instant::now() - Duration::from_millis(1);
+        }
+        a.on_timer();
+        assert!(
+            a.outbox
+                .iter()
+                .any(|op| matches!(op, Op::Signal(Sig::Term))),
+            "TERM not queued after grace with inflight note"
+        );
+
+        // Third stage: KILL after another grace.
+        a.stop_stage = Some(Instant::now() - Duration::from_millis(1));
+        a.on_timer();
+        assert!(
+            a.outbox
+                .iter()
+                .any(|op| matches!(op, Op::Signal(Sig::Kill))),
+            "KILL not queued after second grace"
+        );
     }
 
     /// `RunShell` on a driver with `run_shell_mode == Runtime` is executed by the runtime and

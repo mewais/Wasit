@@ -23,13 +23,15 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncSeekExt, AsyncWrite, AsyncWrite
 use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+// The journal writer's clock: tokio's, so its stall tests can run on paused time.
+use tokio::time::{timeout, Instant as JInstant};
 
-use wasit_diag::{Bytes, Code, ErrorInfo, Ms};
+use wasit_diag::{Bytes, Code, ErrorInfo, Ident, Ms};
 
 use crate::cli::{self, Config};
 use crate::diag::{
-    self, emit, ControllerEvent, JournalStage, ReadyStage, ShimEvent, SignalBy, FSYNC_SLOW,
+    self, emit, ControllerEvent, JournalPhase, JournalStage, ReadyStage, ShimEvent, SignalBy,
+    FSYNC_SLOW,
 };
 use crate::endpoint::{BoxRead, BoxWrite, Listener};
 use crate::platform::{self, Signaler};
@@ -45,6 +47,8 @@ const MAX_WRITE_BATCH: usize = 256 * 1024;
 const BACKLOG_MAX: usize = 64 * 1024 * 1024;
 const TERM_GRACE: Duration = Duration::from_secs(5);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
+/// A journal writer step owed this long without finishing is reported (`shim.journal_stalled`).
+const STALL_REPORT_AFTER: Duration = Duration::from_secs(5);
 
 /// Process entry point of the shim. `args` are the shim's arguments **without** the program
 /// name / host subcommand (see the crate docs for the command line). Returns the process exit
@@ -125,8 +129,6 @@ fn not_ready(e: &Error) {
 /// that batch's last record (0 when the journal has no records; seqs start at 1).
 #[derive(Debug, Clone, Copy, Default)]
 struct Written {
-    // Not read yet: carried so a reader can tell which records the watermark covers.
-    #[allow(dead_code)]
     seq: u64,
     offset: u64,
 }
@@ -134,6 +136,9 @@ struct Written {
 struct JState {
     next_seq: u64,
     pending: Vec<u8>,
+    /// When `pending` last went from empty to non-empty: the batch's work is owed since then
+    /// (the start of a stall's clock, see [`Activity`]).
+    pending_since: Option<JInstant>,
     /// The `exited` record has been appended: no controller notes after it.
     ended: bool,
 }
@@ -154,6 +159,7 @@ impl Journal {
             state: Mutex::new(JState {
                 next_seq,
                 pending: Vec::new(),
+                pending_since: None,
                 ended: false,
             }),
             flush_notify: Notify::new(),
@@ -186,6 +192,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Called by an appender before it adds to `pending`: stamps when the batch became owed.
+fn mark_pending(j: &mut JState) {
+    if j.pending.is_empty() {
+        j.pending_since = Some(JInstant::now());
+    }
+}
+
 impl Shared {
     /// Append one record. `data` is already-encoded JSON. Returns its seq.
     fn append(&self, kind: Kind, data: &str, partial: bool) -> u64 {
@@ -193,6 +206,7 @@ impl Shared {
         let seq = j.next_seq;
         j.next_seq += 1;
         let t = now_ms();
+        mark_pending(&mut j);
         let partial = if partial { r#","partial":true"# } else { "" };
         // Writing into a Vec cannot fail.
         let _infallible = writeln!(
@@ -232,6 +246,7 @@ impl Shared {
         let seq = j.next_seq;
         j.next_seq += 1;
         let t = now_ms();
+        mark_pending(&mut j);
         // Writing into a Vec cannot fail.
         let _infallible = writeln!(
             j.pending,
@@ -342,39 +357,78 @@ impl JournalFile for tokio::fs::File {
     }
 }
 
+/// What the journal writer is doing, published for its watchdog ([`watch_writer`]).
+#[derive(Debug, Clone, Copy)]
+struct Activity {
+    /// Bumped on every change, so a watchdog that reported a stall sees the step move on even
+    /// when the next step is the same phase.
+    gen: u64,
+    /// The step in progress; `None` while the writer waits for work.
+    phase: Option<JournalPhase>,
+    /// When the step's work became due: the batch's first append for a write, the tick or the
+    /// request for a sync. A stall is measured from here, not from when the writer got to the
+    /// step, so a writer kept busy by an earlier step still counts the wait.
+    owed_since: JInstant,
+}
+
 struct Flusher<F: JournalFile> {
     journal: Arc<Journal>,
     file: F,
     offset: u64,
     spare: Vec<u8>,
     dirty: bool,
+    activity: watch::Sender<Activity>,
+    /// When the writer last finished a step (or was created): the due time of a batch whose
+    /// appender did not stamp `pending_since`.
+    progressed: JInstant,
 }
 
 impl<F: JournalFile> Flusher<F> {
     /// A flusher appending to `file`, which is `len` bytes long (the journal's durable end).
     fn new(journal: Arc<Journal>, file: F, len: u64) -> Self {
+        let now = JInstant::now();
         Flusher {
             journal,
             file,
             offset: len,
             spare: Vec::new(),
             dirty: false,
+            activity: watch::Sender::new(Activity {
+                gen: 0,
+                phase: None,
+                owed_since: now,
+            }),
+            progressed: now,
         }
     }
 
+    /// Publishes the step the writer enters (`Some`) or that it finished one (`None`).
+    fn enter(&mut self, phase: Option<JournalPhase>, owed_since: JInstant) {
+        if phase.is_none() {
+            self.progressed = JInstant::now();
+        }
+        self.activity.send_modify(|a| {
+            a.gen += 1;
+            a.phase = phase;
+            a.owed_since = owed_since;
+        });
+    }
+
     async fn write_out(&mut self) -> io::Result<()> {
-        let seq = {
+        let (seq, owed) = {
             let mut j = lock(&self.journal.state);
             if j.pending.is_empty() {
                 return Ok(());
             }
             std::mem::swap(&mut j.pending, &mut self.spare);
+            let owed = j.pending_since.take().unwrap_or(self.progressed);
             // Every appended record is in the swapped batch, so its last seq is next_seq - 1.
-            j.next_seq - 1
+            (j.next_seq - 1, owed)
         };
-        self.file.write_all(&self.spare).await?;
-        // tokio::fs::File completes writes in the background; flush waits for them.
-        self.file.flush().await?;
+        self.enter(Some(JournalPhase::Write), owed);
+        let r = self.write_batch(owed).await;
+        self.enter(None, owed);
+        r?;
         self.offset += self.spare.len() as u64;
         self.spare.clear();
         self.dirty = true;
@@ -385,10 +439,29 @@ impl<F: JournalFile> Flusher<F> {
         Ok(())
     }
 
+    async fn write_batch(&mut self, owed: JInstant) -> io::Result<()> {
+        self.file.write_all(&self.spare).await?;
+        self.enter(Some(JournalPhase::Flush), owed);
+        // tokio::fs::File completes writes in the background; flush waits for them.
+        self.file.flush().await
+    }
+
+    /// `sync_data` of what was written, due since `owed`.
+    async fn sync_data(&mut self, owed: JInstant) -> io::Result<()> {
+        self.enter(Some(JournalPhase::Sync), owed);
+        let r = timed(self.file.sync_data()).await;
+        self.enter(None, owed);
+        r
+    }
+
     async fn sync(&mut self) -> io::Result<()> {
+        let owed = JInstant::now();
         self.write_out().await?;
         if self.dirty {
-            timed(self.file.sync_all()).await?;
+            self.enter(Some(JournalPhase::Sync), owed);
+            let r = timed(self.file.sync_all()).await;
+            self.enter(None, owed);
+            r?;
             self.dirty = false;
         }
         Ok(())
@@ -396,55 +469,265 @@ impl<F: JournalFile> Flusher<F> {
 
     /// Runs until the sync channel closes (`None`) or a write or sync fails: then returns the
     /// text for `Shared::fatal`, which the caller publishes.
-    async fn run(
+    ///
+    /// The periodic tick is created here, not when the future first runs, so the first one is
+    /// due from the moment the writer was set up.
+    fn run(
         mut self,
         mut sync_rx: mpsc::Receiver<oneshot::Sender<io::Result<()>>>,
-    ) -> Option<String> {
+    ) -> impl std::future::Future<Output = Option<String>> + Send + 'static {
         let mut tick = tokio::time::interval(FSYNC_EVERY);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            let journal = self.journal.clone();
-            let failed: Option<(JournalStage, ErrorInfo, String)> = tokio::select! {
-                _ = journal.flush_notify.notified() => {
-                    self.write_out().await.err().map(|e| failure(JournalStage::Write, &e))
-                }
-                _ = tick.tick() => {
-                    let r = if self.dirty {
-                        self.dirty = false;
-                        timed(self.file.sync_data()).await
-                    } else {
-                        Ok(())
-                    };
-                    r.err().map(|e| failure(JournalStage::Sync, &e))
-                }
-                req = sync_rx.recv() => match req {
-                    Some(tx) => {
-                        let r = self.sync().await;
-                        let failed = r.as_ref().err().map(|e| failure(JournalStage::Sync, e));
-                        // The requester may have timed out; the result is also reported below.
-                        let _ignored = tx.send(r);
-                        failed
+        async move {
+            loop {
+                let journal = self.journal.clone();
+                let failed: Option<(JournalStage, ErrorInfo, String)> = tokio::select! {
+                    _ = journal.flush_notify.notified() => {
+                        self.write_out().await.err().map(|e| failure(JournalStage::Write, &e))
                     }
-                    None => {
-                        if let Err(e) = self.sync().await {
-                            emit(ShimEvent::JournalFailed {
-                                stage: JournalStage::FinalSync,
-                                error: Some(diag::io(&e)),
-                            });
+                    due = tick.tick() => {
+                        // The periodic durability point covers everything appended so far.
+                        match self.write_out().await {
+                            Err(e) => Some(failure(JournalStage::Write, &e)),
+                            Ok(()) if self.dirty => {
+                                self.dirty = false;
+                                self.sync_data(due)
+                                    .await
+                                    .err()
+                                    .map(|e| failure(JournalStage::Sync, &e))
+                            }
+                            Ok(()) => None,
                         }
-                        return None;
                     }
-                },
-            };
-            if let Some((stage, error, text)) = failed {
-                emit(ShimEvent::JournalFailed {
-                    stage,
-                    error: Some(error),
-                });
-                return Some(format!("journal write failed: {text}"));
+                    req = sync_rx.recv() => match req {
+                        Some(tx) => {
+                            let r = self.sync().await;
+                            let failed = r.as_ref().err().map(|e| failure(JournalStage::Sync, e));
+                            // The requester may have timed out; the result is also reported below.
+                            let _ignored = tx.send(r);
+                            failed
+                        }
+                        None => {
+                            if let Err(e) = self.sync().await {
+                                emit(ShimEvent::JournalFailed {
+                                    stage: JournalStage::FinalSync,
+                                    error: Some(diag::io(&e)),
+                                });
+                            }
+                            return None;
+                        }
+                    },
+                };
+                if let Some((stage, error, text)) = failed {
+                    emit(ShimEvent::JournalFailed {
+                        stage,
+                        error: Some(error),
+                    });
+                    return Some(format!("journal write failed: {text}"));
+                }
             }
         }
     }
+}
+
+/// Settings of [`spawn_journal_writer`].
+#[derive(Debug, Clone, Copy)]
+struct WriterCfg {
+    /// A step owed this long without finishing is reported as a stall.
+    stall_report_after: Duration,
+}
+
+impl Default for WriterCfg {
+    fn default() -> Self {
+        WriterCfg {
+            stall_report_after: STALL_REPORT_AFTER,
+        }
+    }
+}
+
+/// The running journal writer.
+struct WriterHandle {
+    /// Aborts the flusher task alone; its watchdog then reports it gone and sets fatal.
+    // Read by the tests (to simulate a crash); production lets the writer run to the end.
+    #[cfg_attr(not(test), allow(dead_code))]
+    abort: tokio::task::AbortHandle,
+}
+
+/// Starts the journal writer: a [`Flusher`] over `file` (`len` bytes long) and its watchdog.
+///
+/// The watchdog reports, never decides: a step owed for `cfg.stall_report_after` gives one
+/// `shim.journal_stalled` (and `shim.journal_recovered` once it finishes), and no amount of
+/// waiting sets `fatal`, because a slow disk still holds every record. Only the flusher task
+/// ending does: with its own failure text when it returned one, or as `flusher_gone` when it
+/// panicked or was cancelled (a clean end, after the sync channel closed, sets nothing).
+/// `diag` receives the watchdog's records (production: [`diag::emit`]).
+fn spawn_journal_writer<F: JournalFile>(
+    journal: Arc<Journal>,
+    file: F,
+    len: u64,
+    sync_rx: mpsc::Receiver<oneshot::Sender<io::Result<()>>>,
+    fatal: watch::Sender<Option<String>>,
+    diag: fn(ShimEvent),
+    cfg: WriterCfg,
+) -> WriterHandle {
+    let flusher = Flusher::new(journal.clone(), file, len);
+    let activity = flusher.activity.subscribe();
+    let task = tokio::spawn(flusher.run(sync_rx));
+    let abort = task.abort_handle();
+    tokio::spawn(watch_writer(journal, activity, task, fatal, diag, cfg));
+    WriterHandle { abort }
+}
+
+/// The watchdog of [`spawn_journal_writer`]. Armed only while the writer is in a step; wakes
+/// on each step change, on the stall deadline, and on the flusher task's end.
+async fn watch_writer(
+    journal: Arc<Journal>,
+    mut activity: watch::Receiver<Activity>,
+    mut task: JoinHandle<Option<String>>,
+    fatal: watch::Sender<Option<String>>,
+    diag: fn(ShimEvent),
+    cfg: WriterCfg,
+) {
+    // The step reported stalled: (its generation, when it became due).
+    let mut stalled: Option<(u64, JInstant)> = None;
+    loop {
+        let a = *activity.borrow_and_update();
+        if let Some((gen, owed)) = stalled {
+            if gen != a.gen {
+                diag(ShimEvent::JournalRecovered {
+                    after_ms: Ms::of(owed.elapsed()),
+                });
+                stalled = None;
+            }
+        }
+        let deadline = match (a.phase, stalled) {
+            (Some(phase), None) => {
+                let d = a.owed_since + cfg.stall_report_after;
+                // Checked before sleeping: the step may be overdue the moment it is seen.
+                if JInstant::now() >= d {
+                    diag(stall_report(&journal, phase, a.owed_since));
+                    stalled = Some((a.gen, a.owed_since));
+                    None
+                } else {
+                    Some(d)
+                }
+            }
+            _ => None,
+        };
+        tokio::select! {
+            r = &mut task => {
+                writer_ended(r, &fatal, diag);
+                return;
+            }
+            changed = activity.changed() => {
+                if changed.is_err() {
+                    // The flusher is gone with its sender; its end is what is left to see.
+                    writer_ended((&mut task).await, &fatal, diag);
+                    return;
+                }
+            }
+            _ = sleep_until_opt(deadline) => {}
+        }
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<JInstant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Publishes how the flusher task ended (see [`spawn_journal_writer`]).
+fn writer_ended(
+    r: Result<Option<String>, tokio::task::JoinError>,
+    fatal: &watch::Sender<Option<String>>,
+    diag: fn(ShimEvent),
+) {
+    match r {
+        Ok(None) => {}
+        // `run` has recorded the failure itself.
+        Ok(Some(text)) => {
+            fatal.send_replace(Some(text));
+        }
+        Err(e) => {
+            diag(ShimEvent::JournalFailed {
+                stage: JournalStage::FlusherGone,
+                error: Some(diag::join(&e)),
+            });
+            fatal.send_replace(Some(format!("journal writer ended: {e}")));
+        }
+    }
+}
+
+fn stall_report(journal: &Journal, phase: JournalPhase, owed_since: JInstant) -> ShimEvent {
+    let (pending_bytes, last_seq) = {
+        let j = lock(&journal.state);
+        (j.pending.len() as u64, j.next_seq.saturating_sub(1))
+    };
+    let written_seq = journal.written.borrow().seq;
+    let (thread_comms, thread_states, thread_syscalls) = match threads() {
+        Some((c, s, y)) => (Some(c), Some(s), Some(y)),
+        None => (None, None, None),
+    };
+    ShimEvent::JournalStalled {
+        phase,
+        since_ms: Ms::of(owed_since.elapsed()),
+        pending_bytes: Bytes(pending_bytes),
+        pending_records: last_seq.saturating_sub(written_seq),
+        written_seq,
+        thread_comms,
+        thread_states,
+        thread_syscalls,
+    }
+}
+
+/// The shim's threads (name, state, syscall number), index-aligned.
+type Threads = (Vec<Ident>, Vec<Code>, Vec<Code>);
+
+/// Reads `/proc/self/task` on a plain thread, so the read never runs on (or waits behind) the
+/// runtime's own blocking pool, which a stalled journal file operation may be occupying. Waits
+/// for it: procfs answers from memory, and the report is made once per stall.
+#[cfg(target_os = "linux")]
+fn threads() -> Option<Threads> {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("wasit-stall-probe".into())
+            .spawn_scoped(s, read_threads)
+            .ok()?
+            .join()
+            .ok()
+            .flatten()
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn threads() -> Option<Threads> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_threads() -> Option<Threads> {
+    let mut out: Threads = (Vec::new(), Vec::new(), Vec::new());
+    for entry in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+        let dir = entry.path();
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let comm = read("comm");
+        let stat = read("stat");
+        // `stat` is `pid (comm) S ...`: the state follows the last `)`, as comm may hold one.
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or("?")
+            .to_owned();
+        // `syscall` is the number and its arguments, or `running` / `-1 ...`.
+        let syscall = read("syscall");
+        let syscall = syscall.split_whitespace().next().unwrap_or("?");
+        out.0.push(Ident::new(comm.trim_end()));
+        out.1.push(Code::new(&state));
+        out.2.push(Code::new(syscall));
+    }
+    Some(out)
 }
 
 /// A journal failure: what the record carries, and the text for `Shared::fatal`.
@@ -557,24 +840,80 @@ enum WReq {
     Note { id: u64, data: serde_json::Value },
 }
 
-async fn write_worker(shared: Arc<Shared>, mut rx: mpsc::Receiver<WReq>, out: mpsc::Sender<Out>) {
+async fn write_worker(
+    shared: Arc<Shared>,
+    mut rx: mpsc::Receiver<WReq>,
+    acks: mpsc::Sender<Reply>,
+) {
     while let Some(req) = rx.recv().await {
-        let frame = match req {
-            WReq::Write { id, line } => match shared.write_line(&line).await {
-                Ok(seq) => ack(id, Some(seq)),
-                Err(m) => err(Some(id), m),
-            },
-            WReq::Close { id } => match shared.close_stdin().await {
-                Ok(seq) => ack(id, Some(seq)),
-                Err(m) => err(Some(id), m),
-            },
-            WReq::Note { id, data } => match shared.controller_note(&data) {
-                Ok(seq) => ack(id, Some(seq)),
-                Err(m) => err(Some(id), m),
-            },
+        let (id, r) = match req {
+            WReq::Write { id, line } => (id, shared.write_line(&line).await),
+            WReq::Close { id } => (id, shared.close_stdin().await),
+            WReq::Note { id, data } => (id, shared.controller_note(&data)),
         };
         // The controller may be gone; the write itself already happened and is journaled.
-        let _ignored = out.send(frame).await;
+        let _ignored = acks.send(Reply::journaled(id, r)).await;
+    }
+}
+
+/// A reply to a controller request, in the order the requests were handled.
+enum Reply {
+    /// Sent as soon as the replies before it are.
+    Now(Out),
+    /// The ack of request `id`, whose record is `seq`: sent once the journal's written
+    /// watermark covers `seq`, so an ack means the record is in the file (not yet fsynced).
+    Written { id: u64, seq: u64 },
+}
+
+impl Reply {
+    fn journaled(id: u64, r: Result<u64, String>) -> Self {
+        match r {
+            Ok(seq) => Reply::Written { id, seq },
+            Err(m) => Reply::Now(err(Some(id), m)),
+        }
+    }
+}
+
+/// Sends a connection's replies in order, holding each ack until its record is written. Only
+/// the acks wait: what a request does (the stdin write, the signal) has already happened. When
+/// the journal fails, a held ack becomes an error for its request.
+async fn ack_worker(shared: Arc<Shared>, mut rx: mpsc::Receiver<Reply>, out: mpsc::Sender<Out>) {
+    let mut written = shared.journal.written.subscribe();
+    let mut fatal = shared.fatal.subscribe();
+    while let Some(r) = rx.recv().await {
+        let frame = match r {
+            Reply::Now(o) => o,
+            Reply::Written { id, seq } => {
+                match await_written(&mut written, &mut fatal, seq).await {
+                    Ok(()) => ack(id, Some(seq)),
+                    Err(why) => err(Some(id), why),
+                }
+            }
+        };
+        if out.send(frame).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Waits until the written watermark covers `seq`; an error once the journal has failed.
+async fn await_written(
+    written: &mut watch::Receiver<Written>,
+    fatal: &mut watch::Receiver<Option<String>>,
+    seq: u64,
+) -> Result<(), String> {
+    loop {
+        if written.borrow_and_update().seq >= seq {
+            return Ok(());
+        }
+        if let Some(f) = fatal.borrow_and_update().as_ref() {
+            return Err(format!("record {seq} not journaled: {f}"));
+        }
+        // Both senders live in `Shared`, which the caller holds: neither closes.
+        tokio::select! {
+            _ = written.changed() => {}
+            _ = fatal.changed() => {}
+        }
     }
 }
 
@@ -794,8 +1133,10 @@ async fn connection(shared: Arc<Shared>, rd: BoxRead, wr: BoxWrite) {
     if out_tx.send(hello).await.is_err() {
         return;
     }
+    let (ack_tx, ack_rx) = mpsc::channel::<Reply>(WRITE_QUEUE);
+    tokio::spawn(ack_worker(shared.clone(), ack_rx, out_tx.clone()));
     let (wq_tx, wq_rx) = mpsc::channel::<WReq>(WRITE_QUEUE);
-    tokio::spawn(write_worker(shared.clone(), wq_rx, out_tx.clone()));
+    tokio::spawn(write_worker(shared.clone(), wq_rx, ack_tx.clone()));
     let mut pump_task: Option<JoinHandle<()>> = None;
     let mut rd = BufReader::new(rd);
     let mut buf = Vec::new();
@@ -856,15 +1197,10 @@ async fn connection(shared: Arc<Shared>, rd: BoxRead, wr: BoxWrite) {
                     by: SignalBy::Controller,
                     error: delivered.as_ref().err().map(diag::io),
                 });
-                let reply = match delivered {
-                    Ok(()) => {
-                        let seq =
-                            shared.note(json!({ "signal": sig.as_str(), "by": "controller" }));
-                        ack(id, Some(seq))
-                    }
-                    Err(e) => err(Some(id), format!("signal {}: {e}", sig.as_str())),
-                };
-                out_tx.send(reply).await.is_ok()
+                let r = delivered
+                    .map(|()| shared.note(json!({ "signal": sig.as_str(), "by": "controller" })))
+                    .map_err(|e| format!("signal {}: {e}", sig.as_str()));
+                ack_tx.send(Reply::journaled(id, r)).await.is_ok()
             }
         };
         if !sent {
@@ -1042,15 +1378,16 @@ async fn start(cfg: Config) -> Result<Running, Error> {
         }),
     );
     let (sync_tx, sync_rx) = mpsc::channel(4);
-    {
-        let flusher = Flusher::new(shared.journal.clone(), file, len);
-        let shared = shared.clone();
-        tokio::spawn(async move {
-            if let Some(fatal) = flusher.run(sync_rx).await {
-                shared.fatal.send_replace(Some(fatal));
-            }
-        });
-    }
+    // Runs until the exit sequence drops `sync_tx`; the handle is only for tests.
+    let _writer = spawn_journal_writer(
+        shared.journal.clone(),
+        file,
+        len,
+        sync_rx,
+        shared.fatal.clone(),
+        emit,
+        WriterCfg::default(),
+    );
     let readers = [
         tokio::spawn(read_stream(shared.clone(), sp.stdout, Kind::Out)),
         tokio::spawn(read_stream(shared.clone(), sp.stderr, Kind::Err)),
@@ -1264,11 +1601,43 @@ async fn supervise(mut r: Running) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    //! API the implementation must provide (used by these tests and by production `start`):
+    //! ```rust
+    //! use super::{Journal, JournalFile};
+    //! use tokio::sync::{mpsc, oneshot, watch};
+    //! use std::{io, sync::Arc, time::Duration};
+    //!
+    //! pub struct WriterCfg {
+    //!     pub stall_report_after: Duration,
+    //! }
+    //!
+    //! pub struct WriterHandle {
+    //!     /// Abort only the flusher task (used here to simulate a crash).
+    //!     pub abort: tokio::task::AbortHandle,
+    //! }
+    //!
+    //! pub fn spawn_journal_writer<F: JournalFile + Send + 'static>(
+    //!     journal: Arc<Journal>,
+    //!     file: F,
+    //!     len: u64,
+    //!     sync_rx: mpsc::Receiver<oneshot::Sender<io::Result<()>>>,
+    //!     fatal: watch::Sender<Option<String>>,
+    //!     diag: wasit_diag::SinkConfig, // or the shim's diag handle type
+    //!     cfg: WriterCfg,
+    //! ) -> WriterHandle;
+    //! ```
+    //! Tests call this API; missing items/fields/types are compile failures by design.
+
     use std::future::Future;
+    use std::path::{Path, PathBuf};
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
     use std::task::{ready, Context, Poll};
 
     use super::*;
+    use serde_json::Value;
+    use wasit_diag::{Code, Ident, SinkConfig};
 
     /// Bytes a [`Paced`] writer accepts per call.
     const CHUNK: usize = 1024;
@@ -1385,6 +1754,123 @@ mod tests {
         (journal, file, flusher)
     }
 
+    /// A gate for an async operation: set `blocked` to true to hold the future until `resume`.
+    #[derive(Default, Clone)]
+    struct Gate {
+        blocked: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+    }
+
+    impl Gate {
+        fn block(&self) {
+            self.blocked.store(true, Ordering::SeqCst);
+        }
+
+        fn unblock(&self) {
+            self.blocked.store(false, Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+
+        async fn wait(&self) {
+            while self.blocked.load(Ordering::SeqCst) {
+                self.notify.notified().await;
+            }
+        }
+    }
+
+    /// A file whose writes and syncs can be stalled under test control.
+    #[derive(Clone, Default)]
+    struct GatedFile {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        write_gate: Gate,
+        sync_gate: Gate,
+    }
+
+    impl GatedFile {
+        fn block_write(&self) {
+            self.write_gate.block();
+        }
+
+        fn block_sync(&self) {
+            self.sync_gate.block();
+        }
+
+        fn unblock_write(&self) {
+            self.write_gate.unblock();
+        }
+    }
+
+    impl JournalFile for GatedFile {
+        fn write_all<'a>(
+            &'a mut self,
+            buf: &'a [u8],
+        ) -> impl Future<Output = io::Result<()>> + Send + 'a {
+            let gate = self.write_gate.clone();
+            let bytes = self.bytes.clone();
+            async move {
+                gate.wait().await;
+                lock(&bytes).extend_from_slice(buf);
+                Ok(())
+            }
+        }
+
+        fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
+            std::future::ready(Ok(()))
+        }
+
+        fn sync_data(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
+            let gate = self.sync_gate.clone();
+            async move {
+                gate.wait().await;
+                Ok(())
+            }
+        }
+
+        fn sync_all(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    fn gated_flusher(next_seq: u64, len: u64) -> (Arc<Journal>, GatedFile, Flusher<GatedFile>) {
+        let journal = Arc::new(Journal::new(next_seq, len));
+        let file = GatedFile::default();
+        let flusher = Flusher::new(journal.clone(), file.clone(), len);
+        (journal, file, flusher)
+    }
+
+    fn diag_dir() -> PathBuf {
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let p = std::env::temp_dir().join(format!("wasit-shim-diag-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&p);
+            let mut cfg = SinkConfig::new(
+                Code::st("shim"),
+                Ident::st("shim-test"),
+                p.clone(),
+                crate::LOG_FILE,
+            );
+            cfg.queue = 256;
+            let _ = wasit_diag::install(cfg);
+            p
+        })
+        .clone()
+    }
+
+    fn shim_log(dir: &Path) -> Vec<Value> {
+        let text = std::fs::read_to_string(dir.join(crate::LOG_FILE)).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect()
+    }
+
+    fn ev<'a>(log: &'a [Value], ev: &str) -> Vec<&'a Value> {
+        log.iter().filter(|v| v["ev"] == ev).collect()
+    }
+
+    fn ev_since<'a>(log: &'a [Value], start: usize, ev: &str) -> Vec<&'a Value> {
+        log.iter().skip(start).filter(|v| v["ev"] == ev).collect()
+    }
+
     /// A swapped batch lands in the file whole, and the watermark moves to its end offset and
     /// its last seq.
     #[tokio::test]
@@ -1421,5 +1907,278 @@ mod tests {
         assert_eq!(&*lock(&file.bytes), b"x\n");
         let w = *journal.written.borrow();
         assert_eq!((w.seq, w.offset), (1, 2));
+    }
+
+    static LOG_GUARD: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+    /// The flusher task ending while bytes are pending sets fatal and logs journal_failed.
+    #[tokio::test(start_paused = true)]
+    async fn flusher_end_with_pending_is_fatal_and_logged() {
+        let _g = LOG_GUARD.get_or_init(Default::default).lock().await;
+        let diag = diag_dir();
+        let (journal, file, _flusher) = mem_flusher(1, 0);
+        assert_eq!(push(&journal, "pending"), 1);
+        let (_sync_tx, sync_rx) = mpsc::channel(1);
+        let fatal = watch::Sender::new(None);
+        let writer = spawn_journal_writer(
+            journal.clone(),
+            file,
+            0,
+            sync_rx,
+            fatal.clone(),
+            crate::diag::emit,
+            WriterCfg {
+                stall_report_after: Duration::from_secs(5),
+            },
+        );
+
+        // Kill the flusher task abruptly.
+        writer.abort.abort();
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        assert!(
+            fatal.subscribe().borrow().is_some(),
+            "fatal not set when flusher ended unexpectedly"
+        );
+
+        wasit_diag::flush(Duration::from_secs(1));
+        let log = shim_log(&diag);
+        assert!(
+            ev(&log, "shim.journal_failed")
+                .iter()
+                .any(|r| r["stage"] == "flusher_gone"),
+            "no journal_failed for flusher end: {log:?}"
+        );
+    }
+
+    /// A stalled write is reported after 5s without killing the shim.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_reports_stall_without_fatal() {
+        let _g = LOG_GUARD.get_or_init(Default::default).lock().await;
+        let diag = diag_dir();
+        let (journal, file, _flusher) = gated_flusher(1, 0);
+        file.block_write();
+        assert_eq!(push(&journal, "one"), 1);
+        journal.flush_notify.notify_one();
+
+        let (_sync_tx, sync_rx) = mpsc::channel(1);
+        let fatal = watch::Sender::new(None);
+        let writer = spawn_journal_writer(
+            journal.clone(),
+            file,
+            0,
+            sync_rx,
+            fatal.clone(),
+            crate::diag::emit,
+            WriterCfg {
+                stall_report_after: Duration::from_secs(5),
+            },
+        );
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(
+            fatal.subscribe().borrow().is_none(),
+            "fatal set during a stall"
+        );
+
+        wasit_diag::flush(Duration::from_secs(1));
+        let log = shim_log(&diag);
+        assert!(
+            ev(&log, "shim.journal_stalled")
+                .iter()
+                .any(|r| r["phase"] == "write"),
+            "no stall report: {log:?}"
+        );
+
+        writer.abort.abort();
+    }
+
+    /// A stalled sync_data is reported (phase "sync") without setting fatal.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_sync_reports_stall_without_fatal() {
+        let _g = LOG_GUARD.get_or_init(Default::default).lock().await;
+        let diag = diag_dir();
+        let (journal, file, _flusher) = gated_flusher(1, 0);
+        let before = shim_log(&diag).len();
+
+        assert_eq!(push(&journal, "one"), 1);
+        journal.flush_notify.notify_one();
+        file.block_sync();
+
+        let (_sync_tx, sync_rx) = mpsc::channel(1);
+        let fatal = watch::Sender::new(None);
+        let writer = spawn_journal_writer(
+            journal.clone(),
+            file,
+            0,
+            sync_rx,
+            fatal.clone(),
+            crate::diag::emit,
+            WriterCfg {
+                stall_report_after: Duration::from_secs(5),
+            },
+        );
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(
+            fatal.subscribe().borrow().is_none(),
+            "fatal set during sync stall"
+        );
+
+        wasit_diag::flush(Duration::from_secs(1));
+        let log = shim_log(&diag);
+        let stalled = ev_since(&log, before, "shim.journal_stalled");
+        assert!(
+            stalled.iter().any(|r| r["phase"] == "sync"),
+            "no sync stall report: {log:?}"
+        );
+
+        writer.abort.abort();
+    }
+
+    /// Stalled write over multiple windows: no fatal, only one stall report.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_reports_once_and_never_fatal_over_long_wait() {
+        let _g = LOG_GUARD.get_or_init(Default::default).lock().await;
+        let diag = diag_dir();
+        let (journal, file, _flusher) = gated_flusher(1, 0);
+        file.block_write();
+        let before = shim_log(&diag).len();
+
+        assert_eq!(push(&journal, "one"), 1);
+        journal.flush_notify.notify_one();
+
+        let (_sync_tx, sync_rx) = mpsc::channel(1);
+        let fatal = watch::Sender::new(None);
+        let writer = spawn_journal_writer(
+            journal.clone(),
+            file,
+            0,
+            sync_rx,
+            fatal.clone(),
+            crate::diag::emit,
+            WriterCfg {
+                stall_report_after: Duration::from_secs(5),
+            },
+        );
+
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert!(
+            fatal.subscribe().borrow().is_none(),
+            "fatal set during long stall window"
+        );
+
+        wasit_diag::flush(Duration::from_secs(1));
+        let log = shim_log(&diag);
+        let stalled = ev_since(&log, before, "shim.journal_stalled");
+        assert_eq!(
+            stalled.len(),
+            1,
+            "expected single stall report across windows: {log:?}"
+        );
+
+        writer.abort.abort();
+    }
+
+    /// Slow but progressing writes must not emit stall reports.
+    #[tokio::test(start_paused = true)]
+    async fn progressing_writes_emit_no_stall() {
+        let _g = LOG_GUARD.get_or_init(Default::default).lock().await;
+        let diag = diag_dir();
+        let before = shim_log(&diag).len();
+        let (journal, file, _flusher) = mem_flusher(1, 0);
+        let (_sync_tx, sync_rx) = mpsc::channel(1);
+        let fatal = watch::Sender::new(None);
+        let _writer = spawn_journal_writer(
+            journal.clone(),
+            file,
+            0,
+            sync_rx,
+            fatal,
+            crate::diag::emit,
+            WriterCfg {
+                stall_report_after: Duration::from_secs(5),
+            },
+        );
+
+        assert_eq!(push(&journal, "a"), 1);
+        assert_eq!(push(&journal, "b"), 2);
+        journal.flush_notify.notify_one();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        journal.flush_notify.notify_one();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        wasit_diag::flush(Duration::from_secs(1));
+        let log = shim_log(&diag);
+        assert!(
+            ev_since(&log, before, "shim.journal_stalled").is_empty(),
+            "stall emitted for progressing writes: {log:?}"
+        );
+    }
+
+    /// With nothing pending, no stall or recovery report is emitted.
+    #[tokio::test(start_paused = true)]
+    async fn idle_emits_no_stall_or_recovery() {
+        let _g = LOG_GUARD.get_or_init(Default::default).lock().await;
+        let diag = diag_dir();
+        let before = shim_log(&diag).len();
+        let (journal, file, _flusher) = mem_flusher(1, 0);
+        let (_sync_tx, sync_rx) = mpsc::channel(1);
+        let fatal = watch::Sender::new(None);
+        let _writer = spawn_journal_writer(
+            journal.clone(),
+            file,
+            0,
+            sync_rx,
+            fatal,
+            crate::diag::emit,
+            WriterCfg {
+                stall_report_after: Duration::from_secs(5),
+            },
+        );
+
+        tokio::time::advance(Duration::from_secs(60)).await;
+        wasit_diag::flush(Duration::from_secs(1));
+        let log = shim_log(&diag);
+        assert!(ev_since(&log, before, "shim.journal_stalled").is_empty());
+        assert!(ev_since(&log, before, "shim.journal_recovered").is_empty());
+    }
+
+    /// A stall that clears is reported as recovered and advances the watermark.
+    #[tokio::test(start_paused = true)]
+    async fn stall_then_recover_reports_and_advances_watermark() {
+        let _g = LOG_GUARD.get_or_init(Default::default).lock().await;
+        let diag = diag_dir();
+        let (journal, file, _flusher) = gated_flusher(2, 0);
+        let before = shim_log(&diag).len();
+        file.block_write();
+        assert_eq!(push(&journal, "x"), 2);
+        journal.flush_notify.notify_one();
+
+        let (_sync_tx, sync_rx) = mpsc::channel(1);
+        let fatal = watch::Sender::new(None);
+        let writer = spawn_journal_writer(
+            journal.clone(),
+            file.clone(),
+            0,
+            sync_rx,
+            fatal,
+            crate::diag::emit,
+            WriterCfg {
+                stall_report_after: Duration::from_secs(5),
+            },
+        );
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        file.unblock_write();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        writer.abort.abort();
+
+        wasit_diag::flush(Duration::from_secs(1));
+        let log = shim_log(&diag);
+        let recovered = ev_since(&log, before, "shim.journal_recovered");
+        assert!(!recovered.is_empty(), "no recovery report: {log:?}");
+        let w = *journal.written.borrow();
+        assert_eq!(w.seq, 2, "watermark did not advance after recovery");
     }
 }

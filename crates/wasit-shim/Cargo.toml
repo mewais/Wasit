@@ -21,6 +21,10 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 futures-core = "0.3"
 
+[dev-dependencies]
+# Paused time for the journal writer's stall tests.
+tokio = { workspace = true, features = ["test-util"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
