@@ -87,7 +87,7 @@ pub(crate) fn read_node_record(machine_dir: &Path) -> Option<NodeRecord> {
 
 /// The directory that holds every node's data directory (`machines/<key>`).
 const MACHINES_DIR: &str = "machines";
-const JOURNAL: &str = "journal.ndjson";
+pub(crate) const JOURNAL: &str = "journal.ndjson";
 /// A daemon's record of its own node, in its data directory ([`NodeRecord`]).
 pub(crate) const NODE_FILE: &str = "node.json";
 /// How much of a journal's end is read to find its last record: an `exited` record is far
@@ -201,7 +201,7 @@ fn list_sessions(data_dir: &Path, is_local: &dyn Fn(&SessionId) -> bool) -> Vec<
 
 /// The `data` of the journal's last record when that record is `exited`, else `None` (a torn
 /// last line is not a record).
-fn exit_record(journal: &Path) -> io::Result<Option<serde_json::Value>> {
+pub(crate) fn exit_record(journal: &Path) -> io::Result<Option<serde_json::Value>> {
     let mut f = match std::fs::File::open(journal) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

@@ -259,7 +259,34 @@ pub(crate) fn revoke_if_still_moved(
     }
 }
 
-/// [`claim_next`] off the async runtime, for a start by `node`. Any failure refuses the start:
+/// The start guard: a session whose `owner.json` names another host name and whose journal does
+/// not end with an `exited` record may still be running on that host (another node sharing this
+/// home under a different key, or the same key before the host name split it). Starting it here
+/// would run two agents on one journal, so only an explicit takeover may. `None`: no objection.
+fn foreign_unfinished_start(
+    dir: &Path,
+    node: Option<&NodeIdentity>,
+) -> io::Result<Option<Refusal>> {
+    let (Some(node), Some(recorded)) = (node, crate::owner::read(dir)) else {
+        return Ok(None);
+    };
+    if recorded.hostname.eq_ignore_ascii_case(&node.hostname) {
+        return Ok(None);
+    }
+    if crate::foreign::exit_record(&dir.join(crate::foreign::JOURNAL))?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(Refusal {
+        reason: format!(
+            "the session was last started on {}, with no exit record",
+            recorded.hostname
+        ),
+        moved_to: None,
+    }))
+}
+
+/// [`claim_next`] off the async runtime, for a start by `node`, after the start guard
+/// ([`foreign_unfinished_start`]; a takeover skips it). Any failure refuses the start:
 /// without the claim nothing says this start is the only one.
 pub(crate) async fn claim_next_start(
     dir: &Path,
@@ -272,10 +299,17 @@ pub(crate) async fn claim_next_start(
         takeover,
         ..Claim::new(node, moved_to)
     };
-    let res = tokio::task::spawn_blocking(move || claim_next(&dir, &claim))
-        .await
-        .map_err(io::Error::other)
-        .and_then(|r| r);
+    let res = tokio::task::spawn_blocking(move || {
+        if !claim.takeover {
+            if let Some(r) = foreign_unfinished_start(&dir, claim.node.as_ref())? {
+                return Ok(Err(r));
+            }
+        }
+        claim_next(&dir, &claim)
+    })
+    .await
+    .map_err(io::Error::other)
+    .and_then(|r| r);
     match res {
         Ok(r) => r,
         Err(e) => Err(Refusal {
@@ -288,6 +322,7 @@ pub(crate) async fn claim_next_start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::NodeIdentity;
     use crate::wire::SessionId;
 
     fn node(key: &str) -> Option<NodeIdentity> {
@@ -397,5 +432,72 @@ mod tests {
             Outcome::Lost(c) => assert!(c.refusal().contains("started on host-b")),
             o => panic!("{o:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn start_guard_refuses_foreign_hostname_without_takeover() {
+        // Required API: claim_next_start must refuse when owner.json names another hostname and
+        // the journal's last record is not `exited`, with a reason containing "last started on <host>".
+        let d = tempfile::tempdir().unwrap();
+        let session_dir = d.path();
+        let recorded = NodeIdentity {
+            key: "k".into(),
+            hostname: "host-a".into(),
+            boot_id: Some("b1".into()),
+        };
+        crate::owner::write(session_dir, &recorded).unwrap();
+        std::fs::write(session_dir.join("journal.ndjson"), "{\"kind\":\"start\"}\n").unwrap();
+
+        let current = NodeIdentity {
+            key: "k".into(),
+            hostname: "host-b".into(),
+            boot_id: Some("b2".into()),
+        };
+
+        let err = claim_next_start(session_dir, Some(current.clone()), None, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.reason.contains("last started on host-a"),
+            "{}",
+            err.reason
+        );
+        assert!(
+            !session_dir.join(CLAIMS_DIR).exists(),
+            "guard must run before claiming"
+        );
+
+        // Takeover bypasses the guard.
+        let gen = claim_next_start(session_dir, Some(current), None, true)
+            .await
+            .expect("takeover allowed");
+        assert_eq!(gen, 1);
+    }
+
+    #[tokio::test]
+    async fn start_guard_allows_when_last_record_is_exited() {
+        let d = tempfile::tempdir().unwrap();
+        let session_dir = d.path();
+        let recorded = NodeIdentity {
+            key: "k".into(),
+            hostname: "host-a".into(),
+            boot_id: None,
+        };
+        crate::owner::write(session_dir, &recorded).unwrap();
+        std::fs::write(
+            session_dir.join("journal.ndjson"),
+            "{\"kind\":\"exited\",\"data\":{}}\n",
+        )
+        .unwrap();
+
+        let current = NodeIdentity {
+            key: "k".into(),
+            hostname: "host-b".into(),
+            boot_id: Some("b2".into()),
+        };
+        let gen = claim_next_start(session_dir, Some(current), None, false)
+            .await
+            .expect("exit record permits start");
+        assert_eq!(gen, 1);
     }
 }

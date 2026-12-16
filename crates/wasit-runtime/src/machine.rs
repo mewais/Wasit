@@ -5,18 +5,23 @@
 //! outside it, and durable data must be keyed by the machine so two machines never adopt each
 //! other's sessions. This module answers both questions:
 //!
-//! * [`machine_key`]: a short, stable key for this machine: a hash of the OS machine id (Linux
-//!   `/etc/machine-id`, macOS `IOPlatformUUID`, Windows `MachineGuid`). The raw id is hashed (it
-//!   is meant to stay confidential). Only when there is no machine id (WSL distributions without
-//!   one) is the key a hash of the kernel's host name instead. The host name is deliberately
-//!   NOT mixed in when a machine id exists: host names change with the network (macOS), and a
-//!   rename would orphan every session. No file is stored for this key either: a file under a
-//!   temporary directory could be aged out, and the key would then change and orphan every
-//!   session.
+//! * [`machine_key`]: the legacy key: a hash of the OS machine id (Linux `/etc/machine-id`,
+//!   macOS `IOPlatformUUID`, Windows `MachineGuid`). The raw id is hashed (it is meant to stay
+//!   confidential). Only when there is no machine id (WSL distributions without one) is it a
+//!   hash of the host name instead.
+//! * [`resolve_key`]: the key a node actually uses for `machines/<key>`. Cluster login nodes are
+//!   often cloned images sharing one machine id, so on Linux the host name splits them:
+//!   1. an explicit key (`MARSAD_MACHINE_KEY`, `[A-Za-z0-9_-]{1,40}`, read by the caller) wins;
+//!   2. when `machines/<legacy>/node.json` records this node's host name, the legacy key is kept
+//!      (an existing install never moves);
+//!   3. otherwise, on Linux with a machine id and a real host name (not empty, not
+//!      `localhost*`), the key is [`key_from_id_and_host`] (machine id + host name);
+//!   4. otherwise (macOS, Windows, no id, no real host name) the legacy key. macOS host names
+//!      change with the network, and the Windows hub folder must never move.
 //!
-//!   Cloned images share a machine id and so would share a key. Such a machine must be given its
-//!   own key with the `MARSAD_MACHINE_KEY` override (`[A-Za-z0-9_-]{1,40}`): the caller reads
-//!   that variable and passes it as `explicit` to [`machine_key`], which then uses it as is.
+//!   The host name passed in must be the one the node records (`node.json`/`owner.json`), so the
+//!   key and the record agree. No file is stored for the key itself: a file under a temporary
+//!   directory could be aged out, and the key would then change and orphan every session.
 //! * [`runtime_dir`]: a machine-local, owner-only directory for sockets and locks.
 //!
 //! Runtime directory choice (Unix), from machine facts only — never from the calling session's
@@ -59,20 +64,14 @@ pub fn key_from_raw(raw: &str) -> String {
     d.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// This machine's key. `explicit` (the `MARSAD_MACHINE_KEY` override, read by the caller) wins
+/// This machine's legacy key (see the module doc; [`resolve_key`] is what a node uses). `explicit` (the `MARSAD_MACHINE_KEY` override, read by the caller) wins
 /// when it is a valid key (`[A-Za-z0-9_-]{1,40}`); an invalid one is an error. Otherwise the key
 /// is derived from this machine's facts (see the module doc).
 pub fn machine_key(explicit: Option<&str>) -> io::Result<String> {
-    if let Some(k) = explicit.filter(|k| !k.is_empty()) {
-        if valid_key(k) {
-            return Ok(k.to_string());
-        }
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid machine key {k:?} (expected [A-Za-z0-9_-]{{1,40}})"),
-        ));
-    }
-    Ok(key_from_machine_id(raw_machine_id().as_deref(), host_name))
+    Ok(match check_explicit_key(explicit)? {
+        Some(k) => k.to_string(),
+        None => key_from_machine_id(raw_machine_id().as_deref(), host_name),
+    })
 }
 
 /// The key for a machine whose OS machine id is `raw` (`None` when it has none). `host` is asked
@@ -83,6 +82,72 @@ fn key_from_machine_id(raw: Option<&str>, host: impl FnOnce() -> String) -> Stri
         Some(raw) => key_from_raw(raw),
         None => key_from_raw(&format!("host:{}", host())),
     }
+}
+
+/// The key of a node whose OS machine id is `raw_id` and host name `host`: the hash of
+/// `raw_id + "\n" + lowercase(host)` (host names are case-insensitive).
+pub fn key_from_id_and_host(raw_id: &str, host: &str) -> String {
+    key_from_raw(&format!(
+        "{}\n{}",
+        raw_id.trim(),
+        host.trim().to_lowercase()
+    ))
+}
+
+/// Whether `host` names this node rather than any machine (`localhost`, `localhost.localdomain`,
+/// or nothing at all are shared by every unconfigured clone).
+fn is_real_host_name(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    !h.is_empty() && !h.starts_with("localhost")
+}
+
+/// Reject an invalid explicit key (`[A-Za-z0-9_-]{1,40}`); an empty one counts as unset.
+pub fn check_explicit_key(explicit: Option<&str>) -> io::Result<Option<&str>> {
+    match explicit.filter(|k| !k.is_empty()) {
+        Some(k) if !valid_key(k) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid machine key {k:?} (expected [A-Za-z0-9_-]{{1,40}})"),
+        )),
+        k => Ok(k),
+    }
+}
+
+/// The key this node uses under `machines_dir` (`<root>/machines`) for host name `hostname` (see
+/// the module doc for the rule). `explicit` must already be checked ([`check_explicit_key`]).
+pub fn resolve_key(machines_dir: &Path, explicit: Option<&str>, hostname: &str) -> String {
+    let id = raw_machine_id();
+    // The host name split applies to Linux only: macOS host names follow the network, and the
+    // Windows hub folder never moves.
+    if cfg!(target_os = "linux") {
+        resolve_key_with_id(machines_dir, explicit, hostname, id.as_deref())
+    } else {
+        explicit.filter(|k| !k.is_empty()).map_or_else(
+            || key_from_machine_id(id.as_deref(), host_name),
+            str::to_string,
+        )
+    }
+}
+
+/// [`resolve_key`]'s Linux rule for the machine id `machine_id` (injected, so it is testable).
+pub fn resolve_key_with_id(
+    machines_dir: &Path,
+    explicit: Option<&str>,
+    hostname: &str,
+    machine_id: Option<&str>,
+) -> String {
+    if let Some(k) = explicit.filter(|k| !k.is_empty()) {
+        return k.to_string();
+    }
+    let legacy = key_from_machine_id(machine_id, host_name);
+    let Some(id) = machine_id else {
+        return legacy;
+    };
+    let owns_legacy = crate::foreign::read_node_record(&machines_dir.join(&legacy))
+        .is_some_and(|r| r.hostname.trim().eq_ignore_ascii_case(hostname.trim()));
+    if owns_legacy || !is_real_host_name(hostname) {
+        return legacy;
+    }
+    key_from_id_and_host(id, hostname)
 }
 
 /// The outcome of [`publish`].
@@ -209,12 +274,17 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "localhost".into())
 }
 
-/// This node's identity: its machine key (as [`machine_key`] gives it for `explicit`), its kernel
-/// host name and its boot id.
-pub fn node_identity(explicit: Option<&str>) -> io::Result<crate::wire::NodeIdentity> {
+/// This node's identity under `machines_dir` (`<root>/machines`): its key ([`resolve_key`] for
+/// `explicit` and `hostname`), its host name `hostname` and its boot id.
+pub fn node_identity(
+    explicit: Option<&str>,
+    machines_dir: &Path,
+    hostname: &str,
+) -> io::Result<crate::wire::NodeIdentity> {
+    let explicit = check_explicit_key(explicit)?;
     Ok(crate::wire::NodeIdentity {
-        key: machine_key(explicit)?,
-        hostname: kernel_host_name(),
+        key: resolve_key(machines_dir, explicit, hostname),
+        hostname: hostname.to_string(),
         boot_id: boot_id(),
     })
 }
@@ -462,7 +532,17 @@ pub fn private_scratch_dir(app: &str, name: &str) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    // Required API (machine.rs):
+    // fn key_from_id_and_host(raw_id: &str, host: &str) -> String;
+    // fn resolve_key(machines_dir: &Path, explicit: Option<&str>, hostname: &str) -> String;
+    // fn resolve_key_with_id(
+    //     machines_dir: &Path,
+    //     explicit: Option<&str>,
+    //     hostname: &str,
+    //     machine_id: Option<&str>,
+    // ) -> String;
     use super::*;
+    use crate::foreign::{NodeRecord, NODE_FILE};
 
     #[test]
     fn keys_are_stable_short_and_validated() {
@@ -511,27 +591,13 @@ mod tests {
 
     #[test]
     fn the_same_machine_id_gives_the_same_key_whatever_the_host_name() {
-        // Host names change (networks, renames), so they must not move a machine's key. The host
-        // name is not even asked for when there is an id.
-        let no_host = || -> String { panic!("the host name must not be consulted") };
-        let k = key_from_machine_id(Some("machine-id"), no_host);
-        assert_eq!(k, key_from_raw("machine-id"));
-        // Pinned value (SHA-256 of "wasit-machine:machine-id", first 8 bytes): the key of every
-        // install that predates the host name rule.
-        assert_eq!(k, "38bc7a7a9ead30f8");
-        // A cloned image: same id, another host name, same key (the MARSAD_MACHINE_KEY override
-        // is what separates such machines).
-        assert_eq!(
-            k,
-            key_from_machine_id(Some("machine-id"), || "box-b".to_string())
-        );
-        // Another id is another machine.
-        assert_ne!(
-            k,
-            key_from_machine_id(Some("other-id"), || "box-a".to_string())
-        );
-        // A trailing newline in the raw id (as read from a file) does not change the key.
-        assert_eq!(k, key_from_machine_id(Some("machine-id\n"), no_host));
+        // Same machine id + different host names → different keys (Linux rule 1).
+        let a = key_from_id_and_host("machine-id", "host-a");
+        let b = key_from_id_and_host("machine-id", "host-b");
+        assert_ne!(a, b);
+        assert_eq!(a, key_from_id_and_host("machine-id", "HOST-A"));
+        // The derivation is machine-id + "\n" + lowercase(hostname), hashed under key_from_raw.
+        assert_eq!(a, key_from_raw("machine-id\nhost-a"));
     }
 
     #[test]
@@ -562,6 +628,70 @@ mod tests {
         assert!(machine_key(Some("bad key")).is_err());
         // An empty override is no override.
         assert_eq!(machine_key(Some("")).unwrap(), machine_key(None).unwrap());
+    }
+
+    #[test]
+    fn resolve_key_prefers_legacy_when_node_matches() {
+        let t = tempfile::tempdir().unwrap();
+        let machines = t.path();
+        let raw = "legacy-id";
+        let legacy = key_from_raw(raw);
+        let dir = machines.join(&legacy);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = NodeRecord {
+            key: legacy.clone(),
+            hostname: "host-a".into(),
+            boot_id: None,
+            last_seen_ms: 0,
+        };
+        std::fs::write(dir.join(NODE_FILE), serde_json::to_vec(&rec).unwrap()).unwrap();
+        let got = resolve_key_with_id(machines, None, "host-a", Some(raw));
+        assert_eq!(got, legacy);
+    }
+
+    #[test]
+    fn resolve_key_migrates_when_node_record_differs() {
+        let t = tempfile::tempdir().unwrap();
+        let machines = t.path();
+        let raw = "legacy-id";
+        let legacy = key_from_raw(raw);
+        let dir = machines.join(&legacy);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = NodeRecord {
+            key: legacy.clone(),
+            hostname: "other-host".into(),
+            boot_id: None,
+            last_seen_ms: 0,
+        };
+        std::fs::write(dir.join(NODE_FILE), serde_json::to_vec(&rec).unwrap()).unwrap();
+        let got = resolve_key_with_id(machines, None, "host-a", Some(raw));
+        assert_eq!(got, key_from_id_and_host(raw, "host-a"));
+        assert_ne!(got, legacy);
+    }
+
+    #[test]
+    fn localhost_hostnames_keep_legacy_key() {
+        let t = tempfile::tempdir().unwrap();
+        let raw = "legacy-id";
+        let legacy = key_from_raw(raw);
+        assert_eq!(
+            resolve_key_with_id(t.path(), None, "localhost", Some(raw)),
+            legacy
+        );
+        assert_eq!(
+            resolve_key_with_id(t.path(), None, "LOCALHOST.localdomain", Some(raw)),
+            legacy
+        );
+    }
+
+    #[test]
+    fn explicit_key_still_wins() {
+        let t = tempfile::tempdir().unwrap();
+        let raw = "legacy-id";
+        assert_eq!(
+            resolve_key_with_id(t.path(), Some("manual"), "host-a", Some(raw)),
+            "manual"
+        );
     }
 
     #[cfg(unix)]

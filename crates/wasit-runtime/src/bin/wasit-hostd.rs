@@ -245,14 +245,24 @@ fn runtime_config(a: &Args) -> Result<RuntimeConfig, String> {
     // The same key the client derives for this machine's data directory (`MARSAD_MACHINE_KEY`
     // overrides it on both sides).
     let explicit = std::env::var("MARSAD_MACHINE_KEY").ok();
+    // The host name the node records and its key is derived with (`MARSAD_NODE_HOSTNAME`
+    // overrides the kernel's, as on the Marsad side).
+    let hostname = std::env::var("MARSAD_NODE_HOSTNAME")
+        .ok()
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(wasit_runtime::machine::kernel_host_name);
+    // The data directory is `<root>/machines/<key>`; its parent holds every node's directory.
+    let machines_dir = a.data.parent().unwrap_or(&a.data);
     // (An invalid override only costs the owner records and reboot detection, not the daemon.)
-    cfg.node = match wasit_runtime::machine::node_identity(explicit.as_deref()) {
-        Ok(n) => Some(n),
-        Err(e) => {
-            eprintln!("wasit-hostd: no node identity: {e}");
-            None
-        }
-    };
+    cfg.node =
+        match wasit_runtime::machine::node_identity(explicit.as_deref(), machines_dir, &hostname) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                eprintln!("wasit-hostd: no node identity: {e}");
+                None
+            }
+        };
     for (d, p) in &a.driver_bin {
         let id = DriverId::new(d.clone());
         cfg.registry.get(&id).map_err(|e| e.to_string())?;

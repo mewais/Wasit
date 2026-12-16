@@ -337,6 +337,14 @@ trait JournalFile: Send + 'static {
     fn flush(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_;
     fn sync_data(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_;
     fn sync_all(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_;
+    /// The file's length as its own descriptor reports it (`fstat`, not a path lookup, so it is
+    /// the file being written even on NFS/Lustre), or `None` when this file cannot tell (then
+    /// foreign writes go undetected).
+    fn stat_len(
+        &mut self,
+    ) -> impl std::future::Future<Output = io::Result<Option<u64>>> + Send + '_ {
+        std::future::ready(Ok(None))
+    }
 }
 
 impl JournalFile for tokio::fs::File {
@@ -355,7 +363,31 @@ impl JournalFile for tokio::fs::File {
     fn sync_all(&mut self) -> impl std::future::Future<Output = io::Result<()>> + Send + '_ {
         tokio::fs::File::sync_all(self)
     }
+    async fn stat_len(&mut self) -> io::Result<Option<u64>> {
+        Ok(Some(self.metadata().await?.len()))
+    }
 }
+
+/// The journal's length differs from what this shim wrote to it: another writer touched it
+/// (carried inside an `io::Error` so it travels the writer's error path, then reported as
+/// `shim.journal_foreign_write` rather than an I/O failure).
+#[derive(Debug)]
+struct ForeignWrite {
+    expected: u64,
+    actual: u64,
+}
+
+impl std::fmt::Display for ForeignWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the journal was written by another process (length {} where this shim wrote {})",
+            self.actual, self.expected
+        )
+    }
+}
+
+impl std::error::Error for ForeignWrite {}
 
 /// What the journal writer is doing, published for its watchdog ([`watch_writer`]).
 #[derive(Debug, Clone, Copy)]
@@ -440,10 +472,24 @@ impl<F: JournalFile> Flusher<F> {
     }
 
     async fn write_batch(&mut self, owed: JInstant) -> io::Result<()> {
+        // The shim is the journal's only writer; a length other than its own offset means
+        // another process wrote to it. Checked before the batch (nothing of ours lands after a
+        // foreign record) and after it (a write racing ours).
+        self.check_len(self.offset).await?;
         self.file.write_all(&self.spare).await?;
         self.enter(Some(JournalPhase::Flush), owed);
         // tokio::fs::File completes writes in the background; flush waits for them.
-        self.file.flush().await
+        self.file.flush().await?;
+        self.check_len(self.offset + self.spare.len() as u64).await
+    }
+
+    async fn check_len(&mut self, expected: u64) -> io::Result<()> {
+        match self.file.stat_len().await? {
+            Some(actual) if actual != expected => {
+                Err(io::Error::other(ForeignWrite { expected, actual }))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// `sync_data` of what was written, due since `owed`.
@@ -481,7 +527,7 @@ impl<F: JournalFile> Flusher<F> {
         async move {
             loop {
                 let journal = self.journal.clone();
-                let failed: Option<(JournalStage, ErrorInfo, String)> = tokio::select! {
+                let failed: Option<Failure> = tokio::select! {
                     _ = journal.flush_notify.notified() => {
                         self.write_out().await.err().map(|e| failure(JournalStage::Write, &e))
                     }
@@ -518,10 +564,16 @@ impl<F: JournalFile> Flusher<F> {
                         }
                     },
                 };
-                if let Some((stage, error, text)) = failed {
-                    emit(ShimEvent::JournalFailed {
-                        stage,
-                        error: Some(error),
+                if let Some((stage, error, text, foreign)) = failed {
+                    emit(match foreign {
+                        Some((expected, actual)) => ShimEvent::JournalForeignWrite {
+                            expected: Bytes(expected),
+                            actual: Bytes(actual),
+                        },
+                        None => ShimEvent::JournalFailed {
+                            stage,
+                            error: Some(error),
+                        },
                     });
                     return Some(format!("journal write failed: {text}"));
                 }
@@ -730,9 +782,17 @@ fn read_threads() -> Option<Threads> {
     Some(out)
 }
 
-/// A journal failure: what the record carries, and the text for `Shared::fatal`.
-fn failure(stage: JournalStage, e: &io::Error) -> (JournalStage, ErrorInfo, String) {
-    (stage, diag::io(e), e.to_string())
+/// A journal failure: what the record carries, the text for `Shared::fatal`, and the
+/// (expected, actual) lengths when the failure is a foreign write ([`ForeignWrite`]).
+type Failure = (JournalStage, ErrorInfo, String, Option<(u64, u64)>);
+
+/// The [`Failure`] for `e` in `stage`.
+fn failure(stage: JournalStage, e: &io::Error) -> Failure {
+    let foreign = e
+        .get_ref()
+        .and_then(|i| i.downcast_ref::<ForeignWrite>())
+        .map(|f| (f.expected, f.actual));
+    (stage, diag::io(e), e.to_string(), foreign)
 }
 
 /// Awaits an fsync and reports it when it took longer than [`FSYNC_SLOW`].
@@ -1714,7 +1774,28 @@ mod tests {
     /// An in-memory [`JournalFile`]: the bytes written so far, readable by the test.
     #[derive(Clone, Default)]
     struct MemFile {
-        bytes: Arc<Mutex<Vec<u8>>>,
+        state: Arc<Mutex<MemState>>,
+    }
+
+    #[derive(Default)]
+    struct MemState {
+        bytes: Vec<u8>,
+        base_len: u64,
+    }
+
+    impl MemFile {
+        fn with_base_len(base_len: u64) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(MemState {
+                    bytes: Vec::new(),
+                    base_len,
+                })),
+            }
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            lock(&self.state).bytes.clone()
+        }
     }
 
     impl JournalFile for MemFile {
@@ -1722,7 +1803,7 @@ mod tests {
             &'a mut self,
             buf: &'a [u8],
         ) -> impl Future<Output = io::Result<()>> + Send + 'a {
-            lock(&self.bytes).extend_from_slice(buf);
+            lock(&self.state).bytes.extend_from_slice(buf);
             std::future::ready(Ok(()))
         }
         fn flush(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
@@ -1733,6 +1814,11 @@ mod tests {
         }
         fn sync_all(&mut self) -> impl Future<Output = io::Result<()>> + Send + '_ {
             std::future::ready(Ok(()))
+        }
+
+        fn stat_len(&mut self) -> impl Future<Output = io::Result<Option<u64>>> + Send + '_ {
+            let st = lock(&self.state);
+            std::future::ready(Ok(Some(st.base_len + st.bytes.len() as u64)))
         }
     }
 
@@ -1749,7 +1835,7 @@ mod tests {
     /// A journal plus a flusher over an in-memory file, starting at `next_seq` / `len`.
     fn mem_flusher(next_seq: u64, len: u64) -> (Arc<Journal>, MemFile, Flusher<MemFile>) {
         let journal = Arc::new(Journal::new(next_seq, len));
-        let file = MemFile::default();
+        let file = MemFile::with_base_len(len);
         let flusher = Flusher::new(journal.clone(), file.clone(), len);
         (journal, file, flusher)
     }
@@ -1881,7 +1967,7 @@ mod tests {
         assert_eq!(push(&journal, "a"), 5);
         assert_eq!(push(&journal, "bc"), 6);
         flusher.write_out().await.unwrap();
-        assert_eq!(&*lock(&file.bytes), b"a\nbc\n");
+        assert_eq!(file.bytes(), b"a\nbc\n");
         assert!(lock(&journal.state).pending.is_empty());
         let w = *journal.written.borrow();
         assert_eq!((w.seq, w.offset), (6, 105));
@@ -1904,7 +1990,7 @@ mod tests {
         srx.await.unwrap().unwrap();
         drop(tx);
         assert_eq!(task.await.unwrap(), None);
-        assert_eq!(&*lock(&file.bytes), b"x\n");
+        assert_eq!(file.bytes(), b"x\n");
         let w = *journal.written.borrow();
         assert_eq!((w.seq, w.offset), (1, 2));
     }
@@ -2180,5 +2266,67 @@ mod tests {
         assert!(!recovered.is_empty(), "no recovery report: {log:?}");
         let w = *journal.written.borrow();
         assert_eq!(w.seq, 2, "watermark did not advance after recovery");
+    }
+
+    #[tokio::test]
+    async fn foreign_append_sets_fatal_and_logs_event() {
+        let _g = LOG_GUARD.get_or_init(Default::default).lock().await;
+        let diag = diag_dir();
+        let journal = Arc::new(Journal::new(1, 0));
+        let file = MemFile::default();
+        let (_sync_tx, sync_rx) = mpsc::channel(1);
+        let fatal = watch::Sender::new(None);
+        let writer = spawn_journal_writer(
+            journal.clone(),
+            file.clone(),
+            0,
+            sync_rx,
+            fatal.clone(),
+            crate::diag::emit,
+            WriterCfg {
+                stall_report_after: Duration::from_secs(5),
+            },
+        );
+
+        // Establish an initial write and watermark.
+        assert_eq!(push(&journal, "first"), 1);
+        journal.flush_notify.notify_one();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Another process appends behind the shim's back: the real length differs from the
+        // shim's expected offset before the next batch is flushed.
+        {
+            let mut st = lock(&file.state);
+            st.bytes.extend_from_slice(b"foreign\n");
+        }
+
+        assert_eq!(push(&journal, "second"), 2);
+        journal.flush_notify.notify_one();
+
+        let mut fatal_rx = fatal.subscribe();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while fatal_rx.borrow().is_none() {
+                fatal_rx.changed().await.ok();
+            }
+        })
+        .await
+        .expect("fatal set on foreign append");
+
+        // No further writes once the mismatch is detected.
+        let written = String::from_utf8(file.bytes()).unwrap();
+        assert!(written.contains("first"));
+        assert!(
+            !written.contains("second"),
+            "writer kept appending after foreign write: {written}"
+        );
+
+        wasit_diag::flush(Duration::from_secs(1));
+        let log = shim_log(&diag);
+        assert!(
+            !ev(&log, "shim.journal_foreign_write").is_empty(),
+            "no foreign-write diagnostic recorded: {log:?}"
+        );
+
+        writer.abort.abort();
     }
 }

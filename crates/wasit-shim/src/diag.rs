@@ -144,6 +144,11 @@ wasit_diag::diag_events! {
         /// there is one.
         #[diag(ev = "shim.journal_failed", lvl = error)]
         JournalFailed { stage: JournalStage, error: Option<ErrorInfo> },
+        /// The journal's length (the open file's `fstat`) was not what the shim alone wrote:
+        /// another process appended to or cut it. Fatal: the child is stopped and nothing more is
+        /// written, since two writers would interleave records and break sequence numbers.
+        #[diag(ev = "shim.journal_foreign_write", lvl = error)]
+        JournalForeignWrite { expected: Bytes, actual: Bytes },
         /// The journal writer's current step has been owed for the report threshold without
         /// finishing. Reported once per stall and never fatal: a slow disk is not a dead one.
         /// `since_ms` counts from when the step's work became due; `pending_bytes` are appended

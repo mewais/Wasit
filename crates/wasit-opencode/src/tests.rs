@@ -302,7 +302,9 @@ fn subagent_usage_is_only_in_per_model() {
         r#"{"jsonrpc":"2.0","method":"_wasit/kilo","params":{"kind":"session.created","session":"ses_child","parent":"ses_1"}}"#,
     );
     let load_id = w(&step)[0]["id"].as_u64().unwrap();
-    p.on_line(&format!(r#"{{"jsonrpc":"2.0","id":{load_id},"result":{{}}}}"#));
+    p.on_line(&format!(
+        r#"{{"jsonrpc":"2.0","id":{load_id},"result":{{}}}}"#
+    ));
 
     let step = sent(p.encode(InputId(1012), Command::prompt("child")));
     let id = prompt_id(&step);
@@ -347,7 +349,9 @@ fn per_model_map_survives_cancelled_turn() {
         ))
         .events;
     let map = per_model(&ev);
-    let entry = map.get("fake/model-c").expect("per_model carried on cancel");
+    let entry = map
+        .get("fake/model-c")
+        .expect("per_model carried on cancel");
     assert_eq!(entry.input_tokens, 12);
     assert_eq!(entry.output_tokens, 3);
     assert_eq!(entry.cost_usd, 0.33);

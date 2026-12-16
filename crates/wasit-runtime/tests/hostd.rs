@@ -218,7 +218,11 @@ async fn host_info_reports_node_identity() {
     let key = std::env::var("MARSAD_MACHINE_KEY").ok();
     assert_eq!(
         node.key,
-        wasit_runtime::machine::machine_key(key.as_deref()).unwrap()
+        wasit_runtime::machine::resolve_key(
+            data.parent().unwrap(),
+            key.as_deref().filter(|k| !k.is_empty()),
+            &wasit_runtime::machine::kernel_host_name()
+        )
     );
     assert_eq!(node.hostname, wasit_runtime::machine::kernel_host_name());
     assert!(!node.hostname.is_empty());
