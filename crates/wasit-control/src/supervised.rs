@@ -30,7 +30,7 @@ pub struct Backoff {
     pub initial: Duration,
     pub max: Duration,
     pub multiplier: f64,
-    /// Fraction (0..=1) of the delay that is randomly removed.
+    /// Fraction (0..=1) of the delay that is randomly varied up or down (±jitter).
     pub jitter: f64,
 }
 
@@ -38,9 +38,9 @@ impl Default for Backoff {
     fn default() -> Self {
         Backoff {
             initial: Duration::from_millis(250),
-            max: Duration::from_secs(30),
+            max: Duration::from_secs(15 * 60),
             multiplier: 2.0,
-            jitter: 0.3,
+            jitter: 0.1,
         }
     }
 }
@@ -48,13 +48,37 @@ impl Default for Backoff {
 impl Backoff {
     /// Delay before retry number `attempt` (1-based), given a uniform random `rand01`.
     pub fn delay(&self, attempt: u32, rand01: f64) -> Duration {
+        let base = if self.initial.is_zero() {
+            Duration::from_secs(5)
+        } else {
+            self.initial
+        };
         let exp = self
             .multiplier
             .max(1.0)
             .powi(attempt.saturating_sub(1).min(64) as i32);
-        let base = (self.initial.as_secs_f64() * exp).min(self.max.as_secs_f64());
-        let j = self.jitter.clamp(0.0, 1.0) * rand01.clamp(0.0, 1.0);
-        Duration::from_secs_f64((base * (1.0 - j)).max(0.0))
+        let jitter = self.jitter.clamp(0.0, 1.0);
+        let swing = (2.0 * rand01.clamp(0.0, 1.0)) - 1.0;
+        let factor = 1.0 + (jitter * swing);
+        let planned = (base.as_secs_f64() * exp).max(0.0);
+        let jittered = (planned * factor.max(0.0)).max(0.0);
+        let capped = jittered.min(self.max.as_secs_f64().max(base.as_secs_f64()));
+        Duration::from_secs_f64(capped)
+    }
+
+    /// Whether retry `round` (1-based) would wait longer than `max` before jitter: the
+    /// supervisor stops retrying then instead of waiting at the cap forever.
+    pub fn exhausted(&self, round: u32) -> bool {
+        let base = if self.initial.is_zero() {
+            Duration::from_secs(5)
+        } else {
+            self.initial
+        };
+        let exp = self
+            .multiplier
+            .max(1.0)
+            .powi(round.saturating_sub(1).min(64) as i32);
+        base.as_secs_f64() * exp > self.max.as_secs_f64().max(base.as_secs_f64())
     }
 
     fn delay_random(&self, attempt: u32) -> Duration {
@@ -543,7 +567,9 @@ async fn run(
 ) {
     let stop = shared.stop.clone();
     let mut reconnect_rx = shared.reconnect.subscribe();
+    let mut reconnect_seen = *reconnect_rx.borrow();
     let mut attempt: u32 = 0;
+    let mut backoff_round: u32 = 0;
     // Attempts of this link in all, never reset: what the connector and the diagnostics join on.
     let mut n: u64 = 0;
     let mut provisioned: Option<ProvisionReason> = None;
@@ -558,6 +584,10 @@ async fn run(
     'outer: loop {
         if stop.is_cancelled() {
             break;
+        }
+        if *reconnect_rx.borrow() != reconnect_seen {
+            backoff_round = 0;
+            provisioned = None;
         }
         // A link the product says must wait for a person (the first attempt of a link that
         // asks for a sign-in each time, or one that follows a failure) is not tried.
@@ -578,13 +608,14 @@ async fn run(
             {
                 break;
             }
+            reconnect_seen = *reconnect_rx.borrow();
             attempt = 0;
-            bridge_unavailable = 0;
+            backoff_round = 0;
             provisioned = None;
             continue 'outer;
         }
         // Requests for a reconnect made before this attempt are satisfied by it.
-        reconnect_rx.borrow_and_update();
+        reconnect_seen = *reconnect_rx.borrow_and_update();
         n += 1;
         let started = Instant::now();
         // The attempt's stage reports come back here, stamped with their wall-clock entry time.
@@ -643,8 +674,9 @@ async fn run(
                     // and this attempt is one: it is satisfied here. Only a request made after
                     // the link is up drops it (otherwise the link is torn down at once and
                     // redialled for nothing).
-                    reconnect_rx.borrow_and_update();
+                    reconnect_seen = *reconnect_rx.borrow_and_update();
                     attempt = 0;
+                    backoff_round = 0;
                     bridge_unavailable = 0;
                     provisioned = None;
                     // What went wrong before is over: a later park must not quote it.
@@ -709,6 +741,7 @@ async fn run(
                         }
                         Ev::Reconnect => {
                             client.close();
+                            reconnect_seen = *reconnect_rx.borrow();
                             if let Some(link) = &shared.diag {
                                 diag::link_closed(
                                     link,
@@ -725,7 +758,15 @@ async fn run(
                 }
             }
             Some(Err(e)) => {
-                last_error = e.to_string();
+                // A transport command's failure is already worded by the connector (the cause,
+                // e.g. "can't reach host: connection timed out"); the generic "transport command
+                // failed (kind, exit)" wrapper would bury it.
+                last_error = match &e {
+                    ConnectError::Command { stderr, .. } if !stderr.trim().is_empty() => {
+                        stderr.trim().to_owned()
+                    }
+                    _ => e.to_string(),
+                };
                 last_why = diag::connect_why(&e);
                 let unavailable = matches!(
                     &e,
@@ -902,13 +943,44 @@ async fn run(
                     {
                         break;
                     }
+                    reconnect_seen = *reconnect_rx.borrow();
                     attempt = 0;
                     bridge_unavailable = 0;
                     provisioned = None;
                     continue 'outer;
                 }
+                if *reconnect_rx.borrow() != reconnect_seen {
+                    reconnect_seen = *reconnect_rx.borrow();
+                    attempt = 0;
+                    continue 'outer;
+                }
                 attempt = attempt.saturating_add(1);
-                let delay = shared.backoff.delay_random(attempt);
+                backoff_round = backoff_round.saturating_add(1);
+                // Past the cap the link stops for good: retrying a host that has been down for
+                // this long only burns attempts. Only a person's Connect starts it again.
+                if shared.backoff.exhausted(backoff_round) {
+                    shared.set(
+                        LinkState::Failed {
+                            reason: format!(
+                                "Stopped retrying after {attempt} attempts: {last_error}"
+                            ),
+                            problem: None,
+                        },
+                        Some(&last_why),
+                        n,
+                    );
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = reconnect_rx.changed() => {}
+                    }
+                    reconnect_seen = *reconnect_rx.borrow();
+                    attempt = 0;
+                    backoff_round = 0;
+                    bridge_unavailable = 0;
+                    provisioned = None;
+                    continue 'outer;
+                }
+                let delay = shared.backoff.delay_random(backoff_round);
                 shared.set(
                     LinkState::Reconnecting {
                         attempt,
@@ -921,7 +993,11 @@ async fn run(
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     _ = tokio::time::sleep(delay) => {}
-                    _ = reconnect_rx.changed() => {}
+                    _ = reconnect_rx.changed() => {
+                        reconnect_seen = *reconnect_rx.borrow();
+                        backoff_round = 0;
+                        continue 'outer;
+                    }
                 }
             }
             Next::Park(state) => {
@@ -929,7 +1005,9 @@ async fn run(
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     _ = reconnect_rx.changed() => {
+                        reconnect_seen = *reconnect_rx.borrow();
                         attempt = 0;
+                        backoff_round = 0;
                         bridge_unavailable = 0;
                         provisioned = None;
                     }
@@ -1168,15 +1246,14 @@ mod tests {
             initial: Duration::from_millis(100),
             max: Duration::from_secs(1),
             multiplier: 2.0,
-            jitter: 0.5,
+            jitter: 0.1,
         };
-        assert_eq!(b.delay(1, 0.0), Duration::from_millis(100));
-        assert_eq!(b.delay(2, 0.0), Duration::from_millis(200));
-        assert_eq!(b.delay(4, 0.0), Duration::from_millis(800));
-        assert_eq!(b.delay(5, 0.0), Duration::from_secs(1));
-        assert_eq!(b.delay(500, 0.0), Duration::from_secs(1));
-        assert_eq!(b.delay(2, 1.0), Duration::from_millis(100));
-        let d = b.delay(3, 0.5);
-        assert!(d > Duration::from_millis(250) && d < Duration::from_millis(400));
+        assert_eq!(b.delay(1, 0.5), Duration::from_millis(100));
+        assert_eq!(b.delay(2, 0.5), Duration::from_millis(200));
+        assert_eq!(b.delay(4, 0.5), Duration::from_millis(800));
+        assert_eq!(b.delay(5, 0.5), Duration::from_secs(1));
+        assert_eq!(b.delay(500, 0.5), Duration::from_secs(1));
+        assert_eq!(b.delay(2, 1.0), Duration::from_millis(220));
+        assert_eq!(b.delay(3, 0.0), Duration::from_millis(360));
     }
 }
