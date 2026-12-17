@@ -1686,11 +1686,17 @@ impl SessionManager {
         takeover: bool,
     ) -> Result<MovedTo, RuntimeError> {
         let snap = &f.snapshot;
+        // With no verdict sealed for a stopped session (the owner died before writing one), the
+        // user may still force a resume at their own risk; an explicit verdict is never overridden.
+        let unverdicted_stop = snap.placement == Placement::StoppedElsewhere
+            && !snap.continuable
+            && snap.not_continuable.is_none();
         let forced = takeover
-            && matches!(
-                snap.placement,
-                Placement::Elsewhere | Placement::UnknownElsewhere
-            );
+            && (unverdicted_stop
+                || matches!(
+                    snap.placement,
+                    Placement::Elsewhere | Placement::UnknownElsewhere
+                ));
         if (snap.placement != Placement::StoppedElsewhere && !forced) || snap.moved_to.is_some() {
             return Err(RuntimeError::InvalidState(f.refusal()));
         }
@@ -1699,7 +1705,7 @@ impl SessionManager {
         if !forced && !snap.continuable {
             return Err(RuntimeError::InvalidState(match &snap.not_continuable {
                 Some(NotContinuable::AgentCannotResume) => {
-                    format!("driver {} cannot resume sessions", snap.driver)
+                    format!("the agent cannot resume sessions (driver {})", snap.driver)
                 }
                 Some(NotContinuable::NoConversationId) => {
                     "the CLI never reported a native session id; nothing to resume".into()
@@ -1713,7 +1719,10 @@ impl SessionManager {
                     | NotContinuable::Loading
                     | NotContinuable::ContinuedElsewhere,
                 ) => f.refusal(),
-                None => format!("the session cannot be continued from here: {}", f.refusal()),
+                None => format!(
+                    "this node can't confirm the conversation was saved ({}); use \"Continue anyway\" to resume it here at your own risk",
+                    f.refusal()
+                ),
             }));
         }
         let cfg = &self.inner.cfg;

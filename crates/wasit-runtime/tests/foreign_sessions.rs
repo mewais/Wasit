@@ -1,6 +1,8 @@
 //! Foreign sessions: a daemon on node A lists node B's sessions on the shared home
 //! (`machines/<key>/sessions`) read-only, from their durable files alone (real shims, fake CLI;
-//! temporary homes only).
+//! temporary homes only). APIs covered here: foreign `SessionManager::continue_session_with`
+//! (including `takeover`) and the handling of sealed vs. unsealed derived logs when a stopped
+//! session is continued elsewhere.
 
 mod common;
 
@@ -99,6 +101,60 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, (Option<Vec<u8>>, u64, SystemTime)> {
         }
     }
     out
+}
+
+/// Rewrite the last `exited` record of `session_dir`'s journal so it is complete, and drop the
+/// seal from `derived/meta.json`: the next scan reads it as an unsealed, unverdict session that
+/// stopped elsewhere.
+fn unseal_stopped_session(session_dir: &Path) {
+    let journal = session_dir.join("journal.ndjson");
+    let mut lines: Vec<String> = std::fs::read_to_string(&journal)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let last: serde_json::Value =
+        serde_json::from_str(lines.pop().expect("journal not empty").as_str()).unwrap();
+    assert_eq!(last["kind"], "exited", "{last}");
+    lines.push(serde_json::to_string(&last).unwrap());
+    let mut out = lines.join("\n");
+    out.push('\n');
+    std::fs::write(journal, out).unwrap();
+
+    let meta = session_dir.join("derived").join("meta.json");
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta).unwrap()).expect("derived/meta.json");
+    v["seal"] = serde_json::Value::Null;
+    std::fs::write(&meta, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+/// Remove every stored native id from `session.json` (both the field and the spawn spec's copy).
+fn strip_native_id(session_dir: &Path) {
+    let session = session_dir.join("session.json");
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&session).unwrap()).unwrap();
+    v["native_session_id"] = serde_json::Value::Null;
+    if let Some(spec) = v.get_mut("spec") {
+        spec["native_session_id"] = serde_json::Value::Null;
+    }
+    std::fs::write(&session, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+}
+
+/// Force a sealed, explicit verdict into the snapshot stored in `derived/meta.json`.
+fn seal_not_continuable(session_dir: &Path, verdict: &str) {
+    let meta = session_dir.join("derived").join("meta.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+    let snap = v
+        .get_mut("seal")
+        .and_then(|s| s.get_mut("snapshot"))
+        .and_then(|s| s.as_object_mut())
+        .expect("sealed snapshot");
+    snap.insert("continuable".into(), serde_json::Value::Bool(false));
+    snap.insert(
+        "not_continuable".into(),
+        serde_json::Value::String(verdict.to_string()),
+    );
+    std::fs::write(&meta, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
 }
 
 #[tokio::test]
@@ -820,6 +876,141 @@ async fn takeover_refused_without_flag() {
     assert!(b.snapshot(&running).unwrap().phase.is_live());
     b.delete(&running).await.unwrap();
     b.delete(&unknown).await.unwrap();
+}
+
+#[tokio::test]
+async fn forced_takeover_of_unsealed_stopped_session_resumes_by_native_id() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    // claude, prompted once so the agent saved the conversation and a continue resumes it.
+    let id = b
+        .create(create(&h.b, "claude", &Scenario::default()))
+        .await
+        .unwrap()
+        .id;
+    wait_phase(&b, &id, "idle").await;
+    b.command(&id, Command::prompt("hi")).await.unwrap();
+    wait_snapshot(&b, &id, "turn", |s| s.turns_completed == 1).await;
+    b.stop(&id).await.unwrap();
+    wait_snapshot(&b, &id, "exited", |s| !s.phase.is_live()).await;
+    let native = b.snapshot(&id).unwrap().native_session_id.unwrap();
+    // Everything the owner would have written is on disk.
+    b.close_log(&id).await.unwrap();
+    let dir = h.b.join("sessions").join(id.as_str());
+    unseal_stopped_session(&dir);
+    drop(b);
+    share_agent_state(&h.b, &h.a);
+
+    let a = manager_on(&h.a, "a").await;
+    let snap = listed(&a, &id).await;
+    assert_eq!(snap.placement, Placement::StoppedElsewhere);
+    assert!(!snap.continuable);
+    assert_eq!(snap.not_continuable, None);
+
+    let moved = a
+        .continue_session_with(&id, true)
+        .await
+        .unwrap()
+        .moved_to
+        .unwrap();
+    assert_eq!(moved.key, "a");
+    let new = wait_phase(&a, &moved.id, "idle").await;
+    assert_eq!(new.native_session_id.as_deref(), Some(native.as_str()));
+    let argv = a
+        .history(&moved.id, None, 2000)
+        .await
+        .unwrap()
+        .events
+        .iter()
+        .find_map(|e| match &e.kind {
+            wasit_runtime::wire::SessionEventKind::Spawned { argv, .. } => Some(argv.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        argv.windows(2)
+            .any(|w| w[0] == "--resume" && w[1] == native),
+        "{argv:?}"
+    );
+    assert!(
+        !argv
+            .windows(2)
+            .any(|w| w[0] == "--session-id" && w[1] == native),
+        "{argv:?}"
+    );
+    a.delete(&moved.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn forced_takeover_without_native_id_is_refused() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = stopped_resumable(&b, &h.b).await;
+    b.close_log(&id).await.unwrap();
+    let dir = h.b.join("sessions").join(id.as_str());
+    unseal_stopped_session(&dir);
+    strip_native_id(&dir);
+    drop(b);
+    share_agent_state(&h.b, &h.a);
+
+    let a = manager_on(&h.a, "a").await;
+    let snap = listed(&a, &id).await;
+    assert_eq!(snap.placement, Placement::StoppedElsewhere);
+    assert_eq!(snap.not_continuable, None);
+    match a.continue_session_with(&id, true).await {
+        Err(RuntimeError::InvalidState(reason)) => {
+            assert!(reason.contains("native session id"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn non_forced_continue_refuses_unsealed_stopped_session_with_hint() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = stopped_resumable(&b, &h.b).await;
+    b.close_log(&id).await.unwrap();
+    let dir = h.b.join("sessions").join(id.as_str());
+    unseal_stopped_session(&dir);
+    drop(b);
+    share_agent_state(&h.b, &h.a);
+
+    let a = manager_on(&h.a, "a").await;
+    let snap = listed(&a, &id).await;
+    assert_eq!(snap.placement, Placement::StoppedElsewhere);
+    match a.continue_session(&id).await {
+        Err(RuntimeError::InvalidState(reason)) => {
+            assert!(reason.contains("Continue anyway"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn forced_takeover_respects_sealed_verdict() {
+    let h = home();
+    let b = manager_on(&h.b, "b").await;
+    let id = stopped_resumable(&b, &h.b).await;
+    b.close_log(&id).await.unwrap();
+    let dir = h.b.join("sessions").join(id.as_str());
+    seal_not_continuable(&dir, "agent_cannot_resume");
+    drop(b);
+    share_agent_state(&h.b, &h.a);
+
+    let a = manager_on(&h.a, "a").await;
+    let snap = listed(&a, &id).await;
+    assert_eq!(snap.placement, Placement::StoppedElsewhere);
+    assert_eq!(
+        snap.not_continuable,
+        Some(wasit_runtime::wire::NotContinuable::AgentCannotResume)
+    );
+    match a.continue_session_with(&id, true).await {
+        Err(RuntimeError::InvalidState(reason)) => {
+            assert!(reason.contains("agent cannot resume"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]

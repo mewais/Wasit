@@ -277,7 +277,10 @@ async fn describe(cfg: &RuntimeConfig, f: &Found) -> Option<SessionSnapshot> {
                 Some(s) => s,
                 None => {
                     let mut s = blank_snapshot(&meta, desc.as_ref(), stopped_phase(&data), true);
+                    // No verdict either way (a blank snapshot's guess is not the owner's): the
+                    // user may still force a resume at their own risk (see `continue_elsewhere`).
                     s.continuable = false;
+                    s.not_continuable = None;
                     s
                 }
             };
