@@ -58,6 +58,7 @@ use wasit_core::{
 use wasit_shim::{Kind, Record};
 
 use crate::note::{classify, EarlierPlan, NoteKind, RuntimeNote};
+use crate::usage_ledger::UsageLedger;
 use crate::wire::{
     event_cursor, synthetic_cursor, terminating_signal, AnomalyKind, CommandStatus, EarlierGaps,
     EarlierHistory, EarlierSource, EarlierState, EarlierUnavailable, ExitSummary, GateClearing,
@@ -365,6 +366,8 @@ pub(crate) fn blank_snapshot(
         turns_completed: 0,
         usage: Default::default(),
         usage_by_model: Default::default(),
+        run_usage: Default::default(),
+        run_usage_by_model: Default::default(),
         live_usage: None,
         context_pct: None,
         subagents: Vec::new(),
@@ -634,6 +637,8 @@ pub(crate) struct Core {
     snap: SessionSnapshot,
     /// The agent's conversation (see [`Conversation`]); `snap` shows it.
     conversation: Conversation,
+    /// The usage carried across process generations; `snap` shows it.
+    usage: UsageLedger,
     saves: SavesConversation,
     gen: Gen,
     owed: VecDeque<Owed>,
@@ -931,6 +936,7 @@ impl Core {
         let snap = blank_snapshot(meta, desc.as_ref(), Phase::Starting, true);
         Core {
             saves: desc.saves_conversation(),
+            usage: UsageLedger::new(desc.usage_basis()),
             conversation: meta.conversation.clone(),
             desc,
             snap,
@@ -1571,6 +1577,7 @@ impl Core {
         let Gen::Awaiting(buf) = std::mem::replace(&mut self.gen, Gen::None) else {
             return;
         };
+        self.usage.begin_generation(&spec.resume, &mut self.snap);
         let (resume, resume_id) = match &spec.resume {
             ResumeMode::Fresh => (StartResume::Fresh, None),
             ResumeMode::Continue => (StartResume::Continue, None),
@@ -2310,15 +2317,8 @@ impl Core {
                     external.contains_key(g.gate.request_id()) || !owned_by_turn(&g.gate)
                 });
                 s.turns_completed += 1;
-                if *usage != Default::default() {
-                    s.usage = usage.clone();
-                }
-                if !per_model.is_empty() {
-                    s.usage_by_model = per_model
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                }
+                let model = s.model.clone();
+                self.usage.report(usage, per_model, model.as_deref(), s);
                 // Work that is not in the background cannot outlive its turn; background tasks
                 // go on (that is what makes the session `working` without a turn).
                 if *was_interrupted {
@@ -2455,10 +2455,11 @@ impl Core {
                 take_text(&mut self.prompt_texts, *input);
             }
             AgentEvent::UsageUpdate { usage, context_pct } => {
+                // The live figure is shown as it comes; only its cost is on the same counter as
+                // the turns' reports (claude's tokens here are one message's, not a total).
                 s.live_usage = Some(usage.clone());
-                if *usage != wasit_core::Usage::default() {
-                    s.usage = usage.clone();
-                }
+                let model = s.model.clone();
+                self.usage.live_cost(usage.cost_usd, model.as_deref(), s);
                 if context_pct.is_some() {
                     s.context_pct = *context_pct;
                 }
@@ -3052,6 +3053,14 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
+    // API under test that the implementation must add: the session snapshot carries both
+    // conversation-lifetime and current-generation usage figures:
+    //   snapshot.usage / snapshot.usage_by_model — lifetime totals, including subagents;
+    //   snapshot.run_usage / snapshot.run_usage_by_model — what the current process generation
+    //   used since it started (the delta since the last Continue/Resume);
+    // with invariants Σ usage_by_model.cost == usage.cost and Σ run_usage_by_model.cost == run_usage.cost.
+    // Drivers declare their counter basis (process vs conversation) so the runtime can carry the
+    // right delta across generations without double-applying it.
     use super::*;
     use serde_json::json;
     use wasit_core::Usage;
@@ -6429,6 +6438,427 @@ mod tests {
 
         let after = sim.core.snapshot();
         assert_eq!(after.usage.cost_usd, reported.cost_usd);
+    }
+
+    /// Usage carry and per-model accounting: drivers declare their counter basis (process vs.
+    /// conversation) and the runtime adds carry only when the driver resets, keeps lifetime
+    /// per-model totals across generations (including subagents), and never lowers cost on a
+    /// mid-turn cost-less update.
+    mod usage_carry {
+        use super::*;
+        use std::collections::HashMap;
+        use wasit_core::{ModelUsage, ResumeMode};
+
+        fn meta_for(driver: &str) -> SessionMeta {
+            let mut m = meta();
+            m.driver = driver.into();
+            m
+        }
+
+        fn start(core: &mut Core, j: &mut J, driver: &str, resume: ResumeMode) {
+            core.apply(&j.push(Kind::Spawned, json!({"pid": 7, "argv": [driver]})));
+            core.apply(
+                &j.push(
+                    Kind::Note,
+                    RuntimeNote::Start {
+                        spec: Box::new(SpawnSpec {
+                            resume,
+                            session_id: Some("aaaaaaaaaaaa".into()),
+                            ..SpawnSpec::default()
+                        }),
+                        trace: None,
+                        earlier: None,
+                    }
+                    .to_value(),
+                ),
+            );
+        }
+
+        fn end(core: &mut Core, j: &mut J) {
+            core.apply(&j.push(Kind::Exited, json!({"code": 0})));
+        }
+
+        fn turn(
+            core: &mut Core,
+            cursor: u64,
+            t: u64,
+            usage: Usage,
+            per_model: HashMap<String, ModelUsage>,
+        ) {
+            core.reduce(
+                &AgentEvent::TurnStarted {
+                    native_turn_id: None,
+                    input: None,
+                    trigger: TurnTrigger::Agent,
+                },
+                cursor,
+                t,
+                false,
+            );
+            core.reduce(
+                &AgentEvent::TurnCompleted {
+                    end_reason: None,
+                    was_interrupted: false,
+                    num_turns: 1,
+                    usage,
+                    turn_usage: None,
+                    per_model,
+                    reply: None,
+                    origin: None,
+                },
+                cursor + 1,
+                t + 1,
+                false,
+            );
+        }
+
+        fn per(_model: &str, cost: f64) -> ModelUsage {
+            ModelUsage {
+                cost_usd: cost,
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        fn claude_usage_carries_over_generations_and_per_model_sums_to_total() {
+            let desc = wasit_claude::descriptor();
+            let mut core = Core::new(desc, &meta_for("claude"));
+            let mut j = J::new();
+            let resume = ResumeMode::Resume("conv".into());
+
+            start(&mut core, &mut j, "claude", resume.clone());
+            let mut first = HashMap::new();
+            first.insert("a".into(), per("a", 1.5));
+            first.insert("b".into(), per("b", 0.5));
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    cost_usd: 2.0,
+                    ..Default::default()
+                },
+                first,
+            );
+            end(&mut core, &mut j);
+
+            start(&mut core, &mut j, "claude", resume);
+            let mut second = HashMap::new();
+            second.insert("a".into(), per("a", 1.0));
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    cost_usd: 1.0,
+                    ..Default::default()
+                },
+                second,
+            );
+
+            let snap = core.snapshot();
+            assert_eq!(snap.usage.cost_usd, 3.0);
+            assert_eq!(snap.usage_by_model.get("a").unwrap().cost_usd, 2.5);
+            assert_eq!(snap.usage_by_model.get("b").unwrap().cost_usd, 0.5);
+            let per_sum: f64 = snap.usage_by_model.values().map(|m| m.cost_usd).sum();
+            assert!((per_sum - snap.usage.cost_usd).abs() < f64::EPSILON);
+        }
+
+        #[test]
+        fn kilo_total_includes_children_and_per_model_is_lifetime() {
+            let desc = wasit_opencode::kilo();
+            let mut core = Core::new(desc, &meta_for("kilo"));
+            let mut j = J::new();
+            let resume = ResumeMode::Resume("kilo-conv".into());
+
+            start(&mut core, &mut j, "kilo", resume.clone());
+            let mut per_model = HashMap::new();
+            per_model.insert("owner".into(), per("owner", 1.0));
+            per_model.insert("child".into(), per("child", 0.5));
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    cost_usd: 1.5,
+                    ..Default::default()
+                },
+                per_model,
+            );
+            end(&mut core, &mut j);
+
+            start(&mut core, &mut j, "kilo", resume);
+            let mut per_model = HashMap::new();
+            per_model.insert("owner".into(), per("owner", 1.25));
+            per_model.insert("child".into(), per("child", 0.5));
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    cost_usd: 1.75,
+                    ..Default::default()
+                },
+                per_model,
+            );
+
+            let snap = core.snapshot();
+            assert_eq!(snap.usage_by_model.get("owner").unwrap().cost_usd, 1.25);
+            assert_eq!(snap.usage_by_model.get("child").unwrap().cost_usd, 0.5);
+            let per_sum: f64 = snap.usage_by_model.values().map(|m| m.cost_usd).sum();
+            assert!((per_sum - snap.usage.cost_usd).abs() < f64::EPSILON);
+        }
+
+        #[test]
+        fn conversation_basis_driver_is_not_carried_twice() {
+            let desc = wasit_codex::descriptor();
+            let mut core = Core::new(desc, &meta_for("codex"));
+            let mut j = J::new();
+            let resume = ResumeMode::Resume("thread".into());
+
+            start(&mut core, &mut j, "codex", resume.clone());
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    cost_usd: 2.0,
+                    ..Default::default()
+                },
+                HashMap::new(),
+            );
+            end(&mut core, &mut j);
+
+            start(&mut core, &mut j, "codex", resume);
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    cost_usd: 2.0,
+                    ..Default::default()
+                },
+                HashMap::new(),
+            );
+
+            assert_eq!(core.snapshot().usage.cost_usd, 2.0);
+        }
+
+        #[test]
+        fn costless_usage_update_does_not_lower_cost_mid_turn() {
+            let desc = wasit_claude::descriptor();
+            let mut core = Core::new(desc, &meta_for("claude"));
+
+            core.reduce(
+                &AgentEvent::TurnCompleted {
+                    end_reason: None,
+                    was_interrupted: false,
+                    num_turns: 1,
+                    usage: Usage {
+                        cost_usd: 2.0,
+                        input_tokens: 10,
+                        ..Default::default()
+                    },
+                    turn_usage: None,
+                    per_model: HashMap::new(),
+                    reply: None,
+                    origin: None,
+                },
+                1,
+                10,
+                false,
+            );
+            core.reduce(
+                &AgentEvent::UsageUpdate {
+                    usage: Usage {
+                        input_tokens: 50,
+                        ..Default::default()
+                    },
+                    context_pct: None,
+                },
+                2,
+                11,
+                false,
+            );
+
+            assert_eq!(core.snapshot().usage.cost_usd, 2.0);
+        }
+
+        #[test]
+        fn carried_totals_survive_replay() {
+            let run = |desc: Arc<dyn DriverDescriptor>| {
+                let driver = desc.id().to_string();
+                let mut core = Core::new(desc.clone(), &meta_for(&driver));
+                let mut j = J::new();
+                let resume = ResumeMode::Resume("conv".into());
+
+                start(&mut core, &mut j, &driver, resume.clone());
+                let mut per_model = HashMap::new();
+                per_model.insert("a".into(), per("a", 1.0));
+                turn(
+                    &mut core,
+                    j.seq + 1,
+                    (j.seq + 1) * 10,
+                    Usage {
+                        cost_usd: 1.0,
+                        ..Default::default()
+                    },
+                    per_model,
+                );
+                end(&mut core, &mut j);
+
+                start(&mut core, &mut j, &driver, resume);
+                turn(
+                    &mut core,
+                    j.seq + 1,
+                    (j.seq + 1) * 10,
+                    Usage {
+                        cost_usd: 0.5,
+                        ..Default::default()
+                    },
+                    HashMap::new(),
+                );
+                core.snapshot().clone()
+            };
+
+            let a = run(wasit_claude::descriptor());
+            let b = run(wasit_claude::descriptor());
+            assert_eq!(a.usage, b.usage);
+            assert_eq!(a.usage_by_model, b.usage_by_model);
+            assert_eq!(a.run_usage, b.run_usage);
+            assert_eq!(a.run_usage_by_model, b.run_usage_by_model);
+        }
+
+        #[test]
+        fn claude_run_usage_is_delta_of_generation() {
+            let desc = wasit_claude::descriptor();
+            let mut core = Core::new(desc, &meta_for("claude"));
+            let mut j = J::new();
+            let resume = ResumeMode::Resume("conv".into());
+
+            start(&mut core, &mut j, "claude", resume.clone());
+            let mut first = HashMap::new();
+            first.insert("a".into(), per("a", 1.5));
+            first.insert("b".into(), per("b", 0.5));
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    cost_usd: 2.0,
+                    ..Default::default()
+                },
+                first,
+            );
+            end(&mut core, &mut j);
+
+            start(&mut core, &mut j, "claude", resume);
+            let mut second = HashMap::new();
+            second.insert("a".into(), per("a", 1.0));
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    cost_usd: 1.0,
+                    ..Default::default()
+                },
+                second,
+            );
+
+            let snap = core.snapshot();
+            assert_eq!(snap.usage.cost_usd, 3.0, "overall total");
+            assert_eq!(snap.run_usage.cost_usd, 1.0, "this generation delta");
+            assert_eq!(snap.usage_by_model.get("a").unwrap().cost_usd, 2.5);
+            assert_eq!(snap.usage_by_model.get("b").unwrap().cost_usd, 0.5);
+            assert_eq!(snap.run_usage_by_model.get("a").unwrap().cost_usd, 1.0);
+            assert!(!snap.run_usage_by_model.contains_key("b"));
+            let per_total: f64 = snap.usage_by_model.values().map(|m| m.cost_usd).sum();
+            let per_run: f64 = snap.run_usage_by_model.values().map(|m| m.cost_usd).sum();
+            assert!((per_total - snap.usage.cost_usd).abs() < f64::EPSILON);
+            assert!((per_run - snap.run_usage.cost_usd).abs() < f64::EPSILON);
+        }
+
+        #[test]
+        fn run_usage_resets_each_generation() {
+            let desc = wasit_claude::descriptor();
+            let mut core = Core::new(desc, &meta_for("claude"));
+            let mut j = J::new();
+            let resume = ResumeMode::Resume("conv".into());
+
+            start(&mut core, &mut j, "claude", resume.clone());
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    cost_usd: 2.0,
+                    ..Default::default()
+                },
+                HashMap::new(),
+            );
+            assert_eq!(core.snapshot().run_usage.cost_usd, 2.0);
+            end(&mut core, &mut j);
+
+            start(&mut core, &mut j, "claude", resume);
+            assert_eq!(
+                core.snapshot().run_usage.cost_usd,
+                0.0,
+                "reset at start of generation"
+            );
+        }
+
+        #[test]
+        fn codex_tokens_only_in_run_and_total() {
+            let desc = wasit_codex::descriptor();
+            let mut core = Core::new(desc, &meta_for("codex"));
+            let mut j = J::new();
+            let resume = ResumeMode::Resume("thread".into());
+
+            start(&mut core, &mut j, "codex", resume.clone());
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    input_tokens: 120,
+                    output_tokens: 80,
+                    ..Default::default()
+                },
+                HashMap::new(),
+            );
+            end(&mut core, &mut j);
+
+            let mut core = Core::new(wasit_codex::descriptor(), &meta_for("codex"));
+            let mut j = J::new();
+            start(&mut core, &mut j, "codex", resume);
+            turn(
+                &mut core,
+                j.seq + 1,
+                (j.seq + 1) * 10,
+                Usage {
+                    input_tokens: 200,
+                    output_tokens: 50,
+                    ..Default::default()
+                },
+                HashMap::new(),
+            );
+            let snap = core.snapshot();
+            assert_eq!(snap.usage.cost_usd, 0.0);
+            assert_eq!(snap.run_usage.cost_usd, 0.0);
+            assert_eq!(snap.usage.input_tokens, 200);
+            assert_eq!(snap.run_usage.input_tokens, 200);
+            let row = snap
+                .usage_by_model
+                .get(&snap.model.clone().unwrap_or_default())
+                .unwrap();
+            assert_eq!(row.cost_usd, 0.0);
+            let run_row = snap
+                .run_usage_by_model
+                .get(&snap.model.clone().unwrap_or_default())
+                .unwrap();
+            assert_eq!(run_row.cost_usd, 0.0);
+        }
     }
 
     /// A lost subagent when the shim vanishes (no exit record): the same outcome, published.

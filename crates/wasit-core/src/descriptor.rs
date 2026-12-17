@@ -71,6 +71,22 @@ pub enum SavesConversation {
     OnFirstTurn,
 }
 
+/// What the usage counters a driver reports (`TurnCompleted::usage`/`per_model`, and the cost of
+/// `UsageUpdate`) count, so the runtime can carry usage across process generations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum UsageBasis {
+    /// The counters start at zero in every process, even one that resumes a conversation
+    /// (claude's `total_cost_usd`/`modelUsage`): the runtime adds what earlier generations used.
+    #[default]
+    Process,
+    /// The counters are the conversation's lifetime totals: a resumed conversation reports what
+    /// earlier generations used too (codex thread totals, Kilo session spend), and a fresh one
+    /// starts at zero. The runtime carries nothing over a resume.
+    Conversation,
+}
+
 /// Honest capability report. A `false` is honest; a rounded-up `true` is a bug.
 ///
 /// `Deserialize` is written by hand (around the derived `DriverCapabilities::deserialize`) to
@@ -251,6 +267,10 @@ pub trait DriverDescriptor: ConfigRenderer + Send + Sync {
     /// start, so a replay never draws again.
     fn chosen_session_id(&self, _entropy: [u8; 16]) -> Option<String> {
         None
+    }
+    /// What the driver's usage counters count (see [`UsageBasis`]).
+    fn usage_basis(&self) -> UsageBasis {
+        UsageBasis::default()
     }
     /// When the CLI's own storage holds a conversation (see [`SavesConversation`]).
     fn saves_conversation(&self) -> SavesConversation {

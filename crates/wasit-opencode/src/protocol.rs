@@ -384,6 +384,7 @@ impl AcpProtocol {
         // The replay is over: the last replayed message is complete, and the tool calls it
         // showed are not running (nothing replayed may leave state behind).
         let replayed = self.flush_replayed_user();
+        let loaded = self.loading;
         if self.loading {
             self.tools.clear();
             self.subagents.clear();
@@ -421,6 +422,14 @@ impl AcpProtocol {
             cli_version: String::new(),
         });
         let mut step = events(opened);
+        // A loaded conversation's earlier spend (the owner's and its subagents') is only in its
+        // stored messages: the bridge reports them so the per-model totals are the lifetime's.
+        if let (true, true, Some(session)) = (self.bridged, loaded, self.session_id.clone()) {
+            step.write
+                .push(subagents::control_line(&subagents::Command::SeedSpend {
+                    session,
+                }));
+        }
         if !models.is_empty() {
             step.events.push(AgentEvent::ModelsUpdated {
                 models,
@@ -598,8 +607,8 @@ impl AcpProtocol {
         self.cancel_sent = false;
         // A figure Kilo has not reported yet keeps the baseline the session started with (zero
         // for a new session), so the turn's cost is measured from the start, not unknown.
-        if self.session_usage.is_some() {
-            self.turn_usage_base = self.session_usage.clone();
+        if let Some(now) = self.cumulative_usage() {
+            self.turn_usage_base = Some(now);
         }
         let blocks = prompt_blocks(text, attachments, self.prompt_image, self.prompt_embedded);
         let line = self.request(
@@ -862,37 +871,55 @@ impl AcpProtocol {
         step
     }
 
-    /// Sum the recorded per-model spend into the public map, including both the owner session
-    /// and its subagent children.
-    fn per_model_usage(&self) -> HashMap<String, ModelUsage> {
-        let mut merged: HashMap<String, HashMap<String, Spend>> = self.per_model.clone();
-        for (model, spend) in self.tasks.per_model_usage() {
-            let bucket = merged.entry(model).or_default();
-            bucket.insert("__child_total__".to_string(), spend);
+    /// Every known message's latest spend by model: the owner's (live and stored) and its
+    /// subagents' (live from the tracker, stored from the history). A message is counted once.
+    fn spend_by_message(&self) -> HashMap<&str, HashMap<&str, &Spend>> {
+        let mut merged: HashMap<&str, HashMap<&str, &Spend>> = HashMap::new();
+        for (model, messages) in &self.per_model {
+            let bucket = merged.entry(model.as_str()).or_default();
+            for (msg, spend) in messages {
+                bucket.insert(msg.as_str(), spend);
+            }
+        }
+        for (model, msg, spend) in self.tasks.spend_by_message() {
+            merged.entry(model).or_default().insert(msg, spend);
         }
         merged
+    }
+
+    /// The public per-model map: the conversation's lifetime spend, subagents included.
+    fn per_model_usage(&self) -> HashMap<String, ModelUsage> {
+        self.spend_by_message()
             .into_iter()
             .map(|(model, messages)| {
-                let total = messages.values().fold(Spend::default(), |a, s| Spend {
-                    input: a.input + s.input,
-                    output: a.output + s.output,
-                    reasoning: a.reasoning + s.reasoning,
-                    cache_read: a.cache_read + s.cache_read,
-                    cache_write: a.cache_write + s.cache_write,
-                    cost: a.cost + s.cost,
-                    model: a.model.clone().or_else(|| s.model.clone()),
-                });
-                (
-                    model,
-                    ModelUsage {
-                        input_tokens: total.input,
-                        output_tokens: total.output,
-                        cost_usd: total.cost,
-                        estimated: false,
-                    },
-                )
+                let mut row = ModelUsage::default();
+                for s in messages.values() {
+                    row.input_tokens += s.input;
+                    row.output_tokens += s.output;
+                    row.cost_usd += s.cost;
+                }
+                (model.to_string(), row)
             })
             .collect()
+    }
+
+    /// The session's cumulative usage. With per-message spend (the bridge), it is the sum of it,
+    /// so the total includes the subagents and equals the sum of [`Self::per_model_usage`];
+    /// Kilo's own `usage_update` cost counts the owner session only. Without it, Kilo's figure.
+    fn cumulative_usage(&self) -> Option<Usage> {
+        let spend = self.spend_by_message();
+        if spend.is_empty() {
+            return self.session_usage.clone();
+        }
+        let mut total = Usage::default();
+        for s in spend.values().flat_map(|m| m.values()) {
+            total.input_tokens += s.input;
+            total.output_tokens += s.output;
+            total.cache_read_tokens += s.cache_read;
+            total.cache_creation_tokens += s.cache_write;
+            total.cost_usd += s.cost;
+        }
+        Some(total)
     }
 
     /// Closes a turn's usage: `tokens` is the prompt result's `usage` (`Null` when the prompt
@@ -952,7 +979,7 @@ impl AcpProtocol {
             cache_creation_tokens: u(tokens, "cachedWriteTokens"),
             cost_usd: 0.0,
         });
-        let Some(cumulative) = self.session_usage.clone() else {
+        let Some(cumulative) = self.cumulative_usage() else {
             // No cumulative figure from Kilo yet: keep turn usage unknown and avoid a synthetic $0.
             self.turn_usage_base = None;
             return (Usage::default(), None);
@@ -976,7 +1003,7 @@ impl AcpProtocol {
             _ => None,
         };
 
-        self.turn_usage_base = self.session_usage.clone();
+        self.turn_usage_base = Some(cumulative.clone());
 
         (cumulative, turn_usage)
     }
@@ -1345,6 +1372,34 @@ impl AcpProtocol {
                 });
                 self.with_effects(fx)
             }
+            Note::HistoryTokens {
+                session: _,
+                message,
+                model,
+                input,
+                output,
+                reasoning,
+                cache_read,
+                cache_write,
+                cost,
+            } => {
+                // Message ids are unique across sessions, so a stored message of a subagent and
+                // its live updates (through the tracker) are merged by id in `spend_by_message`.
+                self.record_per_model(
+                    &model,
+                    &message,
+                    Spend {
+                        input,
+                        output,
+                        reasoning,
+                        cache_read,
+                        cache_write,
+                        cost,
+                        model: Some(model.clone()).filter(|m| !m.is_empty()),
+                    },
+                );
+                Step::default()
+            }
             note => {
                 let fx = self.tasks.note(note);
                 self.with_effects(fx)
@@ -1386,7 +1441,7 @@ impl AcpProtocol {
         }
         self.driver_turn = true;
         self.turn_interrupted = false;
-        self.turn_usage_base = self.session_usage.clone();
+        self.turn_usage_base = self.cumulative_usage();
         events(vec![AgentEvent::TurnStarted {
             native_turn_id: None,
             input: None,
@@ -1450,8 +1505,14 @@ impl AcpProtocol {
                     }
                 }
                 let size = u(update, "size");
+                // Reported on the same basis as the turn's cumulative usage (subagents
+                // included), so a live figure never undercuts the turn's.
+                let usage = match reported {
+                    Some(_) if self.bridged => self.cumulative_usage().unwrap_or_default(),
+                    other => other.unwrap_or_default(),
+                };
                 vec![AgentEvent::UsageUpdate {
-                    usage: reported.unwrap_or_default(),
+                    usage,
                     context_pct: (size > 0)
                         .then(|| (u(update, "used") as f64 * 100.0 / size as f64) as f32),
                 }]

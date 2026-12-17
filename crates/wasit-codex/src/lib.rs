@@ -23,7 +23,7 @@ use wasit_core::{
     DiscoveryKind, DiscoveryProbe, DriverCapabilities, DriverDescriptor, DriverId, FileInput,
     HistoryDelivery, McpServerConfig, McpTransport, ProbeAction, ProbeOutput, PromptInput,
     Protocol, ResumableSession, RunShellMode, SavesConversation, SpawnSpec, SubagentSupport,
-    Unsupported,
+    Unsupported, UsageBasis,
 };
 
 pub use protocol::{CodexProtocol, SKILL_ROOTS_OPTION};
@@ -106,6 +106,12 @@ impl DriverDescriptor for CodexDescriptor {
     /// thread cannot be started again under its id either.)
     fn saves_conversation(&self) -> SavesConversation {
         SavesConversation::OnFirstTurn
+    }
+
+    /// `thread/tokenUsage/updated` reports the thread's running total, which a resumed thread
+    /// continues from what it used before; a new thread starts at zero.
+    fn usage_basis(&self) -> UsageBasis {
+        UsageBasis::Conversation
     }
 
     /// `codex resume <id>` (codex-cli 0.161.0: "Session id (UUID) or session name").

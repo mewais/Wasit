@@ -25,7 +25,7 @@ use wasit_core::{
     DiscoveryKind, DiscoveryProbe, DriverCapabilities, DriverDescriptor, DriverId, FileInput,
     GeneratedFile, HistoryDelivery, McpServerConfig, McpTransport, ModelInfo, ProbeAction,
     ProbeOutput, PromptInput, Protocol, ResumableSession, RunShellMode, SpawnSpec, SubagentSupport,
-    Unsupported, Wrapper,
+    Unsupported, UsageBasis, Wrapper,
 };
 
 pub use protocol::{config_models, config_modes, AcpProtocol};
@@ -139,6 +139,13 @@ impl DriverDescriptor for AcpDescriptor {
         ];
         argv.extend(spec.extra_args.iter().cloned());
         argv
+    }
+
+    /// ACP `usage_update` reports the session's lifetime cost, and the bridge's per-model spend
+    /// is seeded from the conversation's stored messages: both count what earlier processes
+    /// used on a loaded session.
+    fn usage_basis(&self) -> UsageBasis {
+        UsageBasis::Conversation
     }
 
     fn wrapper(&self) -> Option<Wrapper> {

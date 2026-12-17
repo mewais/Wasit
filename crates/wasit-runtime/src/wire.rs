@@ -603,11 +603,20 @@ pub struct SessionSnapshot {
     #[serde(default)]
     pub can_interrupt: bool,
     pub turns_completed: u64,
-    /// Cumulative usage as of the last completed turn.
+    /// The whole conversation's usage: every process generation, subagents included. Never
+    /// lowered by a live report. Equals the sum of `usage_by_model` (cost).
     pub usage: Usage,
-    /// Per-model breakdown of `usage`, when the CLI reports one (claude `modelUsage`).
+    /// Per-model breakdown of `usage`. A driver that reports no breakdown has its whole usage
+    /// under the session's model (an empty key while the model is unknown).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usage_by_model: BTreeMap<String, ModelUsage>,
+    /// This run's usage: the current process generation's, since it started (the last
+    /// continue or resume). Equals the sum of `run_usage_by_model` (cost).
+    #[serde(default)]
+    pub run_usage: Usage,
+    /// Per-model breakdown of `run_usage`: only the models this run used.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub run_usage_by_model: BTreeMap<String, ModelUsage>,
     /// The latest live usage report (meaning per driver: see `AgentEvent::UsageUpdate`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_usage: Option<Usage>,

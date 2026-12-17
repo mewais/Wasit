@@ -43,7 +43,8 @@
 //!
 //! `session.created {session, parent?}`, `session.status {session, status}`,
 //! `session.idle {session}`, `tokens {session, input, output, reasoning, cache_read,
-//! cache_write, cost}`, `permission.asked {id, session, permission, patterns}`,
+//! cache_write, cost}`, `history_tokens {…same as tokens}` (a stored message's
+//! spend, reported once per message by `seed_spend`), `permission.asked {id, session, permission, patterns}`,
 //! `background_jobs {session, jobs:[{id,type,status}]}`, `background_jobs_failed {session}`,
 //! `state_lost {reason}` (`connect` | `stream_closed` | `stream_error`), `command_result
 //! {command, status}`, `command_failed {command, reason, status?}`.
@@ -247,37 +248,8 @@ impl Tracker {
                 let Some(info) = props.get("info") else {
                     return m;
                 };
-                let (Some(tokens), Some(session)) = (
-                    info.get("tokens"),
-                    str_of(info, "sessionID").or_else(|| str_of(props, "sessionID")),
-                ) else {
-                    return m;
-                };
-                if info.get("role").and_then(Value::as_str) != Some("assistant") {
-                    return m;
-                }
-                let cache = tokens.get("cache");
-                let provider = str_of(info, "providerID").unwrap_or_default();
-                let model = str_of(info, "modelID").unwrap_or_default();
-                let model_id = if !provider.is_empty() && !model.is_empty() {
-                    format!("{provider}/{model}")
-                } else {
-                    String::new()
-                };
-                m.notes.push(json!({
-                    "kind": "tokens",
-                    "session": session,
-                    // The assistant message the figures belong to: a message is reported
-                    // several times while it streams, and the reducer must not add them up twice.
-                    "message": str_of(info, "id").unwrap_or_default(),
-                    "model": model_id,
-                    "input": num_of(Some(tokens), "input"),
-                    "output": num_of(Some(tokens), "output"),
-                    "reasoning": num_of(Some(tokens), "reasoning"),
-                    "cache_read": num_of(cache, "read"),
-                    "cache_write": num_of(cache, "write"),
-                    "cost": num_of(Some(info), "cost"),
-                }));
+                m.notes
+                    .extend(spend_note("tokens", info, str_of(props, "sessionID")));
             }
             "permission.asked" => {
                 let (Some(id), Some(session)) = (str_of(props, "id"), str_of(props, "sessionID"))
@@ -390,6 +362,19 @@ pub enum Note {
         cache_write: u64,
         cost: f64,
     },
+    /// One stored assistant message's spend, from the conversation's history (`seed_spend`):
+    /// the owner's or any session under it. Same fields as [`Note::Tokens`].
+    HistoryTokens {
+        session: String,
+        message: String,
+        model: String,
+        input: u64,
+        output: u64,
+        reasoning: u64,
+        cache_read: u64,
+        cache_write: u64,
+        cost: f64,
+    },
     /// A permission request is waiting for an answer (`POST /permission/{id}/reply`).
     PermissionAsked {
         id: String,
@@ -444,6 +429,39 @@ pub enum Note {
     },
 }
 
+/// A `kind` note (`tokens` or `history_tokens`) for one message `info` (Kilo's `MessageV2.Info`):
+/// `None` unless it is an assistant message with tokens. `session` is used when the info names
+/// none.
+fn spend_note(kind: &str, info: &Value, session: Option<String>) -> Option<Value> {
+    let tokens = info.get("tokens")?;
+    let session = str_of(info, "sessionID").or(session)?;
+    if info.get("role").and_then(Value::as_str) != Some("assistant") {
+        return None;
+    }
+    let cache = tokens.get("cache");
+    let provider = str_of(info, "providerID").unwrap_or_default();
+    let model = str_of(info, "modelID").unwrap_or_default();
+    let model_id = if !provider.is_empty() && !model.is_empty() {
+        format!("{provider}/{model}")
+    } else {
+        String::new()
+    };
+    Some(json!({
+        "kind": kind,
+        "session": session,
+        // The assistant message the figures belong to: a message is reported several times
+        // while it streams, and the reducer must not add them up twice.
+        "message": str_of(info, "id").unwrap_or_default(),
+        "model": model_id,
+        "input": num_of(Some(tokens), "input"),
+        "output": num_of(Some(tokens), "output"),
+        "reasoning": num_of(Some(tokens), "reasoning"),
+        "cache_read": num_of(cache, "read"),
+        "cache_write": num_of(cache, "write"),
+        "cost": num_of(Some(info), "cost"),
+    }))
+}
+
 /// Read one bridge notification's params. `None` for an unknown kind or a malformed one.
 pub fn parse_note(params: &Value) -> Option<Note> {
     let text = |k: &str| str_of(params, k);
@@ -466,6 +484,17 @@ pub fn parse_note(params: &Value) -> Option<Note> {
             session: text("session")?,
         },
         "tokens" => Note::Tokens {
+            session: text("session")?,
+            message: text("message").unwrap_or_default(),
+            model: text("model").unwrap_or_default(),
+            input: count("input"),
+            output: count("output"),
+            reasoning: count("reasoning"),
+            cache_read: count("cache_read"),
+            cache_write: count("cache_write"),
+            cost: params.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+        },
+        "history_tokens" => Note::HistoryTokens {
             session: text("session")?,
             message: text("message").unwrap_or_default(),
             model: text("model").unwrap_or_default(),
@@ -580,6 +609,10 @@ pub enum Command {
     },
     /// `POST /question/{id}/reject`.
     RejectQuestion { id: String },
+    /// Report the spend of every stored assistant message of `session` and of the sessions under
+    /// it, as `history_tokens` notes. A loaded conversation's earlier
+    /// spend is known only from its stored messages (ACP replays no usage).
+    SeedSpend { session: String },
     /// `POST /session/{session}/shell`.
     RunShell {
         session: String,
@@ -617,6 +650,9 @@ impl Command {
             Command::RejectQuestion { id } => {
                 json!({"command": "reject_question", "id": id})
             }
+            Command::SeedSpend { session } => {
+                json!({"command": "seed_spend", "session": session})
+            }
             Command::RunShell {
                 session,
                 agent,
@@ -646,6 +682,7 @@ impl Command {
             Command::ReplyQuestion { .. } => "reply_question",
             Command::RejectQuestion { .. } => "reject_question",
             Command::RunShell { .. } => "run_shell",
+            Command::SeedSpend { .. } => "seed_spend",
         }
     }
 }
@@ -659,7 +696,8 @@ pub struct Exchange {
 }
 
 /// The HTTP call for a command. Ids that are not plain identifiers, and empty steer text, are
-/// refused before anything is sent.
+/// refused before anything is sent. `SeedSpend` walks a session tree (see [`seed_spend`]), so it
+/// has no single exchange and is refused here.
 pub fn exchange_for(cmd: &Command) -> Result<Exchange, String> {
     match cmd {
         Command::Steer { session, text } => {
@@ -719,6 +757,7 @@ pub fn exchange_for(cmd: &Command) -> Result<Exchange, String> {
                 body: None,
             })
         }
+        Command::SeedSpend { .. } => Err("seed_spend is not one exchange".into()),
         Command::RunShell {
             session,
             agent,
@@ -830,6 +869,9 @@ fn command_from_params(p: &Value) -> Option<Command> {
                 .collect(),
         }),
         "reject_question" => Some(Command::RejectQuestion { id: field("id")? }),
+        "seed_spend" => Some(Command::SeedSpend {
+            session: field("session")?,
+        }),
         "run_shell" => Some(Command::RunShell {
             session: field("session")?,
             agent: field("agent")?,
@@ -842,6 +884,9 @@ fn command_from_params(p: &Value) -> Option<Command> {
 
 /// Run a command: its HTTP exchange, reported as `command_result` (2xx) or `command_failed`.
 pub fn execute<W: Write>(ep: &Endpoint, cmd: &Command, out: &Out<W>) {
+    if let Command::SeedSpend { session } = cmd {
+        return seed_spend(ep, session, out);
+    }
     let name = cmd.name();
     let exchange = match exchange_for(cmd) {
         Ok(x) => x,
@@ -901,6 +946,52 @@ pub fn execute<W: Write>(ep: &Endpoint, cmd: &Command, out: &Out<W>) {
             } else {
                 out.notify(&json!({"kind": "command_failed", "command": name, "reason": "io"}));
             }
+        }
+    }
+}
+
+/// The most sessions [`seed_spend`] visits: a bound on a malformed or cyclic tree.
+const SEED_SESSIONS_MAX: usize = 1000;
+
+/// Report the stored spend of `root` and every session under it (`GET /session/{id}/message`,
+/// `GET /session/{id}/children`), one `history_tokens` note per assistant message, or
+/// `command_failed` when the root's messages could not be read. Children
+/// that cannot be read are skipped: their spend stays unknown rather than failing the owner's.
+fn seed_spend<W: Write>(ep: &Endpoint, root: &str, out: &Out<W>) {
+    let failed = |reason: &str| {
+        out.notify(&json!({"kind": "command_failed", "command": "seed_spend", "reason": reason}));
+    };
+    if !is_path_id(root) {
+        return failed("invalid");
+    }
+    let get = |path: String| -> Option<Value> {
+        http::request(ep, "GET", &path, None, COMMAND_TIMEOUT)
+            .ok()
+            .filter(|r| r.is_success())
+            .and_then(|r| r.json())
+    };
+    let mut queue = std::collections::VecDeque::from([root.to_string()]);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = queue.pop_front() {
+        if seen.len() >= SEED_SESSIONS_MAX || !is_path_id(&id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        match get(format!("/session/{id}/message")) {
+            Some(Value::Array(messages)) => {
+                for m in &messages {
+                    if let Some(note) = m
+                        .get("info")
+                        .and_then(|info| spend_note("history_tokens", info, Some(id.clone())))
+                    {
+                        out.notify(&note);
+                    }
+                }
+            }
+            _ if id == root => return failed("http"),
+            _ => continue,
+        }
+        if let Some(Value::Array(children)) = get(format!("/session/{id}/children")) {
+            queue.extend(children.iter().filter_map(|c| str_of(c, "id")));
         }
     }
 }

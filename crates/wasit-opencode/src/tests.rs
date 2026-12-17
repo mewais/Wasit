@@ -295,8 +295,10 @@ fn per_model_usage_is_cumulative_and_deduplicated_per_message() {
     assert_eq!(b.cost_usd, 0.2);
 }
 
+/// The session's cumulative usage counts its subagents' spend, as its per-model map does, so the
+/// total equals the sum of the per-model rows.
 #[test]
-fn subagent_usage_is_only_in_per_model() {
+fn subagent_usage_is_in_the_total_and_per_model() {
     let mut p = ready_with_bridge();
     let step = p.on_line(
         r#"{"jsonrpc":"2.0","method":"_wasit/kilo","params":{"kind":"session.created","session":"ses_child","parent":"ses_1"}}"#,
@@ -318,9 +320,9 @@ fn subagent_usage_is_only_in_per_model() {
     ));
     let ev = p.on_line(&prompt_result(id)).events;
     let usage = turn_usage(&ev);
-    assert_eq!(usage.input_tokens, 0);
-    assert_eq!(usage.output_tokens, 0);
-    assert_eq!(usage.cost_usd, 0.0);
+    assert_eq!(usage.input_tokens, 50);
+    assert_eq!(usage.output_tokens, 5);
+    assert_eq!(usage.cost_usd, 1.0);
     let map = per_model(&ev);
     let child = map
         .get("fake/sub-model")
@@ -2610,4 +2612,113 @@ fn subagent_cost_not_added_to_parent() {
 
     cost_update(&mut p, &kilo_usage(80, 0.3));
     assert_eq!(finish_turn(&mut p, 2, "b", END_TURN), 0.3);
+}
+
+// ── Seeding a loaded conversation's spend from its stored messages ──────────────────────────
+
+fn history_tokens(session: &str, message: &str, model: &str, input: u64, cost: f64) -> String {
+    kilo_tokens(session, message, model, input, 1, cost)
+        .replace(r#""kind":"tokens""#, r#""kind":"history_tokens""#)
+}
+
+/// Loading a conversation asks the bridge for its stored spend; a new one has none to ask for.
+#[test]
+fn a_loaded_session_asks_the_bridge_to_seed_its_spend() {
+    let mut p = AcpProtocol::with_bridge("wasit-kilo");
+    p.start(&SpawnSpec {
+        resume: ResumeMode::Resume("ses_old".into()),
+        ..SpawnSpec::default()
+    });
+    p.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+    let step = p
+        .on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_old","configOptions":[]}}"#);
+    let seeds: Vec<Value> = w(&step)
+        .into_iter()
+        .filter(|l| l["method"] == subagents::METHOD)
+        .collect();
+    assert_eq!(seeds.len(), 1, "{seeds:?}");
+    assert_eq!(seeds[0]["params"]["command"], "seed_spend");
+    assert_eq!(seeds[0]["params"]["session"], "ses_old");
+
+    let mut fresh = AcpProtocol::with_bridge("wasit-kilo");
+    fresh.start(&SpawnSpec::default());
+    fresh.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{}}}}}"#);
+    let step = fresh.on_line(SESSION_NEW);
+    assert!(
+        w(&step)
+            .iter()
+            .all(|l| l["params"]["command"] != "seed_spend"),
+        "a new session has no stored spend"
+    );
+}
+
+/// Stored messages (the owner's and its subagents') seed the lifetime per-model spend and the
+/// total; a stored message that is reported again live (owner or subagent) is counted once.
+#[test]
+fn stored_spend_seeds_per_model_and_a_message_is_counted_once() {
+    let mut p = loaded_bridged();
+    p.on_line(&history_tokens("ses_old", "msg_o1", "fake/owner", 100, 1.0));
+    p.on_line(&history_tokens("ses_old", "msg_o2", "fake/owner", 10, 0.2));
+    p.on_line(&history_tokens("ses_child", "msg_c1", "fake/sub", 40, 0.5));
+
+    // The child is reloaded and streams its stored message again, then a new one.
+    let step = p.on_line(
+        r#"{"jsonrpc":"2.0","method":"_wasit/kilo","params":{"kind":"session.created","session":"ses_child","parent":"ses_old"}}"#,
+    );
+    let load_id = w(&step)[0]["id"].as_u64().unwrap();
+    p.on_line(&format!(
+        r#"{{"jsonrpc":"2.0","id":{load_id},"result":{{}}}}"#
+    ));
+
+    let step = sent(p.encode(InputId(2001), Command::prompt("go")));
+    let id = prompt_id(&step);
+    // The owner's stored message reported live again, with its final figures.
+    p.on_line(&kilo_tokens("ses_old", "msg_o2", "fake/owner", 10, 1, 0.2));
+    p.on_line(&kilo_tokens("ses_old", "msg_o3", "fake/owner", 5, 1, 0.3));
+    p.on_line(&kilo_tokens("ses_child", "msg_c1", "fake/sub", 40, 1, 0.5));
+    p.on_line(&kilo_tokens("ses_child", "msg_c2", "fake/sub", 20, 1, 0.25));
+    let ev = p.on_line(&prompt_result(id)).events;
+
+    let map = per_model(&ev);
+    let owner = &map["fake/owner"];
+    assert_eq!(owner.input_tokens, 115);
+    assert!((owner.cost_usd - 1.5).abs() < 1e-9, "{owner:?}");
+    let sub = &map["fake/sub"];
+    assert_eq!(sub.input_tokens, 60);
+    assert!((sub.cost_usd - 0.75).abs() < 1e-9, "{sub:?}");
+
+    let total = turn_usage(&ev);
+    let per_sum: f64 = map.values().map(|m| m.cost_usd).sum();
+    assert!((total.cost_usd - 2.25).abs() < 1e-9, "{total:?}");
+    assert!((total.cost_usd - per_sum).abs() < 1e-9);
+}
+
+/// The bridge's note and command shapes for seeding round-trip.
+#[test]
+fn seed_spend_command_and_history_note_parse() {
+    let cmd = subagents::Command::SeedSpend {
+        session: "ses_old".into(),
+    };
+    let line = subagents::control_line(&cmd);
+    assert_eq!(subagents::parse_control(&line.0), Some(Ok(cmd)));
+
+    let v: Value = serde_json::from_str(&history_tokens("ses_c", "m", "p/x", 7, 0.5)).unwrap();
+    match subagents::parse_note(&v["params"]) {
+        Some(subagents::Note::HistoryTokens {
+            session,
+            message,
+            model,
+            input,
+            cost,
+            ..
+        }) => {
+            assert_eq!(
+                (session.as_str(), message.as_str(), model.as_str()),
+                ("ses_c", "m", "p/x")
+            );
+            assert_eq!(input, 7);
+            assert_eq!(cost, 0.5);
+        }
+        other => panic!("{other:?}"),
+    }
 }

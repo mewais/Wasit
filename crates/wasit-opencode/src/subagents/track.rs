@@ -170,32 +170,19 @@ impl Default for Tasks {
 }
 
 impl Tasks {
-    /// Cumulative per-model spend for all children, keyed by model id. Latest value per message id.
-    pub fn per_model_usage(&self) -> HashMap<String, Spend> {
-        let mut out: HashMap<String, HashMap<String, Spend>> = HashMap::new();
-        for child in &self.children {
-            let Some(model) = child.model().map(str::to_string) else {
-                continue;
-            };
-            let bucket = out.entry(model).or_default();
-            for (msg, spend) in &child.spend {
-                bucket.insert(msg.clone(), spend.clone());
-            }
-        }
-        out.into_iter()
-            .map(|(model, messages)| {
-                let total = messages.values().fold(Spend::default(), |a, s| Spend {
-                    input: a.input + s.input,
-                    output: a.output + s.output,
-                    reasoning: a.reasoning + s.reasoning,
-                    cache_read: a.cache_read + s.cache_read,
-                    cache_write: a.cache_write + s.cache_write,
-                    cost: a.cost + s.cost,
-                    model: a.model.clone().or_else(|| s.model.clone()),
-                });
-                (model, total)
+    /// Every child message's latest spend, as `(model, message id, spend)`. The model is the
+    /// message's own, else the child's.
+    pub fn spend_by_message(&self) -> impl Iterator<Item = (&str, &str, &Spend)> {
+        self.children.iter().flat_map(|child| {
+            child.spend.iter().filter_map(move |(msg, spend)| {
+                let model = spend
+                    .model
+                    .as_deref()
+                    .filter(|m| !m.is_empty())
+                    .or_else(|| child.model())?;
+                Some((model, msg.as_str(), spend))
             })
-            .collect()
+        })
     }
 
     /// The owner session the children belong to (known once it is open).
@@ -278,7 +265,9 @@ impl Tasks {
                 permission,
                 patterns,
             } => self.permission_asked(id, &session, &permission, &patterns),
-            Note::QuestionAsked { .. }
+            // A stored message's spend is the owner's to count (the protocol keeps it).
+            Note::HistoryTokens { .. }
+            | Note::QuestionAsked { .. }
             | Note::QuestionReplied { .. }
             | Note::QuestionRejected { .. } => Effects::default(),
             Note::BackgroundJobs { session, jobs } => self.background_jobs(&session, &jobs),

@@ -56,6 +56,7 @@ mod store;
 mod stream;
 mod subscribe;
 pub mod trail;
+mod usage_ledger;
 pub mod wire;
 
 pub use client::{ClientError, RuntimeClient, TypedSubscription};
