@@ -11,7 +11,7 @@
 //!   hash of the host name instead.
 //! * [`resolve_key`]: the key a node actually uses for `machines/<key>`. Cluster login nodes are
 //!   often cloned images sharing one machine id, so on Linux the host name splits them:
-//!   1. an explicit key (`MARSAD_MACHINE_KEY`, `[A-Za-z0-9_-]{1,40}`, read by the caller) wins;
+//!   1. an explicit key (e.g. `wasit-hostd`'s `WASIT_MACHINE_KEY`, `[A-Za-z0-9_-]{1,40}`, read by the caller) wins;
 //!   2. when `machines/<legacy>/node.json` records this node's host name, the legacy key is kept
 //!      (an existing install never moves);
 //!   3. otherwise, on Linux with a machine id and a real host name (not empty, not
@@ -64,7 +64,7 @@ pub fn key_from_raw(raw: &str) -> String {
     d.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// This machine's legacy key (see the module doc; [`resolve_key`] is what a node uses). `explicit` (the `MARSAD_MACHINE_KEY` override, read by the caller) wins
+/// This machine's legacy key (see the module doc; [`resolve_key`] is what a node uses). `explicit` (the caller's machine-key override, read by the caller) wins
 /// when it is a valid key (`[A-Za-z0-9_-]{1,40}`); an invalid one is an error. Otherwise the key
 /// is derived from this machine's facts (see the module doc).
 pub fn machine_key(explicit: Option<&str>) -> io::Result<String> {

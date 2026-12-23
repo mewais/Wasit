@@ -215,7 +215,7 @@ async fn host_info_reports_node_identity() {
     let mut daemon = start_daemon(&data).await;
     let info = client(&data).host_info().await.unwrap();
     let node = info.node.expect("the daemon reports its node");
-    let key = std::env::var("MARSAD_MACHINE_KEY").ok();
+    let key = std::env::var("WASIT_MACHINE_KEY").ok();
     assert_eq!(
         node.key,
         wasit_runtime::machine::resolve_key(

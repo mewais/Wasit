@@ -110,7 +110,7 @@ async fn wait_for_pipe(name: String) -> io::Result<()> {
 /// tokio's blocking pool for as long as the wait lasts, and a wait that never ends would take
 /// that pool thread for good. Here only the wait's own thread is taken; dropping the returned
 /// future abandons the wait (the thread ends when `work` does), and the pool is untouched.
-async fn on_own_thread<T, F>(name: &str, work: F) -> io::Result<T>
+pub(crate) async fn on_own_thread<T, F>(name: &str, work: F) -> io::Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> io::Result<T> + Send + 'static,
@@ -263,6 +263,32 @@ impl InstanceLock {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Wait, with no deadline, until no process holds the instance lock at `path`.
+    ///
+    /// The holder is a daemon that is exiting, and it releases the lock when it exits: that
+    /// release is the event waited for, a blocking shared lock, so there is no timer and no
+    /// polling, and a slow exit is never given up on. The lock is released again at once; a
+    /// caller that needs to hold it takes it with [`InstanceLock::try_acquire`] and waits again
+    /// if another process took it first. No lock file means there is nothing to wait for (and
+    /// none is created).
+    ///
+    /// The lock blocks a thread of its own (see `on_own_thread`), not tokio's blocking pool, so
+    /// a holder that never releases cannot keep the runtime from shutting down; dropping the
+    /// returned future abandons the wait. The future owns a copy of `path` (it does not borrow
+    /// it), so it can be spawned.
+    pub fn wait_free(path: &Path) -> impl std::future::Future<Output = io::Result<()>> + 'static {
+        let path = path.to_owned();
+        on_own_thread("wasit-lock-wait", move || {
+            let file = match std::fs::OpenOptions::new().read(true).open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            file.lock_shared()?;
+            file.unlock()
+        })
     }
 }
 

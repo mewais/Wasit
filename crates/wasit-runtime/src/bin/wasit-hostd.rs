@@ -11,8 +11,9 @@
 //! * `serve` takes the starting lock (`<socket>.starting`) and then the single-instance lock next
 //!   to the socket (`<socket>.lock`), re-adopts the sessions under `<dir>/sessions/`, prints one
 //!   JSON readiness line on stdout (then releases the starting lock) and serves the runtime's
-//!   control methods until SIGTERM / SIGINT. Sessions keep running when it exits. A `serve` that
-//!   finds another instance exits with status 3 (see `bridge`).
+//!   control methods until SIGTERM / SIGINT or a `daemon.shutdown` request. Sessions keep running
+//!   when it exits. A `serve` that finds another instance (or another start) exits with status 3
+//!   and prints nothing (see `wasit_control::lifecycle`).
 //!   The socket defaults to `<dir>/hostd.sock` (Windows: a named pipe derived from `<dir>`).
 //! * `bridge` pipes stdio to the daemon's socket (starting a detached `serve` with the same
 //!   options if none is running) — the command a remote hub runs over ssh. A `serve` that lost
@@ -46,8 +47,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tracing_subscriber::prelude::*;
 use wasit_control::{
-    CallContext, ConnConfig, ControlServer, Cursor, Endpoint, EventStream, Hello, RpcError,
-    Service, ServiceMux,
+    CallContext, ConnConfig, ControlServer, Cursor, Endpoint, EventStream, Hello, Readiness,
+    RpcError, Service, ServiceMux, StartSpec, EXIT_ANOTHER_INSTANCE,
 };
 use wasit_core::DriverId;
 use wasit_diag::{Code, ErrorInfo, HomePath, Ident, Ms, SinkConfig};
@@ -62,9 +63,10 @@ const BUILD: &str = concat!("wasit-hostd/", env!("CARGO_PKG_VERSION"));
 const BUILD_ID: &str = concat!("wasit-hostd-", env!("CARGO_PKG_VERSION"));
 /// The developer override: plain `tracing` text on stderr, and the usual panic message.
 const DEV_ENV: &str = "WASIT_LOG";
-/// `serve`'s exit status when another instance holds the lock or is starting, and when its
-/// endpoint cannot be bound (see `start_daemon`, which waits for a start in progress).
-const EXIT_ANOTHER_INSTANCE: u8 = 3;
+/// The stderr file of a detached `serve` is cut when it grows past this.
+const LOG_MAX_BYTES: u64 = 1 << 20;
+/// The method that asks `serve` to exit (answered, then the daemon shuts down as on SIGTERM).
+const SHUTDOWN_METHOD: &str = "daemon.shutdown";
 
 wasit_diag::diag_events! {
     /// Events of the dev/test daemon (`src` `daemon`, file `diag/daemon.ndjson`).
@@ -242,12 +244,12 @@ fn runtime_config(a: &Args) -> Result<RuntimeConfig, String> {
     let launcher = ShimLauncher::current_exe("shim").map_err(|e| e.to_string())?;
     let mut cfg = RuntimeConfig::new(a.data.clone(), launcher);
     cfg.derivation = BUILD.to_string();
-    // The same key the client derives for this machine's data directory (`MARSAD_MACHINE_KEY`
+    // The same key the client derives for this machine's data directory (`WASIT_MACHINE_KEY`
     // overrides it on both sides).
-    let explicit = std::env::var("MARSAD_MACHINE_KEY").ok();
-    // The host name the node records and its key is derived with (`MARSAD_NODE_HOSTNAME`
-    // overrides the kernel's, as on the Marsad side).
-    let hostname = std::env::var("MARSAD_NODE_HOSTNAME")
+    let explicit = std::env::var("WASIT_MACHINE_KEY").ok();
+    // The host name the node records and its key is derived with (`WASIT_NODE_HOSTNAME`
+    // overrides the kernel's).
+    let hostname = std::env::var("WASIT_NODE_HOSTNAME")
         .ok()
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
@@ -313,13 +315,14 @@ async fn serve(a: Args) -> ExitCode {
         }
     };
     // Held from before the instance lock until the endpoint is bound and the readiness line is
-    // printed: a process that loses the instance lock waits for this (see `start_daemon`).
+    // printed: a process that loses the instance lock waits for this (see
+    // `wasit_control::start_detached`).
     let starting = match wasit_control::StartingLock::try_acquire(socket_path(&a)).await {
         Ok(l) => l,
         Err(wasit_control::LockError::Held(_)) => return ExitCode::from(EXIT_ANOTHER_INSTANCE),
         Err(e) => {
             eprintln!("wasit-hostd: cannot start: {e}");
-            return ExitCode::from(3);
+            return ExitCode::from(1);
         }
     };
     let listener = match wasit_control::bind_local_exclusive(socket_path(&a)).await {
@@ -329,7 +332,7 @@ async fn serve(a: Args) -> ExitCode {
         }
         Err(e) => {
             eprintln!("wasit-hostd: cannot listen: {e}");
-            return ExitCode::from(3);
+            return ExitCode::from(1);
         }
     };
     let host_id = a.host_id.clone().unwrap_or_else(default_host_id);
@@ -380,10 +383,16 @@ async fn serve(a: Args) -> ExitCode {
         host_id.clone(),
         BUILD,
     ));
+    let stop = Arc::new(tokio::sync::Notify::new());
     let mux = match ServiceMux::new()
         .with(ROUTES.iter().copied(), Arc::new(service))
         .and_then(|m| m.with(DIAG_ROUTES.iter().copied(), Arc::new(diag)))
-    {
+        .and_then(|m| {
+            m.with(
+                [SHUTDOWN_METHOD],
+                Arc::new(ShutdownService(Arc::clone(&stop))),
+            )
+        }) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("wasit-hostd: {e}");
@@ -395,10 +404,18 @@ async fn serve(a: Args) -> ExitCode {
         Hello::new(BUILD, host_id, "daemon"),
         ConnConfig::default(),
     );
-    println!(
-        "{}",
-        serde_json::json!({"ready": true, "pid": std::process::id(), "endpoint": format!("{ep:?}")})
-    );
+    let ready = Readiness {
+        ready: true,
+        pid: std::process::id(),
+        endpoint: format!("{ep:?}"),
+        extra: serde_json::Map::new(),
+    };
+    if let Err(e) = wasit_control::write_readiness(&ready).await {
+        // Nobody can learn that this daemon is ready: serving on would leave a daemon its
+        // starter thinks has failed.
+        eprintln!("wasit-hostd: cannot write the readiness line: {e}");
+        return ExitCode::from(1);
+    }
     drop(starting);
     emit(HostdEvent::Ready {
         pid: std::process::id(),
@@ -420,10 +437,35 @@ async fn serve(a: Args) -> ExitCode {
             server.shutdown(Duration::from_secs(2)).await;
             ExitCode::SUCCESS
         }
+        () = stop.notified() => {
+            emit(HostdEvent::Shutdown { reason: Code::st("requested") });
+            server.shutdown(Duration::from_secs(2)).await;
+            ExitCode::SUCCESS
+        }
     };
     // Waits (bounded) for the writer to write what was recorded; the process is ending.
     let _written = wasit_diag::shutdown();
     code
+}
+
+/// Serves [`SHUTDOWN_METHOD`]: answers, then wakes `serve`, which shuts down as on SIGTERM.
+struct ShutdownService(Arc<tokio::sync::Notify>);
+
+#[async_trait]
+impl Service for ShutdownService {
+    async fn call(
+        &self,
+        _ctx: CallContext,
+        method: &str,
+        _params: Value,
+    ) -> Result<Value, RpcError> {
+        if method != SHUTDOWN_METHOD {
+            return Err(RpcError::method_not_found(method));
+        }
+        // A stored permit: the request is not lost if `serve` is not waiting yet.
+        self.0.notify_one();
+        Ok(Value::Object(serde_json::Map::new()))
+    }
 }
 
 fn default_host_id() -> String {
@@ -482,49 +524,24 @@ async fn bridge(a: Args) -> ExitCode {
 }
 
 /// Start `serve` detached with the same options and wait (unbounded: a daemon may take minutes
-/// to become ready, see [`wasit_control::bridge`]) for its readiness line. A `serve` that lost
-/// the instance lock to another start exits with [`EXIT_ANOTHER_INSTANCE`] and no readiness
-/// line: then this waits for that start to be ready (the starting lock) and returns, so the
-/// bridge dials once.
+/// to become ready, see [`wasit_control::bridge`]) until it, or another start that won the
+/// instance lock, is ready; the bridge then dials once.
 async fn start_daemon(raw: Vec<String>, data: PathBuf, socket: PathBuf) -> std::io::Result<()> {
-    use std::process::Stdio;
-    use tokio::io::AsyncBufReadExt;
     tokio::fs::create_dir_all(&data).await?;
-    // The daemon's stderr: crash output and developer (`WASIT_LOG`) text, never diagnostics.
-    let log = wasit_diag::private::open(&data.join("hostd.log"), |o| {
-        o.append(true);
-    })?;
-    if log.metadata()?.len() > (1 << 20) {
-        log.set_len(0)?;
-    }
-    let exe = std::env::current_exe()?;
-    let mut cmd = wasit_process::detached_command(exe);
-    cmd.arg("serve")
-        .args(&raw)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(log));
-    let mut child = wasit_process::spawn_detached(&mut cmd)?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| std::io::Error::other("no stdout"))?;
-    let mut line = String::new();
-    tokio::io::BufReader::new(stdout)
-        .read_line(&mut line)
-        .await?;
-    if line.is_empty() {
-        let status = child.wait().await?;
-        if status.code() != Some(i32::from(EXIT_ANOTHER_INSTANCE)) {
-            return Err(std::io::Error::other(format!(
-                "the daemon exited before it was ready ({status})"
-            )));
-        }
-        wasit_control::wait_until_started(socket).await?;
-        return Ok(());
-    }
-    drop(child);
-    Ok(())
+    let spec = StartSpec {
+        exe: std::env::current_exe()?,
+        args: std::iter::once(OsString::from("serve"))
+            .chain(raw.into_iter().map(OsString::from))
+            .collect(),
+        // The daemon's stderr: crash output and developer (`WASIT_LOG`) text, never diagnostics.
+        log: data.join("hostd.log"),
+        log_max_bytes: LOG_MAX_BYTES,
+        socket,
+    };
+    wasit_control::start_detached(spec)
+        .await
+        .map(|_| ())
+        .map_err(|f| std::io::Error::new(f.cause.kind(), f.to_string()))
 }
 
 fn usage() -> ExitCode {

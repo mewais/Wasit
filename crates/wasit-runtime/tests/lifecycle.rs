@@ -33,6 +33,124 @@ async fn idle(mgr: &SessionManager, d: &Path, driver: &str) -> SessionId {
     id
 }
 
+// ── daemon lifecycle (start/stop) via wasit-control helpers ───────────────────────────────
+#[cfg(unix)]
+mod daemon_lifecycle_control {
+    use super::common::TempDir;
+    use serde_json::Value;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use wasit_control::lifecycle::{
+        start_detached, stop_daemon, StartSpec, Started, StopSpec, StopStep, Stopped,
+    };
+    use wasit_control::{
+        local_endpoint, lock_path_for, ClientOptions, ControlClient, Hello, InstanceLock,
+    };
+
+    const SHUTDOWN_METHOD: &str = "daemon.shutdown";
+
+    fn hostd_spec(dir: &TempDir, host: &str) -> (StartSpec, PathBuf) {
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let socket = dir.path().join("hostd.sock");
+        let spec = StartSpec {
+            exe: PathBuf::from(env!("CARGO_BIN_EXE_wasit-hostd")),
+            args: vec![
+                OsString::from("serve"),
+                OsString::from("--data"),
+                data.clone().into_os_string(),
+                OsString::from("--socket"),
+                socket.clone().into_os_string(),
+                OsString::from("--host-id"),
+                OsString::from(host),
+            ],
+            log: dir.path().join("hostd.log"),
+            log_max_bytes: 128 * 1024,
+            socket: socket.clone(),
+        };
+        (spec, socket)
+    }
+
+    #[tokio::test]
+    async fn hostd_start_reports_ready_and_can_be_stopped() {
+        let dir = TempDir::new();
+        let (spec, socket) = hostd_spec(&dir, "hostd-ready");
+        let readiness = match start_detached(spec).await.expect("start detached") {
+            Started::Ready(r) => r,
+            other => panic!("unexpected start result: {other:?}"),
+        };
+        assert!(readiness.ready);
+        assert!(readiness.endpoint.contains("hostd.sock"));
+
+        let client = ControlClient::connect_endpoint(
+            &local_endpoint(&socket),
+            ClientOptions::new(Hello::new("build", "client", "test")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.remote_hello().host_id.as_str(), "hostd-ready");
+
+        let mut steps = Vec::new();
+        let stopped = stop_daemon(
+            StopSpec {
+                endpoint: local_endpoint(&socket),
+                lock: lock_path_for(&socket),
+                hello: Hello::new("build", "stopper", "test"),
+                method: SHUTDOWN_METHOD,
+                params: Value::Null,
+            },
+            |s| steps.push(s),
+        )
+        .await
+        .expect("stop must succeed");
+        assert!(matches!(stopped, Stopped::Stopped));
+        assert_eq!(
+            steps,
+            vec![StopStep::Acked, StopStep::Closed, StopStep::LockFree]
+        );
+        assert!(InstanceLock::try_acquire(lock_path_for(&socket))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn second_start_returns_another_started_and_first_keeps_serving() {
+        let dir = TempDir::new();
+        let (spec, socket) = hostd_spec(&dir, "hostd-first");
+        let readiness = match start_detached(spec).await.expect("first start") {
+            Started::Ready(r) => r,
+            other => panic!("unexpected start result: {other:?}"),
+        };
+        assert!(readiness.ready);
+
+        let (spec2, _) = hostd_spec(&dir, "hostd-second");
+        let another = start_detached(spec2).await.expect("second start");
+        assert!(matches!(another, Started::AnotherStarted));
+
+        let client = ControlClient::connect_endpoint(
+            &local_endpoint(&socket),
+            ClientOptions::new(Hello::new("build", "client", "test")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.remote_hello().host_id.as_str(), "hostd-first");
+
+        let stopped = stop_daemon(
+            StopSpec {
+                endpoint: local_endpoint(&socket),
+                lock: lock_path_for(&socket),
+                hello: Hello::new("build", "stopper", "test"),
+                method: SHUTDOWN_METHOD,
+                params: Value::Null,
+            },
+            |_| {},
+        )
+        .await
+        .expect("stop must succeed");
+        assert!(matches!(stopped, Stopped::Stopped));
+    }
+}
+
 /// One turn: the prompt, then until it completed. Returns the events of the turn.
 async fn turn(mgr: &SessionManager, id: &SessionId, text: &str) -> Vec<SessionEvent> {
     let snap = mgr.snapshot(id).unwrap();

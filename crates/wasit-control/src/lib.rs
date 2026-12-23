@@ -15,6 +15,7 @@ pub mod demo;
 mod diag;
 pub mod error;
 pub mod hub;
+pub mod lifecycle;
 pub mod mux;
 pub mod server;
 pub mod service;
@@ -38,6 +39,10 @@ pub use error::{peer_gone, CallError, ConnClose, ConnectError};
 pub use hub::{
     CommandConnector, HostSpec, Hub, HubConfig, HubError, LinkConnector, LinkEvent, LinkGate,
     LinkPolicy, Provisioner, RoutingService,
+};
+pub use lifecycle::{
+    open_log, start_detached, stop_daemon, write_readiness, Readiness, StartFailed, StartFailure,
+    StartSpec, Started, StopError, StopSpec, StopStep, Stopped, EXIT_ANOTHER_INSTANCE,
 };
 pub use mux::{MuxError, ServiceMux};
 pub use server::{Admission, ControlServer};
