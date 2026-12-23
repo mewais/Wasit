@@ -35,6 +35,13 @@ const BOUND: Duration = Duration::from_secs(20);
 /// panics (it runs in `Drop`, possibly while unwinding); what it could not stop is printed to
 /// stderr.
 pub fn stop_all_under(root: &Path) {
+    stop_all_under_as(root, Hello::new("test", "cleanup", "cleanup"));
+}
+
+/// [`stop_all_under`], asking each daemon for its pid as `hello`: for daemons that admit only
+/// clients declaring certain features (`ControlServer::with_admission`), whose test harness
+/// knows which.
+pub fn stop_all_under_as(root: &Path, hello: Hello) {
     let mut found = Found::default();
     scan(root, &mut found);
     if found.shims.is_empty() && found.daemons.is_empty() {
@@ -51,7 +58,7 @@ pub fn stop_all_under(root: &Path) {
             Ok::<_, String>(rt.block_on(async {
                 let mut problems = Vec::new();
                 for sock in &found.daemons {
-                    if let Err(e) = stop_daemon(sock).await {
+                    if let Err(e) = stop_daemon(sock, hello.clone()).await {
                         problems.push(format!("daemon {}: {e}", sock.display()));
                     }
                 }
@@ -118,23 +125,21 @@ fn scan(dir: &Path, out: &mut Found) {
     }
 }
 
-async fn stop_daemon(sock: &Path) -> Result<(), String> {
-    let client = match ControlClient::connect_endpoint(
-        &local_endpoint(sock),
-        ClientOptions::new(Hello::new("test", "cleanup", "cleanup")),
-    )
-    .await
-    {
-        Ok(c) => c,
-        // Nobody serves it: either the lock file is a leftover of a dead daemon, or the daemon
-        // is ending (it frees its endpoint before its lock).
-        Err(e) => {
-            return match released(wasit_control::lock_path_for(sock)).await {
-                true => Ok(()),
-                false => Err(format!("alive but not answering: {e}")),
+async fn stop_daemon(sock: &Path, hello: Hello) -> Result<(), String> {
+    let client =
+        match ControlClient::connect_endpoint(&local_endpoint(sock), ClientOptions::new(hello))
+            .await
+        {
+            Ok(c) => c,
+            // Nobody serves it: either the lock file is a leftover of a dead daemon, or the daemon
+            // is ending (it frees its endpoint before its lock).
+            Err(e) => {
+                return match released(wasit_control::lock_path_for(sock)).await {
+                    true => Ok(()),
+                    false => Err(format!("alive but not answering: {e}")),
+                }
             }
-        }
-    };
+        };
     let info: serde_json::Value = client
         .request("host.info", (), BOUND)
         .await
