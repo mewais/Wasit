@@ -55,6 +55,8 @@ pub async fn write_readiness(r: &Readiness) -> io::Result<()> {
 pub struct StartSpec {
     pub exe: PathBuf,
     pub args: Vec<OsString>,
+    /// Environment set on the daemon on top of the starter's own (which it inherits).
+    pub env: Vec<(OsString, OsString)>,
     pub log: PathBuf,
     pub log_max_bytes: u64,
     pub socket: PathBuf,
@@ -133,6 +135,7 @@ pub async fn start_detached(spec: StartSpec) -> Result<Started, StartFailed> {
         .map_err(|e| StartFailed::new(StartFailure::LogOpenFailed, e))?;
     let mut cmd = wasit_process::detached_command(&spec.exe);
     cmd.args(&spec.args)
+        .envs(spec.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log));

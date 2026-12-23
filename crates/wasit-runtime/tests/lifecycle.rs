@@ -54,6 +54,7 @@ mod daemon_lifecycle_control {
         std::fs::create_dir_all(&data).unwrap();
         let socket = dir.path().join("hostd.sock");
         let spec = StartSpec {
+            env: Vec::new(),
             exe: PathBuf::from(env!("CARGO_BIN_EXE_wasit-hostd")),
             args: vec![
                 OsString::from("serve"),

@@ -529,6 +529,7 @@ async fn bridge(a: Args) -> ExitCode {
 async fn start_daemon(raw: Vec<String>, data: PathBuf, socket: PathBuf) -> std::io::Result<()> {
     tokio::fs::create_dir_all(&data).await?;
     let spec = StartSpec {
+        env: Vec::new(),
         exe: std::env::current_exe()?,
         args: std::iter::once(OsString::from("serve"))
             .chain(raw.into_iter().map(OsString::from))

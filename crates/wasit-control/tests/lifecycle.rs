@@ -24,6 +24,7 @@ const SHUTDOWN_METHOD: &str = "daemon.shutdown";
 
 fn sh_spec(dir: &Path, script: &str) -> StartSpec {
     StartSpec {
+        env: Vec::new(),
         exe: "/bin/sh".into(),
         args: vec![OsString::from("-c"), OsString::from(script)],
         log: dir.join("daemon.log"),
@@ -53,6 +54,7 @@ async fn start_detached_rejects_malformed_readiness() {
 async fn start_detached_reports_spawn_failures() {
     let dir = scratch_dir("lifecycle-spawn");
     let spec = StartSpec {
+        env: Vec::new(),
         exe: PathBuf::from("/nonexistent/wasit-missing-exe"),
         args: Vec::new(),
         log: dir.join("daemon.log"),
@@ -67,6 +69,7 @@ async fn start_detached_reports_spawn_failures() {
 async fn start_detached_surfaces_log_open_failures() {
     let dir = scratch_dir("lifecycle-log-open");
     let spec = StartSpec {
+        env: Vec::new(),
         exe: "/bin/sh".into(),
         args: vec![OsString::from("-c"), OsString::from("exit 0")],
         log: PathBuf::from("/root/wasit-log-deny/log"),
