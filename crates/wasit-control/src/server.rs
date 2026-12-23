@@ -17,6 +17,13 @@ use crate::service::Service;
 use crate::transport::{BoxDuplex, Listener};
 use crate::wire::{codes, Hello, RpcError};
 
+/// Decides whether an incoming connection is allowed before the server sends its hello.
+pub trait Admission: Send + Sync + 'static {
+    /// Called once per accepted stream with the client's hello, before the server sends
+    /// anything. Err(reason) is sent as Goodbye{reason} in place of the server's Hello.
+    fn admit(&self, client: &Hello) -> Result<(), RpcError>;
+}
+
 struct ServerInner {
     service: Arc<dyn Service>,
     hello: Hello,
@@ -24,6 +31,7 @@ struct ServerInner {
     /// Serves peers inside this process only: its connections are not recorded as accepted or
     /// closed (see [`ControlServer::in_process`]).
     in_process: bool,
+    admission: Option<Arc<dyn Admission>>,
     conns: Mutex<HashMap<u64, Connection>>,
     /// Bumped whenever a connection is added or removed.
     conn_changes: watch::Sender<u64>,
@@ -56,12 +64,24 @@ impl ControlServer {
                 hello,
                 cfg,
                 in_process,
+                admission: None,
                 conns: Mutex::new(HashMap::new()),
                 conn_changes: watch::channel(0).0,
                 shutdown: CancellationToken::new(),
                 tracker: TaskTracker::new(),
             }),
         }
+    }
+
+    /// Attach an admission policy. The server reads the client's hello before sending its own
+    /// and calls `admit`; a refusal is sent as a `Goodbye{reason}` and surfaced to the client as
+    /// [`ConnectError::Refused`]. In-process connections never consult admission.
+    pub fn with_admission(mut self, a: Arc<dyn Admission>) -> Self {
+        // `Arc::get_mut` is safe: `build` returns a fresh `Arc` and no clone has been made yet.
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.admission = Some(a);
+        }
+        self
     }
 
     pub fn hello(&self) -> &Hello {
@@ -139,9 +159,19 @@ impl ControlServer {
     /// Stop accepting, say goodbye to every connection, and wait (at most `grace`) for the
     /// connection tasks to finish.
     pub async fn shutdown(&self, grace: Duration) {
+        self.shutdown_with(
+            RpcError::new(codes::SHUTTING_DOWN, "server shutting down"),
+            grace,
+        )
+        .await;
+    }
+
+    /// Stop accepting, say goodbye to every connection carrying `reason`, and wait (at most
+    /// `grace`) for the connection tasks to finish.
+    pub async fn shutdown_with(&self, reason: RpcError, grace: Duration) {
         self.inner.shutdown.cancel();
         for c in self.connections() {
-            c.goodbye(RpcError::new(codes::SHUTTING_DOWN, "server shutting down"));
+            c.goodbye(reason.clone());
         }
         self.inner.tracker.close();
         if tokio::time::timeout(grace, self.inner.tracker.wait())
@@ -159,9 +189,29 @@ async fn wait_tracker_idle(tracker: &TaskTracker) {
 }
 
 async fn run_connection(inner: Arc<ServerInner>, io: BoxDuplex) -> Result<ConnClose, ConnectError> {
+    // In-process peers bypass admission; with an admission policy the peer's hello is read first
+    // (see `Connection::accept`), otherwise the symmetric write-first handshake is kept.
+    let admission = if inner.in_process {
+        None
+    } else {
+        inner.admission.clone()
+    };
+    let (hello, service, cfg) = (
+        inner.hello.clone(),
+        Some(inner.service.clone()),
+        inner.cfg.clone(),
+    );
+    let handshake = async move {
+        match admission {
+            Some(admission) => {
+                Connection::accept(io, hello, service, cfg, admission.as_ref()).await
+            }
+            None => Connection::establish(io, hello, service, cfg).await,
+        }
+    };
     let conn = tokio::select! {
         _ = inner.shutdown.cancelled() => return Err(ConnectError::Io("server shutting down".into())),
-        r = Connection::establish(io, inner.hello.clone(), Some(inner.service.clone()), inner.cfg.clone()) => r,
+        r = handshake => r,
     };
     let conn = match conn {
         Ok(c) => c,

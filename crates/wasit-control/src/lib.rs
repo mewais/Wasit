@@ -40,7 +40,7 @@ pub use hub::{
     LinkPolicy, Provisioner, RoutingService,
 };
 pub use mux::{MuxError, ServiceMux};
-pub use server::ControlServer;
+pub use server::{Admission, ControlServer};
 pub use service::{CallContext, EventStream, NoService, Service};
 pub use supervised::{
     connector, connector_reporting, connector_with_attempt, Backoff, Connector, DurableEnd,
@@ -59,5 +59,5 @@ pub use transport::{
 pub use uplink::{Uplink, UplinkChanges};
 pub use wire::{
     codes, CloseReason, Cursor, Frame, Hello, HostId, InvalidTraceId, ProtocolVersion, RpcError,
-    SubId, TraceId, PROTOCOL,
+    SubId, TraceId, PROTOCOL, RESTARTING, UPDATE_REQUIRED,
 };

@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::diag;
 use crate::error::{CallError, ConnClose, ConnectError};
+use crate::server::Admission;
 use crate::service::{CallContext, EventStream, Service};
 use crate::transport::BoxDuplex;
 use crate::wire::{
@@ -416,6 +417,144 @@ impl Connection {
             });
         }
 
+        Self::start(
+            Self::inner_from_parts(hello, theirs, service, cfg),
+            w,
+            reader,
+        )
+        .await
+    }
+
+    /// Accept an incoming connection: read the peer's hello first, run admission, then send our
+    /// hello. This is the read-first variant used when the server has an admission policy; the
+    /// symmetric write-first [`Connection::establish`] is kept for the no-admission path so old
+    /// clients that send their hello without waiting still interoperate.
+    pub(crate) async fn accept(
+        io: BoxDuplex,
+        hello: Hello,
+        service: Option<Arc<dyn Service>>,
+        cfg: ConnConfig,
+        admission: &dyn Admission,
+    ) -> Result<Connection, ConnectError> {
+        let (r, mut w) = tokio::io::split(io);
+        let mut reader = FrameReader::new(r, cfg.max_frame);
+        let deadline_at = Instant::now() + cfg.hello_timeout;
+
+        let theirs = loop {
+            let next = match timeout_at(deadline_at, reader.next_line()).await {
+                Err(_) => return Err(ConnectError::HandshakeTimeout),
+                Ok(next) => next,
+            };
+            let line = match next {
+                Err(FrameError::Io(e)) => return Err(ConnectError::stream_io(&e)),
+                Err(e) => return Err(ConnectError::Protocol(e.to_string())),
+                Ok(None) => return Err(ConnectError::ClosedDuringHandshake),
+                Ok(Some(line)) => line,
+            };
+            match decode(&line) {
+                Ok(Some(Frame::Hello(h))) => break h,
+                Ok(Some(Frame::Ready)) => continue,
+                Ok(Some(Frame::Progress { .. })) => continue,
+                Ok(Some(Frame::Goodbye { reason })) => return Err(ConnectError::Refused(reason)),
+                Ok(Some(other)) => {
+                    return Err(ConnectError::Protocol(format!(
+                        "expected hello, got {}",
+                        frame_kind(&other)
+                    )))
+                }
+                Ok(None) => continue,
+                Err(e) => return Err(ConnectError::Protocol(e.to_string())),
+            }
+        };
+
+        let hello_bytes = encode(&Frame::Hello(hello.clone()), cfg.max_frame)
+            .map_err(|e| ConnectError::Protocol(e.to_string()))?;
+
+        if theirs.protocol.major != hello.protocol.major {
+            // Our hello goes out before the goodbye, as the write-first handshake does: the peer
+            // then sees our protocol and detects the mismatch itself (as `Incompatible`), rather
+            // than being refused by a goodbye it cannot place. Admission is never consulted.
+            let reason = RpcError::new(
+                codes::INCOMPATIBLE,
+                format!(
+                    "protocol {} is incompatible with {}",
+                    hello.protocol, theirs.protocol
+                ),
+            );
+            let mut out = hello_bytes;
+            if let Ok(b) = encode(&Frame::Goodbye { reason }, cfg.max_frame) {
+                out.extend_from_slice(&b);
+            }
+            // Best effort: the peer detects the mismatch on its own as well.
+            let _ = timeout(Duration::from_secs(1), async {
+                w.write_all(&out).await?;
+                w.flush().await
+            })
+            .await;
+            return Err(ConnectError::Incompatible {
+                ours: hello.protocol,
+                theirs: theirs.protocol,
+            });
+        }
+
+        if let Err(reason) = admission.admit(&theirs) {
+            if let Ok(b) = encode(
+                &Frame::Goodbye {
+                    reason: reason.clone(),
+                },
+                cfg.max_frame,
+            ) {
+                let _ = timeout(cfg.write_timeout, w.write_all(&b)).await;
+                let _ = timeout(cfg.write_timeout, w.flush()).await;
+            }
+            return Err(ConnectError::Rejected(reason));
+        }
+
+        match timeout_at(deadline_at, w.write_all(&hello_bytes)).await {
+            Err(_) => return Err(ConnectError::HandshakeTimeout),
+            Ok(Err(e)) => return Err(ConnectError::stream_io(&e)),
+            Ok(Ok(())) => {}
+        }
+        match timeout_at(deadline_at, w.flush()).await {
+            Err(_) => return Err(ConnectError::HandshakeTimeout),
+            Ok(Err(e)) => return Err(ConnectError::stream_io(&e)),
+            Ok(Ok(())) => {}
+        }
+
+        Self::start(
+            Self::inner_from_parts(hello, theirs, service, cfg),
+            w,
+            reader,
+        )
+        .await
+    }
+
+    async fn start(
+        mut inner: Inner,
+        w: WriteHalf<BoxDuplex>,
+        reader: FrameReader<tokio::io::ReadHalf<BoxDuplex>>,
+    ) -> Result<Connection, ConnectError> {
+        let guard = Arc::new(Guard {
+            cancel: inner.cancel.clone(),
+        });
+        let (tx, rx) = mpsc::channel(inner.cfg.outbound_queue.max(1));
+        inner.out = tx;
+        let inner = Arc::new(inner);
+        tokio::spawn(writer_task(inner.clone(), w, rx));
+        tokio::spawn(reader_task(inner.clone(), Arc::downgrade(&guard), reader));
+        tokio::spawn(keepalive_task(inner.clone()));
+        Ok(Connection {
+            inner,
+            _guard: guard,
+        })
+    }
+
+    fn inner_from_parts(
+        hello: Hello,
+        theirs: Hello,
+        service: Option<Arc<dyn Service>>,
+        cfg: ConnConfig,
+    ) -> Inner {
         let negotiated = Negotiated {
             minor: hello.protocol.minor.min(theirs.protocol.minor),
             features: hello
@@ -425,10 +564,9 @@ impl Connection {
                 .cloned()
                 .collect(),
         };
-
-        let (tx, rx) = mpsc::channel(cfg.outbound_queue.max(1));
+        let (tx, _rx) = mpsc::channel(cfg.outbound_queue.max(1));
         let (close_tx, _) = watch::channel(None);
-        let inner = Arc::new(Inner {
+        Inner {
             id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
             local_hello: hello,
             remote_hello: theirs,
@@ -445,17 +583,7 @@ impl Connection {
             service,
             limiter: Arc::new(Semaphore::new(cfg.max_concurrent_requests.max(1))),
             cfg,
-        });
-        let guard = Arc::new(Guard {
-            cancel: inner.cancel.clone(),
-        });
-        tokio::spawn(writer_task(inner.clone(), w, rx));
-        tokio::spawn(reader_task(inner.clone(), Arc::downgrade(&guard), reader));
-        tokio::spawn(keepalive_task(inner.clone()));
-        Ok(Connection {
-            inner,
-            _guard: guard,
-        })
+        }
     }
 
     /// Process-unique id of this connection.

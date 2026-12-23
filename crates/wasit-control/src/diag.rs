@@ -381,7 +381,7 @@ pub(crate) fn connect_error(e: &ConnectError) -> ErrorInfo {
         // start: no peer text, no session content.
         ConnectError::Io(_) => ours("io"),
         ConnectError::Spawn(_) => ours("spawn"),
-        ConnectError::Refused(r) => {
+        ConnectError::Refused(r) | ConnectError::Rejected(r) => {
             ErrorInfo::foreign(Code::new(&format!("refused:{}", r.code)), &r.message)
         }
         ConnectError::Protocol(m) => ErrorInfo::foreign(Code::st("protocol"), m),
@@ -430,7 +430,9 @@ impl ConnectDiag {
 /// goodbye's message, a malformed frame's serde text) is replaced by its code.
 pub(crate) fn connect_why(e: &ConnectError) -> String {
     match e {
-        ConnectError::Refused(r) => format!("connection refused by peer: {}", r.code),
+        ConnectError::Refused(r) | ConnectError::Rejected(r) => {
+            format!("connection refused by peer: {}", r.code)
+        }
         ConnectError::Protocol(_) => "protocol error during handshake".to_owned(),
         other => other.to_string(),
     }

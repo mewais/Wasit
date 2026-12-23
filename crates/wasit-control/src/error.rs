@@ -19,6 +19,10 @@ pub enum ConnectError {
     /// The peer (or a bridge in front of it) said goodbye instead of hello.
     #[error("connection refused by peer: {0}")]
     Refused(RpcError),
+    /// The server rejected this connection during admission (server-side view of a refused
+    /// handshake). Carries the `RpcError` sent to the peer.
+    #[error("connection rejected: {0}")]
+    Rejected(RpcError),
     #[error("handshake timed out")]
     HandshakeTimeout,
     /// The peer went away before the handshake completed: its end of the stream was found

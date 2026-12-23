@@ -214,6 +214,11 @@ pub mod codes {
     pub const LINK_REFUSED: &str = "link_refused";
 }
 
+/// The peer must update its software before it can connect; not retryable.
+pub const UPDATE_REQUIRED: &str = "update_required";
+/// The daemon is restarting; retryable.
+pub const RESTARTING: &str = "restarting";
+
 /// Error carried in a `Response`, a `Goodbye` or a `SubscriptionClosed{Error}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -266,6 +271,7 @@ impl RpcError {
                 | codes::SHUTTING_DOWN
                 | codes::HOST_UNREACHABLE
                 | codes::NOT_CONNECTED
+                | RESTARTING
         )
     }
 }
