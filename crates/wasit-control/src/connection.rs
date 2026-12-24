@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncWriteExt, WriteHalf};
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, RwLock, Semaphore};
 use tokio::time::{timeout, timeout_at, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -242,6 +242,12 @@ pub(crate) struct Inner {
     subs: Mutex<HashMap<SubId, SubSlot>>,
     served: Mutex<HashMap<SubId, Served>>,
     cancel: CancellationToken,
+    /// Child of `cancel` that every subscription pump is bound to. A goodbye cancels it alone,
+    /// so the pumps stop without the connection closing under their queued close frames.
+    stop_pumps: CancellationToken,
+    /// Read-held by each subscription pump while it may still queue frames; a goodbye takes
+    /// the write side, so it is queued only after every pump has queued its close frame.
+    pumps: RwLock<()>,
     close: watch::Sender<Option<ConnClose>>,
     /// Set once the writer has written everything queued before the close and shut down.
     writer_done: watch::Sender<bool>,
@@ -566,6 +572,7 @@ impl Connection {
         };
         let (tx, _rx) = mpsc::channel(cfg.outbound_queue.max(1));
         let (close_tx, _) = watch::channel(None);
+        let cancel = CancellationToken::new();
         Inner {
             id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
             local_hello: hello,
@@ -577,7 +584,9 @@ impl Connection {
             pending: Mutex::new(HashMap::new()),
             subs: Mutex::new(HashMap::new()),
             served: Mutex::new(HashMap::new()),
-            cancel: CancellationToken::new(),
+            stop_pumps: cancel.child_token(),
+            pumps: RwLock::new(()),
+            cancel,
             close: close_tx,
             writer_done: watch::channel(false).0,
             service,
@@ -641,12 +650,22 @@ impl Connection {
     }
 
     /// Send a goodbye carrying `reason`, then close.
+    ///
+    /// The goodbye is queued after the close frame of every subscription that has already
+    /// ended, so the peer sees a stream's end before the goodbye. That waits for those pumps,
+    /// so the goodbye and the close happen on a spawned task when there is a runtime.
     pub fn goodbye(&self, reason: RpcError) {
-        if let Ok(b) = encode(&Frame::Goodbye { reason }, self.inner.cfg.max_frame) {
-            // If the queue is full the peer will see EOF instead of the goodbye.
-            let _ = self.inner.out.try_send(b);
+        let Ok(bytes) = encode(&Frame::Goodbye { reason }, self.inner.cfg.max_frame) else {
+            self.inner.close(ConnClose::Local);
+            return;
+        };
+        let inner = self.inner.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(async move { inner.send_goodbye(bytes).await });
+            }
+            Err(_) => inner.send_goodbye_now(bytes),
         }
-        self.inner.close(ConnClose::Local);
     }
 
     /// Send a request and wait (bounded by `opts.deadline`) for its response.
@@ -845,6 +864,21 @@ impl Inner {
         for s in served.values() {
             s.token.cancel();
         }
+    }
+
+    /// Stop the subscription pumps, wait for those that may still queue a close frame, then queue
+    /// the goodbye and close.
+    async fn send_goodbye(self: Arc<Self>, bytes: Vec<u8>) {
+        self.stop_pumps.cancel();
+        let _ordered = self.pumps.write().await;
+        self.send_goodbye_now(bytes);
+    }
+
+    /// Queue the goodbye (if there is room; otherwise the peer sees EOF) and close.
+    fn send_goodbye_now(&self, bytes: Vec<u8>) {
+        // If the queue is full the peer will see EOF instead of the goodbye.
+        let _ = self.out.try_send(bytes);
+        self.close(ConnClose::Local);
     }
 
     /// Enqueue a control frame without waiting. If the queue is full, a task waits (bounded by
@@ -1203,8 +1237,12 @@ impl Inner {
         topic: &str,
         host: Option<&HostId>,
     ) {
+        // Held until the close frame (if any) is queued, so a goodbye cannot overtake it. Taken
+        // before registering: a goodbye that has begun is then waited for, and this pump sees
+        // the stop and does not start.
+        let _ordered = self.pumps.read().await;
         let sub = SubId(self.next_sub.fetch_add(1, Ordering::Relaxed));
-        let token = self.cancel.child_token();
+        let token = self.stop_pumps.child_token();
         let credit = (window > 0).then(|| Arc::new(Semaphore::new(window as usize)));
         lock(&self.served).insert(
             sub,
@@ -1227,13 +1265,15 @@ impl Inner {
         }
         let reason = loop {
             let item = tokio::select! {
+                // A stream that has already ended reports it even when a goodbye has begun:
+                // its close frame must still be queued ahead of that goodbye.
                 biased;
+                item = stream.next() => item,
                 _ = token.cancelled() => {
                     // Unsubscribed by the peer, or connection closing: no close frame.
                     lock(&self.served).remove(&sub);
                     return;
                 }
-                item = stream.next() => item,
             };
             match item {
                 None | Some(Err(CloseReason::Ended)) => break CloseReason::Ended,
@@ -1285,13 +1325,29 @@ impl Inner {
         // record per event would be a record per frame). Before the stream is dropped: whoever
         // sees the stream gone finds the record.
         diag::sub_closed(topic, host, &reason);
-        drop(stream);
-        lock(&self.served).remove(&sub);
-        if let Ok(b) = encode(
+        let ended = matches!(reason, CloseReason::Ended);
+        let close = encode(
             &Frame::SubscriptionClosed { sub, reason },
             self.cfg.max_frame,
-        ) {
-            self.send_bounded(b).await;
+        )
+        .ok();
+        if ended {
+            // A stream that ended normally is reported before its resources are released, so
+            // the peer never sees the end after a goodbye (the goodbye waits on this pump).
+            self.send_close_frame(close).await;
+            drop(stream);
+        } else {
+            // A lagged or failed stream is released at once: its close frame may have to wait
+            // for room in a queue the peer has stopped reading.
+            drop(stream);
+            self.send_close_frame(close).await;
+        }
+        lock(&self.served).remove(&sub);
+    }
+
+    async fn send_close_frame(&self, close: Option<Vec<u8>>) {
+        if let Some(bytes) = close {
+            self.send_bounded(bytes).await;
         }
     }
 }
