@@ -484,6 +484,12 @@ One protocol for GUI↔daemon, daemon↔daemon and (later) phone↔daemon.
   named pipe (local), child-process stdio (SSH).
 - `Hello {protocol, build, host_id, capabilities}` both ways first; incompatible major ⇒ typed
   refusal the UI can explain ("helper on host X is older; updating").
+- Admission (`wasit-control` `Admission`, `ControlServer::with_admission`; used by the Wasl
+  daemon): a server with a policy reads the client's hello first, runs `admit`, and only then
+  sends its own. A refusal is a `Goodbye` with the reason in place of the server's hello:
+  `UPDATE_REQUIRED` (not retryable: the client must be updated) or `RESTARTING` (retryable). A
+  server without a policy keeps the write-first exchange, so clients that send their hello
+  without waiting still interoperate. In-process peers never consult admission.
 - `Request {id, method, params}` → `Response {id, result | error{code,message}}`; long-running
   work replies immediately with an operation id and finishes with an event. A request may carry
   a `trace` (`TraceId`, `[A-Za-z0-9_-]{8,40}`): the id of the user intent it serves, chosen by
@@ -498,6 +504,13 @@ One protocol for GUI↔daemon, daemon↔daemon and (later) phone↔daemon.
   `Lagged` close and simply resubscribes from its cursor. No unbounded buffers.
 - Single-instance: the daemon holds an exclusive lock file next to its socket (both in the
   machine-local runtime directory, §4.2); a second instance on the same machine exits.
+- Lifecycle (`wasit_control::lifecycle`), the contract every local daemon follows: `serve`
+  takes a starting lock on its endpoint, then binds it under the instance lock; another holder
+  ⇒ exit `EXIT_ANOTHER_INSTANCE` with nothing on stdout. Once it accepts connections it writes
+  one `Readiness` JSON line on stdout and drops the starting lock. Starters use
+  `start_detached` (stderr appended to a capped log; no deadline, dropping it cancels),
+  `open_log`, and `stop_daemon` (asks for exit, waits for the instance lock to be free).
+  `wasit-hostd` and the Wasl daemon both use it.
 - `Hello.machine` carries the sender's machine key, so a hub tells hosts apart even when two
   aliases (or two machines' shared home) would otherwise look alike.
 - A link whose far bridge keeps answering `bridge_unavailable` (it ran, but could not start or
@@ -506,10 +519,18 @@ One protocol for GUI↔daemon, daemon↔daemon and (later) phone↔daemon.
 
 ### 4.1 Topology
 
-- Every machine that hosts sessions runs `marsad-agent serve` (started on demand, detached).
-- The GUI talks only to its **local** daemon. The local daemon is the **hub**: for each remote
-  host it keeps one long-lived `ssh <host> marsad-agent bridge` child whose stdio carries the
-  control protocol to that host's daemon. Requests carry a `host_id`; the hub routes.
+- Every machine that hosts sessions runs one machine daemon, started on demand (detached): the
+  `wasl-daemon` core of Wasl with the product's parts. `wasl serve` has no parts;
+  `marsad-agent serve` has `marsad.host` on every machine and `marsad.hub` (`--hub`) on the GUI
+  machine. Never two daemons per machine. No daemon belongs to a hub: the hub is a part of the
+  GUI machine's daemon, and its links to remote hosts are not daemons (Wasl ARCHITECTURE,
+  "Daemon").
+- The GUI talks only to its **local** daemon. The local daemon's hub part is the **hub**: for
+  each remote host it keeps one long-lived `ssh <host> marsad-agent bridge` child whose stdio
+  carries the control protocol to that host's daemon. Requests carry a `host_id`; the hub routes.
+  *Current behaviour, not yet replaced: node-to-node messages still travel over these links
+  (the hub relays them). Direct node-to-node links replace the relay in a later block; this
+  subsection is updated with them.*
 - `LinkSupervisor` per remote host: explicit state machine
   (`Connecting → Provisioning → Connected → Reconnecting{attempt, next_at} | AuthNeeded |
   Failed{reason}`), exponential backoff, state published as events. ssh runs with
@@ -544,36 +565,54 @@ One protocol for GUI↔daemon, daemon↔daemon and (later) phone↔daemon.
 
 ### 4.2 On-disk layout (per machine)
 
-A home directory may be shared by several machines (NFS and similar). Marsad's layout
-(`marsad_proto::layout`, identity and runtime dir from `wasit_runtime::machine`):
+A home directory may be shared by several machines (NFS and similar). The layout is Wasl's
+(`wasl_daemon::layout`, identity and runtime dir from `wasit_runtime::machine`) and every daemon
+built on `wasl-daemon` uses it. A product's other files keep the product's own root (the helper
+cache is Marsad's).
 
 ```text
-~/.marsad/bin/<os>-<arch>/marsad-agent     helper cache, shared (install: unique temp + rename)
-~/.marsad/machines/<key>/                  durable data of ONE machine
+~/.marsad/bin/<os>-<arch>/marsad-agent     Marsad's helper cache, shared (install: unique temp + rename)
+~/.wasl/machines/<key>/                    durable data of ONE machine (Windows %LOCALAPPDATA%\Wasl)
     sessions/<id>/{session.json, journal.ndjson, blobs/, attachments/, shim.log, generated}
-    wasl/  store/  marsad-agent.log
+    wasl/                                  Wasl node journal and audit trail
+    parts/<part>/                          a part's own data (Marsad's hub: parts/marsad.hub/store/)
+    diag/                                  daemon.ndjson, aux.ndjson (directory 0700, files 0600)
+    daemon.log                             the daemon's raw stderr (never a record)
 <run>/ = <runtime base>/<8 hex of the data root>/   machine-local, 0700, owner-checked
-    marsad.sock, marsad.sock.lock                    daemon endpoint + single-instance lock
-    sessions/<id>/{ctl.sock, shim.lock}              each shim's endpoint + liveness lock
+    daemon.sock, daemon.sock.lock          daemon endpoint + single-instance lock
+    peer.sock                              reserved for direct peer links (not bound yet)
+    sessions/<id>/{ctl.sock, shim.lock}    each shim's endpoint + liveness lock
+    ssh/                                   shared ssh connections
 ```
 
 - `<key>`: SHA-256 of the OS machine id (Linux `/etc/machine-id`, macOS `IOPlatformUUID`,
-  Windows `MachineGuid`; else the host name), 16 hex. Override `MARSAD_MACHINE_KEY`.
-- Runtime base (override `MARSAD_RUNTIME_DIR`), from machine facts only (never the calling
+  Windows `MachineGuid`; else the host name), 16 hex. On Linux the host name is mixed in, so
+  cloned login nodes that share a machine id split (`machine::resolve_key`); an existing key is
+  kept. Overrides: `WASL_MACHINE_KEY` (`wasit-hostd`: `WASIT_MACHINE_KEY`) and the host name
+  `WASL_NODE_HOSTNAME` (`wasit-hostd`: `WASIT_NODE_HOSTNAME`).
+- Runtime base (override `WASL_RUNTIME_DIR`), from machine facts only (never the calling
   session's environment, so a desktop-started daemon and an ssh bridge agree): Linux
-  `/run/user/<uid>/marsad` only when the user has systemd lingering — `/run/user/<uid>` is removed when the last login ends (e.g. the
+  `/run/user/<uid>/wasl` only when the user has systemd lingering — `/run/user/<uid>` is removed when the last login ends (e.g. the
   ssh session that started a detached daemon), which would delete the sockets of daemons and
-  shims that keep running — else `/tmp/marsad-<uid>`; macOS `<getconf DARWIN_USER_TEMP_DIR>/marsad`; Windows
-  `%LOCALAPPDATA%\Marsad\run` (pipes are machine-wide names derived from these paths). Refused
+  shims that keep running — else `/tmp/wasl-<uid>`; macOS `<getconf DARWIN_USER_TEMP_DIR>/wasl`; Windows
+  `%LOCALAPPDATA%\Wasl\run` (pipes are machine-wide names derived from these paths). Refused
   unless a real directory owned by the user with no group/other access. Shims hold a shared
   `flock` on their runtime directory (systemd-tmpfiles skips locked directories when aging).
 - After a daemon restart, sessions are re-found by scanning `machines/<key>/sessions/` and
   probing each `<run>/sessions/<id>/shim.lock`; after a reboot the runtime directory is gone,
   every shim is dead, and the journals replay as finished/lost sessions.
-- Migration from the flat layout of earlier builds (`~/.marsad/{sessions,wasl,store,marsad.sock}`):
-  see `marsad-agent/src/migrate.rs` — the machine running the old daemon (its socket answers
-  locally) or, with no daemon, the first new daemon claims finished and locally-live sessions by
-  rename; a foreign live daemon's layout is left alone; stale socket/lock files never block.
+- Migration from the builds before this layout (Marsad's `~/.marsad`; only for the default root,
+  and only where that install exists): on its first start a daemon moves
+  `~/.marsad/machines/<key>` into `~/.wasl/machines/<key>` when the machine has no data there yet
+  and no legacy shim is alive (`wasl-daemon/src/data_move.rs`). Otherwise it stays on the legacy
+  data and runtime directories for that run and tries again at the next start. The flat layout
+  of those builds (`~/.marsad/{sessions,wasl,store,marsad.sock}`) is adopted by renames
+  (`wasl-daemon/src/adopt.rs`): a foreign live daemon's layout is left alone, and stale socket or
+  lock files are removed only once nothing is left to protect. While a legacy daemon holds its
+  lock, the new daemon serves the legacy endpoint (`marsad.sock`) as an alias, so old clients
+  still reach it.
+- `wasit-hostd` (Wasit's own minimal daemon, for tests and by hand) keeps the flat layout of its
+  `--data <dir>`: `<dir>/hostd.sock`, with `<socket>.lock` and `<socket>.starting` next to it.
 
 ## 5. Orchestration (Wasl on Wasit)
 
