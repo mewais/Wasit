@@ -20,6 +20,7 @@ pub mod lifecycle;
 pub mod mux;
 pub mod server;
 pub mod service;
+pub mod ssh;
 pub mod supervised;
 pub mod transport;
 pub mod uplink;

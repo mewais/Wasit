@@ -17,12 +17,16 @@ pub const STEP_STARTING_DAEMON: &str = "starting the host daemon";
 pub struct BridgeOptions {
     /// After stdin ends, how long the daemon may keep writing before the bridge exits.
     pub drain_timeout: Duration,
+    /// Bytes written (and flushed) to the endpoint right after connecting, before `ready` is
+    /// reported on stdout: lets the daemon route the stream (e.g. a peer-link `peer_open` line).
+    pub preamble: Option<Vec<u8>>,
 }
 
 impl Default for BridgeOptions {
     fn default() -> Self {
         BridgeOptions {
             drain_timeout: Duration::from_secs(5),
+            preamble: None,
         }
     }
 }
@@ -80,7 +84,7 @@ where
         }
         Err(e) => Err(e.to_string()),
     };
-    let socket = match connected {
+    let mut socket = match connected {
         Ok(s) => s,
         Err(message) => {
             let message = format!("bridge cannot reach the daemon at {endpoint:?}: {message}");
@@ -91,6 +95,10 @@ where
             return Err(BridgeError::Unavailable(message));
         }
     };
+    if let Some(preamble) = &opts.preamble {
+        socket.write_all(preamble).await?;
+        socket.flush().await?;
+    }
     let ready =
         encode(&Frame::Ready, DEFAULT_MAX_FRAME).map_err(|e| io::Error::other(e.to_string()))?;
     stdout.write_all(&ready).await?;

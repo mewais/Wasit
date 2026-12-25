@@ -228,6 +228,8 @@ pub mod codes {
     pub const NOT_CONNECTED: &str = "not_connected";
     /// A remote daemon's request over its link that the hub's link policy does not allow.
     pub const LINK_REFUSED: &str = "link_refused";
+    /// The endpoint reached is not the host that was dialled; not retryable on that route.
+    pub const WRONG_HOST: &str = "wrong_host";
 }
 
 /// The peer must update its software before it can connect; not retryable.

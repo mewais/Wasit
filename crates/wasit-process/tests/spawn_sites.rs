@@ -7,7 +7,12 @@ fn no_process_is_created_outside_wasit_process() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let found = wasit_process::scan::raw_spawns(
         &root,
-        &["wasit-process/src/lib.rs", "wasit-process/src/scan.rs"],
+        &[
+            "wasit-process/src/lib.rs",
+            "wasit-process/src/scan.rs",
+            // Test infrastructure (publish = false) that legitimately starts sshd/ssh-keygen for dev tests.
+            "wasit-testkit/src/sshd.rs",
+        ],
     );
     assert!(
         found.is_empty(),

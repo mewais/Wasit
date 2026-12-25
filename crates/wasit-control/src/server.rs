@@ -126,10 +126,29 @@ impl ControlServer {
     /// Serve one already-connected stream (handshake + run). The handle resolves when the
     /// connection has closed.
     pub fn serve_connection(&self, io: BoxDuplex) -> JoinHandle<Result<ConnClose, ConnectError>> {
+        self.spawn_connection(io, None)
+    }
+
+    /// Like [`ControlServer::serve_connection`], but `admission` replaces the server's own
+    /// policy for this connection only (e.g. a peer link admitted only for the dialling host).
+    /// A refusal is sent as `Goodbye{reason}` in place of the server's hello.
+    pub fn serve_connection_with(
+        &self,
+        io: BoxDuplex,
+        admission: Arc<dyn Admission>,
+    ) -> JoinHandle<Result<ConnClose, ConnectError>> {
+        self.spawn_connection(io, Some(admission))
+    }
+
+    fn spawn_connection(
+        &self,
+        io: BoxDuplex,
+        admission: Option<Arc<dyn Admission>>,
+    ) -> JoinHandle<Result<ConnClose, ConnectError>> {
         let inner = self.inner.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.inner.tracker.spawn(async move {
-            let res = run_connection(inner, io).await;
+            let res = run_connection(inner, io, admission).await;
             // The caller may not be interested in the outcome.
             let _ = tx.send(res);
         });
@@ -188,13 +207,18 @@ async fn wait_tracker_idle(tracker: &TaskTracker) {
     tracker.wait().await;
 }
 
-async fn run_connection(inner: Arc<ServerInner>, io: BoxDuplex) -> Result<ConnClose, ConnectError> {
-    // In-process peers bypass admission; with an admission policy the peer's hello is read first
-    // (see `Connection::accept`), otherwise the symmetric write-first handshake is kept.
-    let admission = if inner.in_process {
-        None
-    } else {
-        inner.admission.clone()
+async fn run_connection(
+    inner: Arc<ServerInner>,
+    io: BoxDuplex,
+    override_admission: Option<Arc<dyn Admission>>,
+) -> Result<ConnClose, ConnectError> {
+    // An explicit per-connection admission always applies. Otherwise in-process peers bypass
+    // admission; with an admission policy the peer's hello is read first (see
+    // `Connection::accept`), otherwise the symmetric write-first handshake is kept.
+    let admission = match override_admission {
+        Some(a) => Some(a),
+        None if inner.in_process => None,
+        None => inner.admission.clone(),
     };
     let (hello, service, cfg) = (
         inner.hello.clone(),

@@ -791,6 +791,14 @@ async fn run(
                             problem: None,
                         })
                     }
+                    // Reaching a different host than the one dialled will not fix itself by
+                    // retrying the same route.
+                    ConnectError::Refused(r) if r.code == crate::wire::codes::WRONG_HOST => {
+                        Next::Park(LinkState::Failed {
+                            reason: r.message.clone(),
+                            problem: None,
+                        })
+                    }
                     ConnectError::Incompatible { ours, theirs } => Next::Provision {
                         reason: ProvisionReason::Incompatible {
                             ours: *ours,
