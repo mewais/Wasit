@@ -1,0 +1,13 @@
+[package]
+name = "wasit-testkit"
+version = "0.2.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Dev-only test harness: a real sshd on localhost with configurable login environment, PATH programs and authorized keys. Never a runtime dependency."
+
+[lib]
+name = "wasit_testkit"
+path = "src/lib.rs"
+
+[dependencies]
