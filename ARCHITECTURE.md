@@ -562,6 +562,25 @@ One protocol for GUI↔daemon, daemon↔daemon and (later) phone↔daemon.
   (`Attempt::reached`, and `CommandSpec::traced(link, &attempt)` for the transport): when the
   connect bound runs out and the connector's future is dropped, the link state carries that
   step and the transport's stderr tail so far.
+- **Identity.** A daemon's host id is its own: chosen on its first start and kept in its
+  `node.json` (Wasl ARCHITECTURE "Daemon"); a hub never imposes one. A product may know a host by
+  its own **alias** (the hub's link id) and learns the daemon's id from the link's
+  `Hello.host_id`. A client installation has a **client id** (`ClientId`, created once with
+  `client_id::load_or_create`) carried in its `Hello` (`with_client`). A server sees it as
+  `CallContext.client`; a router forwards the caller's (`RequestOpts.client` /
+  `SubscribeOpts.client`), and the next hop trusts a frame's client only on a connection whose
+  hello names one (`ConnConfig::trust_frame_client`). A daemon's own requests carry none.
+- **Host-id routing.** `Hub::route` and `Uplink::via_hub` resolve a target host by the exact link
+  id, else by the unique live link whose remote `Hello.host_id` is that host; two live links
+  reporting it are ambiguous (`host_unknown` naming both). The forwarded `host` stays the
+  caller's value, so peers that only know daemon host ids (Wasl agents) and products that know
+  aliases reach the same daemon through one router.
+- **Idempotence.** `session.command` may carry a `command_id`: the session applies each
+  `(client, command_id)` once and answers a repeat with the first outcome (`replayed: true`), so
+  a client that lost a reply resends with the same id. Outcomes include `already_answered` (a
+  gate answered before, by anyone) and `already` (nothing to do: an interrupt with no turn, a
+  stop of a stopped session); interrupt, stop, continue (`already`), rename and delete are safe
+  to repeat. These are successes, not errors.
 
 ### 4.2 On-disk layout (per machine)
 
