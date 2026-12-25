@@ -154,6 +154,45 @@ async fn wrong_host_refusal_parks_failed_and_never_retries() {
     sup.stop().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn hop_failed_refusal_parks_failed_and_never_retries() {
+    let (opts, mut rx) = tapped_opts(SupervisedConfig::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let sup = Supervised::spawn(
+        connector(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err(ConnectError::Refused(RpcError::new(
+                    codes::HOP_FAILED,
+                    "refused by peer",
+                )))
+            }
+        }),
+        opts,
+    );
+
+    let failed = loop {
+        let state = rx.recv().await.expect("state channel closed");
+        if matches!(state, LinkState::Failed { .. }) {
+            break state;
+        }
+    };
+    let LinkState::Failed { reason, problem } = failed else {
+        unreachable!();
+    };
+    assert_eq!(reason, "refused by peer");
+    assert!(problem.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(rx.try_recv().is_err());
+
+    sup.stop().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn bridge_preamble_is_written_before_any_payload() {

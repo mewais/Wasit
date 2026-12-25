@@ -230,6 +230,12 @@ pub mod codes {
     pub const LINK_REFUSED: &str = "link_refused";
     /// The endpoint reached is not the host that was dialled; not retryable on that route.
     pub const WRONG_HOST: &str = "wrong_host";
+    /// A cluster node reached on the way to the dialled host could not open its own hop to that
+    /// host without a prompt; retrying the same route will not change that.
+    pub const HOP_FAILED: &str = "hop_failed";
+    /// The login reached runs only the peer bridge (a restricted key's forced command) and the
+    /// command asked for was something else.
+    pub const NOT_BRIDGE: &str = "not_bridge";
 }
 
 /// The peer must update its software before it can connect; not retryable.

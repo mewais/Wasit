@@ -27,19 +27,26 @@ pub struct Sshd {
     /// The sshd's own directory: its config, keys, `authorized_keys`, `bin` and `run`.
     pub dir: PathBuf,
     pub port: u16,
+    /// The second listening port, when [`SshdBuilder::second_port`] asked for one: the
+    /// `Match LocalPort` lines given there do not apply to it.
+    pub port2: Option<u16>,
     /// The local user the harness logs in as.
     pub user: String,
     /// The key the authorized keys admit for the harness login.
     pub key: PathBuf,
     /// A key that no authorized keys line admits.
     pub wrong_key: PathBuf,
-    /// The known_hosts file that trusts this sshd's host key (and only it).
+    /// The known_hosts file that trusts this sshd's host key (and only it), on each of its ports.
     pub known_hosts: PathBuf,
     /// The `HOME` of the harness login.
     pub remote_home: PathBuf,
     /// The authorized_keys options the harness key's line starts with (the login environment as
     /// `environment="NAME=value"` options, comma-separated), or empty.
     login_options: String,
+    /// The authorized_keys file sshd reads (`AuthorizedKeysFile`).
+    authorized_keys: PathBuf,
+    /// The host key's private half (its public half is next to it with `.pub`).
+    host_key: PathBuf,
     sshd_bin: PathBuf,
     /// The listener; `None` while [`Sshd::stop`] has it down.
     child: Option<Child>,
@@ -54,6 +61,9 @@ pub struct SshdBuilder {
     home: Option<PathBuf>,
     login_defaults: bool,
     login_env: Vec<(String, String)>,
+    server_env: Vec<(String, String)>,
+    authorized_keys: Option<PathBuf>,
+    second_port: Option<String>,
 }
 
 impl Sshd {
@@ -67,6 +77,9 @@ impl Sshd {
             home: None,
             login_defaults: true,
             login_env: Vec::new(),
+            server_env: Vec::new(),
+            authorized_keys: None,
+            second_port: None,
         }
     }
 
@@ -79,6 +92,17 @@ impl Sshd {
     /// environment's runtime directory): inside this sshd's own directory.
     pub fn runtime_dir(&self) -> PathBuf {
         self.dir.join("run")
+    }
+
+    /// The public half of this sshd's host key (`<type> <base64> <comment>`).
+    pub fn host_key_pub(&self) -> PathBuf {
+        self.host_key.with_extension("pub")
+    }
+
+    /// The authorized_keys file this sshd reads: `<dir>/authorized_keys` unless
+    /// [`SshdBuilder::authorized_keys`] named another.
+    pub fn authorized_keys_path(&self) -> PathBuf {
+        self.authorized_keys.clone()
     }
 
     /// The authorized_keys options of the harness key's line (see the field of that name).
@@ -132,6 +156,9 @@ impl Sshd {
         assert!(self.child.is_none(), "sshd is running");
         self.child = Some(spawn(&self.sshd_bin, &self.dir));
         await_listening(self.port, &self.dir);
+        if let Some(p2) = self.port2 {
+            await_listening(p2, &self.dir);
+        }
     }
 
     /// A `ssh` command to this sshd as the harness login, authenticating with `key`: its port,
@@ -170,10 +197,10 @@ impl Sshd {
         } else {
             format!("{options} {pubkey}")
         };
-        let path = self.dir.join("authorized_keys");
-        let mut lines = std::fs::read_to_string(&path).unwrap();
+        let path = &self.authorized_keys;
+        let mut lines = std::fs::read_to_string(path).unwrap();
         lines.push_str(&line);
-        std::fs::write(&path, lines).unwrap();
+        std::fs::write(path, lines).unwrap();
         key
     }
 
@@ -222,6 +249,30 @@ impl SshdBuilder {
     /// [`SshdBuilder::login_env`] adds.
     pub fn without_login_defaults(mut self) -> Self {
         self.login_defaults = false;
+        self
+    }
+
+    /// Sets `name` to `value` in every session's environment from sshd's side (`SetEnv`, which
+    /// needs OpenSSH 7.8 or later): unlike [`SshdBuilder::login_env`] it does not ride on a key's
+    /// authorized_keys line, so it also reaches logins by keys added by others (a forced
+    /// command's key, for one). Values must not contain `"`.
+    pub fn server_env(mut self, name: &str, value: &str) -> Self {
+        self.server_env.push((name.into(), value.into()));
+        self
+    }
+
+    /// The authorized_keys file sshd reads, instead of `<dir>/authorized_keys`. Several sshds
+    /// may share one: each adds its harness key's line to what the file already holds.
+    pub fn authorized_keys(mut self, path: &Path) -> Self {
+        self.authorized_keys = Some(path.to_path_buf());
+        self
+    }
+
+    /// Listens on a second port too ([`Sshd::port2`]) and applies `lines` (sshd_config lines)
+    /// only to connections on the first port, in a `Match LocalPort` block: the same host then
+    /// offers two different policies, e.g. one port that refuses a key the other accepts.
+    pub fn second_port(mut self, lines: &str) -> Self {
+        self.second_port = Some(lines.into());
         self
     }
 
@@ -283,39 +334,74 @@ impl SshdBuilder {
         } else {
             format!("{login_options} {pubkey}")
         };
-        std::fs::write(dir.join("authorized_keys"), line).unwrap();
-
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
+        let authorized_keys = match &self.authorized_keys {
+            // A shared file keeps what other sshds put there.
+            Some(shared) => {
+                let mut lines = std::fs::read_to_string(shared).unwrap_or_default();
+                if !lines.is_empty() && !lines.ends_with('\n') {
+                    lines.push('\n');
+                }
+                lines.push_str(&line);
+                std::fs::write(shared, lines).unwrap();
+                shared.clone()
+            }
+            None => {
+                let own = dir.join("authorized_keys");
+                std::fs::write(&own, line).unwrap();
+                own
+            }
         };
-        std::fs::write(
-            dir.join("sshd_config"),
-            format!(
-                "{}\nPort {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\n\
-                 PermitUserEnvironment yes\nStrictModes no\nPasswordAuthentication no\n\
-                 KbdInteractiveAuthentication no\nUsePAM no\nPidFile {}\nLogLevel ERROR\n",
-                self.sshd_config,
-                hostkey.display(),
-                dir.join("authorized_keys").display(),
-                dir.join("sshd.pid").display()
-            ),
-        )
-        .unwrap();
+
+        let port = free_port();
+        // Both ports are chosen before either is bound by sshd, so they differ.
+        let port2 = self.second_port.as_ref().map(|_| loop {
+            let p = free_port();
+            if p != port {
+                break p;
+            }
+        });
+        let mut config = format!("{}\nPort {port}\n", self.sshd_config);
+        if let Some(p2) = port2 {
+            config.push_str(&format!("Port {p2}\n"));
+        }
+        if !self.server_env.is_empty() {
+            // sshd keeps only the first `SetEnv` line, so every variable goes on one.
+            let vars = self
+                .server_env
+                .iter()
+                .map(|(n, v)| format!("\"{n}={v}\""))
+                .collect::<Vec<_>>()
+                .join(" ");
+            config.push_str(&format!("SetEnv {vars}\n"));
+        }
+        config.push_str(&format!(
+            "ListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\n\
+             PermitUserEnvironment yes\nStrictModes no\nPasswordAuthentication no\n\
+             KbdInteractiveAuthentication no\nUsePAM no\nPidFile {}\nLogLevel ERROR\n",
+            hostkey.display(),
+            authorized_keys.display(),
+            dir.join("sshd.pid").display()
+        ));
+        // A `Match` block runs to the end of the file, so it comes last.
+        if let Some(lines) = &self.second_port {
+            config.push_str(&format!("Match LocalPort {port}\n{lines}\n"));
+        }
+        std::fs::write(dir.join("sshd_config"), config).unwrap();
         let child = spawn(&sshd, &dir);
         let hostpub = std::fs::read_to_string(hostkey.with_extension("pub")).unwrap();
         let mut parts = hostpub.split_whitespace();
         let known_hosts = dir.join("known_hosts");
-        std::fs::write(
-            &known_hosts,
-            format!(
-                "[127.0.0.1]:{port} {} {}\n",
-                parts.next().unwrap(),
-                parts.next().unwrap()
-            ),
-        )
-        .unwrap();
+        let (kind, b64) = (parts.next().unwrap(), parts.next().unwrap());
+        // Both ports serve the same host key, so the file trusts it on each.
+        let known = std::iter::once(port)
+            .chain(port2)
+            .map(|p| format!("[127.0.0.1]:{p} {kind} {b64}\n"))
+            .collect::<String>();
+        std::fs::write(&known_hosts, known).unwrap();
         await_listening(port, &dir);
+        if let Some(p2) = port2 {
+            await_listening(p2, &dir);
+        }
         let user = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
             .unwrap()
             .trim()
@@ -323,12 +409,15 @@ impl SshdBuilder {
         Sshd {
             dir,
             port,
+            port2,
             user,
             key,
             wrong_key: wrong,
             known_hosts,
             remote_home,
             login_options,
+            authorized_keys,
+            host_key: hostkey,
             sshd_bin: sshd,
             child: Some(child),
         }
@@ -339,6 +428,11 @@ impl Drop for Sshd {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
 }
 
 fn keygen(path: &Path, passphrase: &str) {
