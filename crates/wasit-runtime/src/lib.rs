@@ -55,6 +55,7 @@ pub mod stats;
 mod store;
 mod stream;
 mod subscribe;
+mod tombstones;
 pub mod trail;
 mod usage_ledger;
 pub mod wire;

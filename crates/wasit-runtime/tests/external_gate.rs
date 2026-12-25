@@ -92,9 +92,9 @@ async fn external_gate_survives_restart(driver: &str) {
     .await;
     assert!(seen.last().unwrap().cursor > raised_at);
     wait_phase(&mgr, &id, "idle").await;
-    // Answering again: no longer pending, so the protocol rejects it.
-    assert!(mgr
-        .command(
+    // Answering again: no longer pending, and answered already, so nothing is delivered.
+    assert_eq!(
+        mgr.command(
             &id,
             Command::AnswerGate {
                 request_id: "h-1".into(),
@@ -102,7 +102,9 @@ async fn external_gate_survives_restart(driver: &str) {
             },
         )
         .await
-        .is_err());
+        .unwrap(),
+        wasit_runtime::wire::CommandOutcome::AlreadyAnswered
+    );
 
     // Raise + take down: `gate_resolved` carries the resolver's reason code and detail, and a
     // late answer is refused with a typed error.

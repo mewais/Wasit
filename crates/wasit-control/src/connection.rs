@@ -29,8 +29,8 @@ use crate::server::Admission;
 use crate::service::{CallContext, EventStream, Service};
 use crate::transport::BoxDuplex;
 use crate::wire::{
-    codes, decode, encode, CloseReason, Cursor, Frame, FrameError, FrameReader, Hello, HostId,
-    RpcError, SubId, TraceId, DEFAULT_MAX_FRAME,
+    codes, decode, encode, ClientId, CloseReason, Cursor, Frame, FrameError, FrameReader, Hello,
+    HostId, RpcError, SubId, TraceId, DEFAULT_MAX_FRAME,
 };
 
 /// Tunables of one connection. Every wait has a bound.
@@ -56,6 +56,11 @@ pub struct ConnConfig {
     pub max_concurrent_requests: usize,
     /// Deadline used by convenience calls that take none.
     pub default_deadline: Duration,
+    /// Whether the `client` stamped on a peer's frames is believed (default `true`). Even
+    /// then it is believed only from a peer whose hello names a client id: a client stamps
+    /// nothing, so only a router that announces itself may speak for others. A server reachable
+    /// by untrusted peers that could forge a router's hello sets this to `false`.
+    pub trust_frame_client: bool,
 }
 
 impl Default for ConnConfig {
@@ -71,6 +76,7 @@ impl Default for ConnConfig {
             lag_timeout: Duration::from_secs(2),
             max_concurrent_requests: 256,
             default_deadline: Duration::from_secs(30),
+            trust_frame_client: true,
         }
     }
 }
@@ -107,6 +113,9 @@ pub struct RequestOpts {
     pub deadline: Option<Duration>,
     /// The user intent the request serves; recorded by every hop that serves it.
     pub trace: Option<TraceId>,
+    /// The client this request is made for (set by a router forwarding a request; `None`
+    /// otherwise — a client's own identity travels in its hello).
+    pub client: Option<ClientId>,
 }
 
 impl RequestOpts {
@@ -116,6 +125,7 @@ impl RequestOpts {
             hops: 0,
             deadline: Some(deadline),
             trace: None,
+            client: None,
         }
     }
 
@@ -128,6 +138,7 @@ impl RequestOpts {
             hops: 0,
             deadline: None,
             trace: None,
+            client: None,
         }
     }
 
@@ -141,6 +152,12 @@ impl RequestOpts {
         self.trace = trace;
         self
     }
+
+    /// Stamp the request with `client` (see [`RequestOpts::client`]).
+    pub fn client(mut self, client: impl Into<Option<ClientId>>) -> Self {
+        self.client = client.into();
+        self
+    }
 }
 
 /// Options of an outgoing subscription.
@@ -152,6 +169,8 @@ pub struct SubscribeOpts {
     pub hops: u32,
     /// Bound on waiting for `Subscribed` (`None`: no deadline, as [`RequestOpts::unbounded`]).
     pub deadline: Option<Duration>,
+    /// As [`RequestOpts::client`].
+    pub client: Option<ClientId>,
 }
 
 impl SubscribeOpts {
@@ -162,6 +181,7 @@ impl SubscribeOpts {
             from: None,
             hops: 0,
             deadline: Some(deadline),
+            client: None,
         }
     }
 
@@ -173,6 +193,7 @@ impl SubscribeOpts {
             from: None,
             hops: 0,
             deadline: None,
+            client: None,
         }
     }
 
@@ -188,6 +209,12 @@ impl SubscribeOpts {
 
     pub fn from(mut self, from: Option<Cursor>) -> Self {
         self.from = from;
+        self
+    }
+
+    /// As [`RequestOpts::client`].
+    pub fn client(mut self, client: impl Into<Option<ClientId>>) -> Self {
+        self.client = client.into();
         self
     }
 }
@@ -685,6 +712,7 @@ impl Connection {
                 params,
                 hops: opts.hops,
                 trace: opts.trace,
+                client: opts.client,
                 deadline_ms: opts.deadline.map(deadline_ms),
             },
             inner.cfg.max_frame,
@@ -771,6 +799,7 @@ impl Connection {
                 from: opts.from.clone(),
                 hops: opts.hops,
                 window: window(&inner.cfg),
+                client: opts.client,
                 deadline_ms: opts.deadline.map(deadline_ms),
             },
             inner.cfg.max_frame,
@@ -964,8 +993,19 @@ impl Inner {
                 params,
                 hops,
                 trace,
+                client,
                 deadline_ms,
-            } => self.serve_request(guard, id, host, method, params, hops, trace, deadline_ms),
+            } => self.serve_request(
+                guard,
+                id,
+                host,
+                method,
+                params,
+                hops,
+                trace,
+                client,
+                deadline_ms,
+            ),
             Frame::Response { id, result, error } => {
                 let pending = lock(&self.pending).remove(&id);
                 let res = match error {
@@ -996,6 +1036,7 @@ impl Inner {
                 from,
                 hops,
                 window,
+                client,
                 deadline_ms,
             } => self.serve_subscribe(
                 guard,
@@ -1006,6 +1047,7 @@ impl Inner {
                 from,
                 hops,
                 window,
+                client,
                 deadline_ms,
             ),
             Frame::Subscribed { id, sub } => {
@@ -1103,9 +1145,11 @@ impl Inner {
         host: Option<HostId>,
         hops: u32,
         trace: Option<TraceId>,
+        client: Option<ClientId>,
         deadline: Option<Instant>,
     ) -> Option<CallContext> {
         let guard = guard.upgrade()?;
+        let client = self.effective_client(client);
         Some(CallContext {
             peer: Connection {
                 inner: self.clone(),
@@ -1114,8 +1158,20 @@ impl Inner {
             host,
             hops,
             trace,
+            client,
             deadline,
         })
+    }
+
+    /// The client a request from this peer is made for: nobody when the peer's hello names no
+    /// client id (a plain client or daemon cannot speak for anyone) or when frame stamps are
+    /// not trusted; otherwise the stamp a router put on the frame, or the peer itself.
+    fn effective_client(&self, stamped: Option<ClientId>) -> Option<ClientId> {
+        let own = self.remote_hello.client_id.as_ref()?;
+        if !self.cfg.trust_frame_client {
+            return None;
+        }
+        Some(stamped.unwrap_or_else(|| own.clone()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1128,6 +1184,7 @@ impl Inner {
         params: Value,
         hops: u32,
         trace: Option<TraceId>,
+        client: Option<ClientId>,
         deadline_ms: Option<u64>,
     ) {
         // The record of a traced request, written before its response is queued (so whoever
@@ -1147,7 +1204,7 @@ impl Inner {
             return;
         };
         let deadline = deadline_at(deadline_ms);
-        let Some(ctx) = self.context(guard, host, hops, trace, deadline) else {
+        let Some(ctx) = self.context(guard, host, hops, trace, client, deadline) else {
             return; // closing
         };
         let inner = self.clone();
@@ -1194,6 +1251,7 @@ impl Inner {
         from: Option<Cursor>,
         hops: u32,
         window: u32,
+        client: Option<ClientId>,
         deadline_ms: Option<u64>,
     ) {
         let Some(service) = self.service.clone() else {
@@ -1206,7 +1264,7 @@ impl Inner {
             return;
         };
         let deadline = deadline_at(deadline_ms);
-        let Some(ctx) = self.context(guard, host.clone(), hops, None, deadline) else {
+        let Some(ctx) = self.context(guard, host.clone(), hops, None, client, deadline) else {
             return;
         };
         let inner = self.clone();

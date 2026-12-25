@@ -101,6 +101,8 @@ impl Uplink {
             hops: 0,
             deadline: Some(deadline),
             trace: None,
+            // A daemon's own request is made for no client.
+            client: None,
         };
         conn.call(method, params, opts).await
     }

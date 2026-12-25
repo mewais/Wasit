@@ -18,7 +18,7 @@ use crate::manager::SessionManager;
 use crate::store::now_ms;
 use crate::stream::StreamEnd;
 use crate::wire::{
-    methods, topics, Ack, CommandError, CommandReply, CommandRequest, ConfigureEnvironment,
+    methods, topics, Ack, CommandError, CommandOrigin, CommandRequest, ConfigureEnvironment,
     CreateSession, CreateSessionReply, DriverSummary, EnvironmentTest, ForkSession, HistoryRequest,
     HostInfo, InventoryRequest, RefreshRequest, RenameSession, RuntimeError, SearchRequest,
     SessionId, SessionList, SessionRef, TrailRequest,
@@ -257,18 +257,15 @@ impl Service for RuntimeService {
             }
             methods::SESSIONS_STOP => {
                 let r: SessionRef = params(p)?;
-                m.stop(&r.id).await.map_err(runtime_err)?;
-                ok(Ack {})
+                ok(m.stop(&r.id).await.map_err(runtime_err)?)
             }
             methods::SESSIONS_DELETE => {
                 let r: SessionRef = params(p)?;
-                m.delete(&r.id).await.map_err(runtime_err)?;
-                ok(Ack {})
+                ok(m.delete(&r.id).await.map_err(runtime_err)?)
             }
             methods::SESSIONS_RENAME => {
                 let r: RenameSession = params(p)?;
-                m.rename(&r.id, r.display_name).await.map_err(runtime_err)?;
-                ok(Ack {})
+                ok(m.rename(&r.id, r.display_name).await.map_err(runtime_err)?)
             }
             methods::SESSION_SNAPSHOT => {
                 let r: SessionRef = params(p)?;
@@ -301,11 +298,14 @@ impl Service for RuntimeService {
             }
             methods::SESSION_COMMAND => {
                 let r: CommandRequest = params(p)?;
-                let outcome = m
-                    .command_traced(&r.id, r.command, ctx.trace)
+                let origin = CommandOrigin {
+                    client: ctx.client.as_ref().map(|c| c.as_str().to_string()),
+                    command_id: r.command_id,
+                    trace: ctx.trace,
+                };
+                ok(m.command_from(&r.id, r.command, origin)
                     .await
-                    .map_err(command_err)?;
-                ok(CommandReply { outcome })
+                    .map_err(command_err)?)
             }
             methods::SESSION_ATTACHMENT_PUT => {
                 let r: crate::media::AttachmentPut = params(p)?;

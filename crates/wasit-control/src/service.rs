@@ -6,7 +6,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::connection::Connection;
-use crate::wire::{CloseReason, Cursor, Hello, HostId, RpcError, TraceId};
+use crate::wire::{ClientId, CloseReason, Cursor, Hello, HostId, RpcError, TraceId};
 
 /// Events of one subscription. An `Err` item ends the subscription with that reason
 /// (`Err(Ended)` is the same as the stream ending); stream end means `Ended`.
@@ -27,6 +27,10 @@ pub struct CallContext {
     /// The user intent the request serves, when it has one (always `None` for a subscription:
     /// a subscription is not an intent).
     pub trace: Option<TraceId>,
+    /// The client installation the request is made for, when known and trusted (see
+    /// `ConnConfig::trust_frame_client`). A router forwards it so the serving daemon can tell
+    /// clients apart (e.g. to de-duplicate a retried command per client).
+    pub client: Option<ClientId>,
     /// The instant the caller stops waiting for this request, computed when the frame arrived
     /// (`None`: the caller set no deadline). A router forwards the request with the time left.
     pub deadline: Option<Instant>,

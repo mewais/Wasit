@@ -9,6 +9,7 @@
 mod attempt;
 pub mod bridge;
 pub mod client;
+pub mod client_id;
 pub mod command;
 pub mod connection;
 pub mod demo;
@@ -63,6 +64,6 @@ pub use transport::{
 };
 pub use uplink::{Uplink, UplinkChanges};
 pub use wire::{
-    codes, CloseReason, Cursor, Frame, Hello, HostId, InvalidTraceId, ProtocolVersion, RpcError,
-    SubId, TraceId, PROTOCOL, RESTARTING, UPDATE_REQUIRED,
+    codes, ClientId, CloseReason, Cursor, Frame, Hello, HostId, InvalidClientId, InvalidTraceId,
+    ProtocolVersion, RpcError, SubId, TraceId, PROTOCOL, RESTARTING, UPDATE_REQUIRED,
 };

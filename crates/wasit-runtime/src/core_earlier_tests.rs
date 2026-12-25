@@ -441,6 +441,8 @@ fn a_planned_import_loads_in_chunks_and_ends_complete() {
         token: "t".into(),
         command: wasit_core::Command::prompt("hello"),
         trace: None,
+        client: None,
+        command_id: None,
     });
     assert!(c
         .events

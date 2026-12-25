@@ -336,8 +336,8 @@ async fn continue_starts_a_second_generation_with_monotonic_history() {
     mgr.command(&id, Command::prompt("a")).await.unwrap();
     until(&mut s, is_turn_completed).await;
     let native = mgr.snapshot(&id).unwrap().native_session_id.unwrap();
-    // Continue is refused while running.
-    assert!(mgr.continue_session(&id).await.is_err());
+    // Continue while running has nothing to do.
+    assert!(mgr.continue_session(&id).await.unwrap().already);
     mgr.stop(&id).await.unwrap();
     wait_phase(&mgr, &id, "exited").await;
     mgr.continue_session(&id).await.unwrap();

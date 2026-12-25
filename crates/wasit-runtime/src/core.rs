@@ -429,6 +429,9 @@ pub(crate) struct Output {
     pub close_stdin: bool,
     /// Results of journaled commands / stops, by the requester's token.
     pub resolved: Vec<(String, CommandStatus)>,
+    /// Tokens in `resolved` whose command repeated a remembered `(client, command_id)`: the
+    /// status is the first application's, and nothing was applied again.
+    pub replayed: Vec<String>,
     /// An `attach` note with this token.
     pub attach: Option<String>,
     /// A `start` note was applied (the handshake deadline starts).
@@ -683,6 +686,19 @@ pub(crate) struct Core {
     withdrawn: VecDeque<(String, GateReason)>,
     /// Gate changes of the record being applied, drained into its [`Output`].
     gate_facts: Vec<GateFact>,
+    /// The status each de-duplicated command (one with a client and a command id) got when it
+    /// was applied, oldest first, bounded by [`COMMAND_MEMORY`]. Built from journaled notes
+    /// only, so a replay after a restart remembers the same commands. A command refused before
+    /// it was journaled is not here: it did nothing, so a resend may still do it.
+    commands: VecDeque<(CommandKey, CommandStatus)>,
+    /// The key of each journaled de-duplicated command whose status is not known yet (one
+    /// buffered behind the handshake), by its note's token.
+    command_keys: HashMap<String, CommandKey>,
+    /// Gates answered (applied as `Sent`), oldest first, bounded by [`ANSWERED_MEMORY`]: another
+    /// answer to one is [`CommandStatus::AlreadyAnswered`] instead of reaching the CLI (whose
+    /// protocol would refuse an unknown request id, or worse, act on it twice). An id leaves
+    /// when a gate is raised under it again.
+    answered: VecDeque<String>,
     /// The conversation's earlier history (see [`EarlierCore`]).
     earlier: EarlierCore,
     /// Native ids the session has already seen (live events and replayed imports). Used to
@@ -695,8 +711,27 @@ pub(crate) struct Core {
     native_id_floor: usize,
 }
 
+/// Add `request_id` to the answered gates (see `Core::answered`).
+fn remember_answered(answered: &mut VecDeque<String>, request_id: &str) {
+    answered.retain(|a| a != request_id);
+    answered.push_back(request_id.to_string());
+    while answered.len() > ANSWERED_MEMORY {
+        answered.pop_front();
+    }
+}
+
 /// How many withdrawn external gate ids are remembered for refusing late answers.
 const WITHDRAWN_MEMORY: usize = 256;
+
+/// How many de-duplicated commands' outcomes a session remembers (a resend older than this is
+/// applied again: a client retries within seconds, not hundreds of commands later).
+pub(crate) const COMMAND_MEMORY: usize = 256;
+
+/// How many answered gate ids a session remembers.
+const ANSWERED_MEMORY: usize = 256;
+
+/// `(client, command_id)` of a de-duplicated command.
+use crate::actor::CommandKey;
 
 fn truncate(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
@@ -964,6 +999,9 @@ impl Core {
             interrupt_applied: false,
             withdrawn: VecDeque::new(),
             gate_facts: Vec::new(),
+            commands: VecDeque::new(),
+            command_keys: HashMap::new(),
+            answered: VecDeque::new(),
             earlier: EarlierCore::default(),
             known_native_ids: HashSet::new(),
             known_native_ids_order: VecDeque::new(),
@@ -1137,6 +1175,7 @@ impl Core {
             Kind::Note => self.on_note(rec, &mut em, &mut out),
         }
         out.gate_facts = std::mem::take(&mut self.gate_facts);
+        self.remember_commands(&out);
         self.finish(em, &mut out, &phase_before);
         out
     }
@@ -1375,9 +1414,33 @@ impl Core {
                 token,
                 command,
                 trace,
+                client,
+                command_id,
             }) => {
+                let key = client.zip(command_id);
+                // A resend of a command already applied (journaled twice because both were
+                // in flight at once): its first outcome, and nothing happens again.
+                if let Some(status) = key.as_ref().and_then(|k| self.remembered(k)) {
+                    out.resolved.push((token.clone(), status));
+                    out.replayed.push(token);
+                    return;
+                }
+                if let Some(key) = key {
+                    self.command_keys.insert(token.clone(), key);
+                }
                 self.snap.last_activity_ms = rec.t;
                 let input = InputId(rec.seq);
+                if let Some(request_id) = self.answers_answered(&command) {
+                    let status = CommandStatus::AlreadyAnswered { request_id };
+                    em.push(SessionEventKind::Input {
+                        input,
+                        command: crate::media::without_bytes(command),
+                        status: status.clone(),
+                        trace,
+                    });
+                    out.resolved.push((token, status));
+                    return;
+                }
                 if let Some((request_id, reason)) = self.answers_withdrawn(&command) {
                     let status = CommandStatus::Withdrawn {
                         request_id,
@@ -1402,6 +1465,7 @@ impl Core {
                     self.answer_external(token, input, command, trace, em, out);
                     return;
                 }
+                let interrupts_nothing = self.interrupts_nothing(&command);
                 match &mut self.gen {
                     Gen::Awaiting(buf) => buf.push(Buffered::Command {
                         token,
@@ -1409,6 +1473,16 @@ impl Core {
                         command,
                         trace,
                     }),
+                    Gen::Running(_) if interrupts_nothing => {
+                        let status = CommandStatus::Already;
+                        em.push(SessionEventKind::Input {
+                            input,
+                            command,
+                            status: status.clone(),
+                            trace,
+                        });
+                        out.resolved.push((token, status));
+                    }
                     Gen::Running(_) => {
                         self.apply_command(Some(token), input, command, trace, em, out)
                     }
@@ -1710,6 +1784,7 @@ impl Core {
                     if status == CommandStatus::Sent =>
                 {
                     self.note_answered(request_id, em.t);
+                    remember_answered(&mut self.answered, request_id);
                     self.snap
                         .pending_gates
                         .retain(|g| g.gate.request_id() != request_id);
@@ -1747,6 +1822,60 @@ impl Core {
     }
 
     // ── external gates ──────────────────────────────────────────────────────
+
+    /// The status a de-duplicated command got when it was applied, if it is remembered.
+    pub(crate) fn remembered(&self, key: &CommandKey) -> Option<CommandStatus> {
+        self.commands
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, status)| status.clone())
+    }
+
+    /// Remember the status of every de-duplicated command `out` resolved.
+    fn remember_commands(&mut self, out: &Output) {
+        if self.command_keys.is_empty() {
+            return;
+        }
+        for (token, status) in &out.resolved {
+            let Some(key) = self.command_keys.remove(token) else {
+                continue;
+            };
+            if self.commands.iter().any(|(k, _)| *k == key) {
+                continue;
+            }
+            self.commands.push_back((key, status.clone()));
+            while self.commands.len() > COMMAND_MEMORY {
+                self.commands.pop_front();
+            }
+        }
+    }
+
+    /// `command` answers a gate that was answered already and is not pending again: the id.
+    pub(crate) fn answers_answered(&self, command: &Command) -> Option<String> {
+        let request_id = answer_request_id(command)?;
+        let pending = self.external.contains_key(request_id)
+            || self
+                .snap
+                .pending_gates
+                .iter()
+                .any(|g| g.gate.request_id() == request_id);
+        (!pending && self.answered.iter().any(|a| a == request_id)).then(|| request_id.to_string())
+    }
+
+    /// `command` is an interrupt with nothing to interrupt: the protocol says nothing runs (no
+    /// turn, no prompt on its way, no background work), or the open turn was interrupted
+    /// already (the CLI has not ended it yet). Encoding it would at best be refused and at worst
+    /// reach a CLI that takes it as the interrupt of the *next* turn. The protocol is asked
+    /// rather than the snapshot's turn, because a prompt already written opens a turn the
+    /// snapshot shows only once the CLI starts it.
+    fn interrupts_nothing(&self, command: &Command) -> bool {
+        if !matches!(command, Command::Interrupt) {
+            return false;
+        }
+        let interrupted = self.snap.turn.is_some() && self.interrupt_applied;
+        let idle = matches!(&self.gen, Gen::Running(p) if p.can_interrupt() == Some(false));
+        interrupted || idle
+    }
 
     /// `command` answers an external gate that was withdrawn (and is not pending again), with
     /// the reason it was withdrawn.
@@ -1796,7 +1925,10 @@ impl Core {
             CommandStatus::NotRunning { .. } => "not_running",
             CommandStatus::Unsupported { .. } => "unsupported",
             CommandStatus::Withdrawn { .. } => "withdrawn",
-            CommandStatus::Sent | CommandStatus::Queued => return,
+            CommandStatus::Sent
+            | CommandStatus::Queued
+            | CommandStatus::AlreadyAnswered { .. }
+            | CommandStatus::Already => return,
         };
         self.gate_facts.push(GateFact::AnswerRejected {
             request_id: request_id.to_string(),
@@ -1858,6 +1990,7 @@ impl Core {
             &command
         {
             self.note_answered(request_id, em.t);
+            remember_answered(&mut self.answered, request_id);
             self.external.remove(request_id);
             self.snap
                 .pending_gates
@@ -1905,6 +2038,7 @@ impl Core {
                 reason: format!("a gate with request id {rid:?} is already pending"),
             }
         } else {
+            self.answered.retain(|a| *a != rid);
             self.external.insert(rid.clone(), None);
             self.gate_facts.push(GateFact::Raised {
                 request_id: rid.clone(),
@@ -2425,6 +2559,7 @@ impl Core {
                             bound_to: "none",
                         });
                     }
+                    self.answered.retain(|a| a != gate.request_id());
                     s.pending_gates
                         .retain(|g| g.gate.request_id() != gate.request_id());
                     s.pending_gates.push(PendingGate {
@@ -3230,6 +3365,8 @@ mod tests {
                     decision: GateDecision::choose("allow"),
                 },
                 trace: None,
+                client: None,
+                command_id: None,
             }
             .to_value(),
         );
@@ -3244,6 +3381,8 @@ mod tests {
                     model: "haiku".into(),
                 },
                 trace: None,
+                client: None,
+                command_id: None,
             }
             .to_value(),
         );
@@ -3266,8 +3405,9 @@ mod tests {
         assert!(events.windows(2).all(|w| w[0].cursor < w[1].cursor));
     }
 
+    /// An interrupt with nothing to interrupt has nothing left to do: `already`, not encoded.
     #[test]
-    fn interrupt_when_idle_is_refused_not_sent() {
+    fn interrupt_when_idle_is_already_not_sent() {
         let mut core = Core::new(wasit_claude::descriptor(), &meta());
         let mut j = J::new();
 
@@ -3303,6 +3443,8 @@ mod tests {
                 token: "tok".into(),
                 command: Command::Interrupt,
                 trace: None,
+                client: None,
+                command_id: None,
             }
             .to_value(),
         );
@@ -3310,14 +3452,13 @@ mod tests {
         assert!(out.writes.is_empty());
         assert!(matches!(
             out.resolved.as_slice(),
-            [(t, CommandStatus::NotRunning { reason })]
-                if t == "tok" && reason.contains("nothing to interrupt")
+            [(t, CommandStatus::Already)] if t == "tok"
         ));
         let last = out.events.last().unwrap();
         let SessionEventKind::Input { status, .. } = &last.kind else {
             panic!("unexpected event: {last:?}");
         };
-        assert!(matches!(status, CommandStatus::NotRunning { .. }));
+        assert_eq!(*status, CommandStatus::Already);
     }
 
     /// A gate raised from outside (a handoff) while the CLI is still starting needs the human
@@ -3486,6 +3627,8 @@ mod tests {
                     decision: GateDecision::choose("allow"),
                 },
                 trace: None,
+                client: None,
+                command_id: None,
             }
             .to_value(),
         );
@@ -3539,6 +3682,8 @@ mod tests {
                     decision: GateDecision::choose("allow"),
                 },
                 trace: None,
+                client: None,
+                command_id: None,
             }
             .to_value(),
         );
@@ -3613,6 +3758,8 @@ mod tests {
                     decision: GateDecision::choose("allow"),
                 },
                 trace: None,
+                client: None,
+                command_id: None,
             }
             .to_value(),
         );
@@ -4838,6 +4985,8 @@ mod tests {
                 token: format!("t{}", self.j.seq + 1),
                 command,
                 trace: None,
+                client: None,
+                command_id: None,
             });
             (InputId(self.j.seq - out.writes.len() as u64), out)
         }
@@ -5032,6 +5181,8 @@ mod tests {
                 token: format!("t-{text}"),
                 command: Command::prompt(text),
                 trace: t,
+                client: None,
+                command_id: None,
             });
             sim.feed(Kind::Out, json!(RESULT_OK));
         }
@@ -5161,6 +5312,8 @@ mod tests {
                 token: "i".into(),
                 command: Command::Interrupt,
                 trace: None,
+                client: None,
+                command_id: None,
             }
             .to_value(),
         );
@@ -5239,6 +5392,8 @@ mod tests {
                 token: "p".into(),
                 command: Command::prompt("go"),
                 trace: None,
+                client: None,
+                command_id: None,
             }
             .to_value(),
         );

@@ -45,14 +45,14 @@ use crate::note::{EarlierPlan, RuntimeNote};
 use crate::store::{self, SessionFile};
 use crate::stream::Subscriber;
 use crate::wire::{
-    CommandError, CommandOutcome, LocalShellRecord, NotContinuable, Phase, RuntimeError,
-    SessionEvent, SessionId, SessionSnapshot,
+    CommandError, CommandOrigin, CommandOutcome, Done, LocalShellRecord, NotContinuable, Phase,
+    RuntimeError, SessionEvent, SessionId, SessionSnapshot,
 };
 
 /// Outcome of a shell the runtime ran on the host.
 struct ShellResult {
     record: LocalShellRecord,
-    reply: CommandReply,
+    reply: CommandAnswer,
 }
 
 /// Bound on commands awaiting their journal round trip, and on messages deferred while the
@@ -63,27 +63,34 @@ const MAX_OUTBOX: usize = 8192;
 /// Records drained per wake-up before yielding to other branches.
 const DRAIN_BATCH: usize = 256;
 
-pub(crate) type CommandReply = oneshot::Sender<Result<CommandOutcome, CommandError>>;
-pub(crate) type UnitReply = oneshot::Sender<Result<(), RuntimeError>>;
+/// `(client, command_id)` of a de-duplicated command (see `CommandOrigin::key`).
+pub(crate) type CommandKey = (String, crate::wire::CommandId);
+
+/// The answer to a command-like request (a command, a gate operation, a `!` shell line).
+pub(crate) type CommandAnswer = oneshot::Sender<Result<crate::wire::CommandReply, CommandError>>;
+/// The answer to an idempotent operation (stop, continue, rename): `already` when there was
+/// nothing left to do.
+pub(crate) type DoneReply = oneshot::Sender<Result<Done, RuntimeError>>;
 
 /// Mailbox messages.
 pub(crate) enum Msg {
     Command {
         command: Command,
-        /// The trace id of the request that carried it, journaled with the command.
-        trace: Option<TraceId>,
-        reply: CommandReply,
+        /// Who sent it: the trace is journaled with the command, and a `(client, command_id)`
+        /// pair de-duplicates it (see `Core::remembered`).
+        origin: CommandOrigin,
+        reply: CommandAnswer,
     },
     /// Raise or withdraw an external gate (see [`RuntimeNote::RaiseGate`]).
     Gate {
         op: GateOp,
-        reply: CommandReply,
+        reply: CommandAnswer,
     },
     Stop {
-        reply: UnitReply,
+        reply: DoneReply,
     },
     Continue {
-        reply: UnitReply,
+        reply: DoneReply,
     },
     /// Another node continued the session (`Some`), or its hand-over was revoked (`None`), as
     /// the session's claims say (see `crate::claim`).
@@ -98,7 +105,7 @@ pub(crate) enum Msg {
     /// Set the user-given display name.
     Rename {
         name: Option<String>,
-        reply: UnitReply,
+        reply: DoneReply,
     },
     /// Registers a live subscriber; the reply says how far the actor has published, or that
     /// a loading actor holds the subscription (see [`Subscription::Held`]).
@@ -205,8 +212,8 @@ enum Op {
 }
 
 enum Reply {
-    Command(CommandReply),
-    Stop(UnitReply),
+    Command(CommandAnswer),
+    Stop(DoneReply),
 }
 
 struct Pending {
@@ -683,7 +690,7 @@ impl Actor {
                 // at the boundary; the core applies them after it, as a replay does).
                 let waiting = self.continuation.attached();
                 for h in waiting.held {
-                    self.journal_command(h.command, h.reply, h.intent, true);
+                    self.journal_command(h.command, h.key, h.reply, h.intent, true);
                 }
                 for r in waiting.stops {
                     self.request_stop(r);
@@ -894,7 +901,7 @@ impl Actor {
         }
         for r in waiting.stops {
             // There is no process: what a stop wants.
-            let _ = r.send(Ok(())); // requester may have given up
+            let _ = r.send(Ok(Done::ALREADY)); // requester may have given up
         }
     }
 
@@ -992,10 +999,11 @@ impl Actor {
         self.publish_snapshot();
         for r in continued {
             // The new process is up and attached, and the snapshot shows it.
-            let _ = r.send(Ok(())); // requester may have given up
+            let _ = r.send(Ok(Done::NEW)); // requester may have given up
         }
         for (tok, status) in resolved {
             if let Some(p) = self.pending.remove(&tok) {
+                let replayed = out.replayed.contains(&tok);
                 match p.reply {
                     Reply::Command(r) => {
                         let result = match status.into_result() {
@@ -1008,10 +1016,12 @@ impl Actor {
                             }
                             other => other,
                         };
+                        let result =
+                            result.map(|outcome| crate::wire::CommandReply { outcome, replayed });
                         let _ = r.send(result); // requester may have given up
                     }
                     Reply::Stop(r) => {
-                        let _ = r.send(Ok(())); // requester may have given up
+                        let _ = r.send(Ok(Done::NEW)); // requester may have given up
                     }
                 }
             }
@@ -1490,17 +1500,18 @@ impl Actor {
             }
             Msg::Command {
                 command,
-                trace,
+                origin,
                 reply,
-            } => self.command(command, trace, reply),
+            } => self.command(command, origin, reply),
             Msg::Gate { op, reply } => self.gate(op, reply),
             Msg::Stop { reply } => {
                 if let Some(w) = self.continuation.waiting() {
                     // The process this stops is not there yet: the stop is journaled as soon as
                     // its shim is attached (or answered, if it never is).
                     w.stops.push(reply);
-                } else if !self.takes_commands() {
-                    let _ = reply.send(Ok(())); // requester may have given up
+                } else if !self.takes_commands() || self.core.stop_requested() {
+                    // No process, or its stop is journaled already: nothing left to do.
+                    let _ = reply.send(Ok(Done::ALREADY)); // requester may have given up
                 } else {
                     self.request_stop(reply);
                 }
@@ -1509,6 +1520,10 @@ impl Actor {
             Msg::Moved { to } => self.set_moved(to),
             Msg::TakenOver { to, by } => self.taken_over(to, by),
             Msg::Rename { name, reply } => {
+                if self.file.display_name == name {
+                    let _ = reply.send(Ok(Done::ALREADY)); // requester may have given up
+                    return;
+                }
                 self.file.display_name = name.clone();
                 // The reply is sent by the writer once `session.json` holds the new name:
                 // a rename that returned survives a restart.
@@ -1546,12 +1561,12 @@ impl Actor {
     }
 
     /// Journal a stop of the running process; the reply comes when the core applies it.
-    fn request_stop(&mut self, reply: UnitReply) {
+    fn request_stop(&mut self, reply: DoneReply) {
         self.request_stop_for(reply, None);
     }
 
     /// [`Self::request_stop`], with why the runtime stops it on its own.
-    fn request_stop_for(&mut self, reply: UnitReply, reason: Option<String>) {
+    fn request_stop_for(&mut self, reply: DoneReply, reason: Option<String>) {
         if self.pending.len() >= MAX_PENDING {
             let _ = reply.send(Err(RuntimeError::Busy("too many pending requests".into())));
             return;
@@ -1583,7 +1598,7 @@ impl Actor {
     }
 
     /// Queue a write of the actor's copy of `session.json`; `done` is answered once it is on disk.
-    fn save_file(&mut self, done: Option<oneshot::Sender<Result<(), RuntimeError>>>) {
+    fn save_file(&mut self, done: Option<DoneReply>) {
         let sent = self.file_tx.send(Persist {
             file: self.file.clone(),
             done,
@@ -1597,8 +1612,22 @@ impl Actor {
         }
     }
 
-    fn command(&mut self, command: Command, trace: Option<TraceId>, reply: CommandReply) {
-        let intent = Intent::new(command.name(), trace);
+    fn command(&mut self, command: Command, origin: CommandOrigin, reply: CommandAnswer) {
+        let key = origin.key();
+        // A resend of a command the session applied: its first outcome, without journaling it
+        // again. The core makes the same decision when it applies a note (two sends in flight
+        // at once are both journaled); answering here only spares the journal the duplicate.
+        if let Some(status) = key.as_ref().and_then(|k| self.core.remembered(k)) {
+            let result = status
+                .into_result()
+                .map(|outcome| crate::wire::CommandReply {
+                    outcome,
+                    replayed: true,
+                });
+            let _ = reply.send(result); // requester may have given up
+            return;
+        }
+        let intent = Intent::new(command.name(), origin.trace);
         let caps = self.desc.capabilities();
         let unsupported = match &command {
             Command::Interrupt => !caps.interrupt,
@@ -1670,7 +1699,13 @@ impl Actor {
         }
         if !self.takes_commands() {
             if continues_the_session(&command) {
-                self.continue_for(command, reply, intent);
+                self.continue_for(command, key, reply, intent);
+            } else if self.core.answers_answered(&command).is_some() {
+                // Answering twice is harmless: said so without a process to journal it for.
+                let _ = reply.send(Ok(crate::wire::CommandReply {
+                    outcome: CommandOutcome::AlreadyAnswered,
+                    replayed: false,
+                })); // requester may have given up
             } else {
                 // Nothing can be journaled while no process runs, so an answer is refused here
                 // (a running session journals it: the core then says what became of it).
@@ -1694,7 +1729,7 @@ impl Actor {
         // A prompt journaled into the window of a continue is part of that continue: if its
         // process is gone, that is the continue's failure.
         let continued = self.continuation.is_attached() && continues_the_session(&command);
-        self.journal_command(command, reply, intent, continued);
+        self.journal_command(command, key, reply, intent, continued);
     }
 
     /// The journal takes commands for a process: the core shows one running, or the shim of a
@@ -1708,7 +1743,8 @@ impl Actor {
     fn journal_command(
         &mut self,
         command: Command,
-        reply: CommandReply,
+        key: Option<CommandKey>,
+        reply: CommandAnswer,
         intent: Intent,
         continued: bool,
     ) {
@@ -1722,6 +1758,8 @@ impl Actor {
                 token: tok.clone(),
                 command,
                 trace: intent.trace.clone(),
+                client: key.as_ref().map(|(c, _)| c.clone()),
+                command_id: key.map(|(_, id)| id),
             }
             .to_value(),
             token: Some(tok.clone()),
@@ -1743,7 +1781,13 @@ impl Actor {
     /// one is under way, and holds the command until its shim is attached. Nothing is journaled
     /// for the command until then; if the continue cannot start, the sender gets
     /// [`CommandError::ContinueFailed`] and the session is as it was.
-    fn continue_for(&mut self, command: Command, reply: CommandReply, intent: Intent) {
+    fn continue_for(
+        &mut self,
+        command: Command,
+        key: Option<CommandKey>,
+        reply: CommandAnswer,
+        intent: Intent,
+    ) {
         if self.pending.len() + self.continuation.held() >= MAX_PENDING {
             self.refuse(&intent, reply, CommandError::Busy);
             return;
@@ -1769,6 +1813,7 @@ impl Actor {
         if let Some(w) = self.continuation.waiting() {
             w.held.push(Held {
                 command,
+                key,
                 reply,
                 intent,
             });
@@ -1776,7 +1821,7 @@ impl Actor {
     }
 
     /// Answers a command-like request that cannot be journaled, and records that it was refused.
-    fn refuse(&self, intent: &Intent, reply: CommandReply, err: CommandError) {
+    fn refuse(&self, intent: &Intent, reply: CommandAnswer, err: CommandError) {
         diag::command_refused(&self.id, intent, &err);
         let _ = reply.send(Err(err)); // requester may have given up
     }
@@ -1802,7 +1847,7 @@ impl Actor {
             }
             Reply::Stop(r) => {
                 // The process is gone, which is what a stop wants.
-                let _ = r.send(Ok(())); // requester may have given up
+                let _ = r.send(Ok(Done::ALREADY)); // requester may have given up
             }
         }
     }
@@ -1870,10 +1915,10 @@ impl Actor {
         match m {
             Msg::Command {
                 command,
-                trace,
+                origin,
                 reply,
             } => self.refuse(
-                &Intent::new(command.name(), trace),
+                &Intent::new(command.name(), origin.trace),
                 reply,
                 CommandError::Busy,
             ),
@@ -1899,7 +1944,7 @@ impl Actor {
         }
     }
 
-    fn gate(&mut self, op: GateOp, reply: CommandReply) {
+    fn gate(&mut self, op: GateOp, reply: CommandAnswer) {
         let intent = Intent::new(op.name(), None);
         if !self.core.process_running() {
             let reason = format!("the session is {}", self.core.snapshot().phase.name());
@@ -1944,7 +1989,7 @@ impl Actor {
     /// Journal a host-run or runtime-run shell command. Refused when no process runs, like an
     /// external gate: the shim that journals the note is gone (or refuses it) once the process
     /// has ended.
-    fn local_shell(&mut self, shell: LocalShellRecord, reply: CommandReply) {
+    fn local_shell(&mut self, shell: LocalShellRecord, reply: CommandAnswer) {
         let intent = Intent::new("local_shell", None);
         if !self.core.process_running() {
             let reason = format!("the session is {}", self.core.snapshot().phase.name());
@@ -1994,7 +2039,7 @@ impl Actor {
         line: String,
         cwd: PathBuf,
         timeout_ms: Option<u64>,
-        reply: CommandReply,
+        reply: CommandAnswer,
     ) -> BoxFuture<'static, ShellResult> {
         // `Some(0)` is no limit, like `None`.
         let timeout = timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
@@ -2010,7 +2055,7 @@ impl Actor {
 
     /// `sessions.continue`: the new process is up and attached when this answers `Ok`. A
     /// continue already under way is joined, not refused.
-    fn continue_session(&mut self, reply: UnitReply) {
+    fn continue_session(&mut self, reply: DoneReply) {
         match &self.continuation {
             Continuation::Starting(_) => {
                 if let Some(w) = self.continuation.waiting() {
@@ -2020,6 +2065,10 @@ impl Actor {
             Continuation::Attached(_) => {
                 // The new shim is attached; the journal shows its process next.
                 let _ = self.continuation.join_attached(reply);
+            }
+            // A retried continue of a session that is running already: nothing to start.
+            Continuation::Idle if self.core.process_running() => {
+                let _ = reply.send(Ok(Done::ALREADY)); // requester may have given up
             }
             Continuation::Idle => match self.begin_continue() {
                 Ok(()) => {
@@ -2228,7 +2277,7 @@ impl Actor {
 /// A request to write `session.json`; `done` is answered after the write.
 pub(crate) struct Persist {
     file: SessionFile,
-    done: Option<oneshot::Sender<Result<(), RuntimeError>>>,
+    done: Option<DoneReply>,
 }
 
 /// Write `session.json` whenever the actor's copy changes. Queued requests are coalesced to the
@@ -2257,7 +2306,7 @@ async fn persist(dir: PathBuf, initial: SessionFile, mut rx: mpsc::UnboundedRece
             Ok(())
         };
         for w in waiters {
-            let _ = w.send(result.clone()); // requester may have given up
+            let _ = w.send(result.clone().map(|()| Done::NEW)); // requester may have given up
         }
     }
 }
@@ -2335,7 +2384,7 @@ mod tests {
         };
         let (mut a, _s) = ended();
         let (tx, mut rx) = oneshot::channel();
-        a.command(steer(), None, tx);
+        a.command(steer(), CommandOrigin::default(), tx);
         assert!(
             matches!(
                 rx.try_recv(),
@@ -2346,7 +2395,7 @@ mod tests {
 
         let (mut a, _s) = ended_with(Arc::new(Steerable(wasit_claude::descriptor())));
         let (tx, mut rx) = oneshot::channel();
-        a.command(steer(), None, tx);
+        a.command(steer(), CommandOrigin::default(), tx);
         assert!(
             matches!(rx.try_recv(), Ok(Err(CommandError::NotRunning { .. }))),
             "claimed: it reaches the session, which is not running"
@@ -2451,20 +2500,20 @@ mod tests {
         (a, Scratch(dir))
     }
 
-    type Answer = oneshot::Receiver<Result<CommandOutcome, CommandError>>;
+    type Answer = oneshot::Receiver<Result<crate::wire::CommandReply, CommandError>>;
 
     /// A prompt arrives at the actor; its eventual answer.
     fn prompt(a: &mut Actor, text: &str) -> Answer {
         let (reply, rx) = oneshot::channel();
         a.on_msg(Msg::Command {
             command: Command::prompt(text),
-            trace: None,
+            origin: CommandOrigin::default(),
             reply,
         });
         rx
     }
 
-    fn explicit_continue(a: &mut Actor) -> oneshot::Receiver<Result<(), RuntimeError>> {
+    fn explicit_continue(a: &mut Actor) -> oneshot::Receiver<Result<Done, RuntimeError>> {
         let (reply, rx) = oneshot::channel();
         a.on_msg(Msg::Continue { reply });
         rx
@@ -2484,7 +2533,7 @@ mod tests {
     }
 
     fn continue_failed(
-        r: Result<Result<CommandOutcome, CommandError>, oneshot::error::TryRecvError>,
+        r: Result<Result<crate::wire::CommandReply, CommandError>, oneshot::error::TryRecvError>,
     ) -> String {
         match r {
             Ok(Err(CommandError::ContinueFailed { reason, .. })) => reason,
@@ -3273,7 +3322,7 @@ mod tests {
             // The new shim is attached: the held prompt is journaled (its note queued).
             let waiting = a.continuation.attached();
             for h in waiting.held {
-                a.journal_command(h.command, h.reply, h.intent, true);
+                a.journal_command(h.command, h.key, h.reply, h.intent, true);
             }
             let Some(Op::Note {
                 token: Some(tok), ..
@@ -3352,6 +3401,7 @@ mod tests {
         let (held, mut held_rx) = oneshot::channel();
         a.journal_command(
             Command::prompt("held"),
+            None,
             held,
             Intent::new("prompt", None),
             true,
@@ -3359,6 +3409,7 @@ mod tests {
         let (direct, mut direct_rx) = oneshot::channel();
         a.journal_command(
             Command::prompt("direct"),
+            None,
             direct,
             Intent::new("prompt", None),
             false,
@@ -3386,7 +3437,7 @@ mod tests {
         let (reply, mut rx) = oneshot::channel();
         a.on_msg(Msg::Command {
             command: Command::Interrupt,
-            trace: None,
+            origin: CommandOrigin::default(),
             reply,
         });
         assert!(matches!(
@@ -3445,7 +3496,8 @@ mod tests {
         assert!(stop.try_recv().is_err(), "held, not answered yet");
         a.source = None;
         a.on_source(Source::SpawnFailed("gone".into()));
-        assert!(matches!(stop.try_recv(), Ok(Ok(()))));
+        // No process came up: nothing to stop.
+        assert!(matches!(stop.try_recv(), Ok(Ok(Done::ALREADY))));
         assert_clean(&a);
     }
 
@@ -3526,7 +3578,7 @@ mod tests {
         let (reply, mut rx) = oneshot::channel();
         a.on_msg(Msg::Command {
             command: Command::Interrupt,
-            trace: None,
+            origin: CommandOrigin::default(),
             reply,
         });
         assert!(
@@ -3612,7 +3664,7 @@ mod tests {
                 line: "echo hi".into(),
                 timeout_ms: None,
             },
-            trace: None,
+            origin: CommandOrigin::default(),
             reply,
         });
         assert!(a.shell.is_some(), "shell future was spawned");
@@ -3677,7 +3729,10 @@ mod tests {
             .to_value(),
             partial: false,
         });
-        assert_eq!(rx.try_recv().unwrap().unwrap(), CommandOutcome::Sent);
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap().outcome,
+            CommandOutcome::Sent
+        );
         assert_clean(&a);
     }
 
@@ -3714,11 +3769,11 @@ mod tests {
         a: &mut Actor,
         line: String,
         timeout_ms: Option<u64>,
-    ) -> oneshot::Receiver<Result<CommandOutcome, CommandError>> {
+    ) -> oneshot::Receiver<Result<crate::wire::CommandReply, CommandError>> {
         let (reply, rx) = oneshot::channel();
         a.on_msg(Msg::Command {
             command: Command::RunShell { line, timeout_ms },
-            trace: None,
+            origin: CommandOrigin::default(),
             reply,
         });
         rx

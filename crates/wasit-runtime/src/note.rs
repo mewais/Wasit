@@ -61,6 +61,13 @@ pub(crate) enum RuntimeNote {
         command: Command,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace: Option<TraceId>,
+        /// The client that sent it and the client's id of it (see `CommandOrigin`): a command
+        /// that repeats a remembered pair is answered with the first outcome and not applied.
+        /// Absent from older journals, which replay as commands without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<crate::wire::CommandId>,
     },
     /// A graceful stop was requested (`Protocol::encode(Shutdown)`). `reason` says why when the
     /// runtime stopped it on its own (a takeover by another node); a user's stop has none.
@@ -189,6 +196,8 @@ mod tests {
             token: "t".into(),
             command: Command::Interrupt,
             trace: None,
+            client: None,
+            command_id: None,
         };
         let v = n.to_value();
         assert_eq!(v["wasit"], "command");
@@ -200,6 +209,8 @@ mod tests {
             token: "t".into(),
             command: Command::Interrupt,
             trace: Some(TraceId::new("u-0123456789abcdef").unwrap()),
+            client: None,
+            command_id: None,
         };
         let v = traced.to_value();
         assert_eq!(v["trace"], "u-0123456789abcdef");

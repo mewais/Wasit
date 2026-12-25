@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
+pub use crate::client_id::{ClientId, InvalidClientId};
 pub use wasit_core::{HostId, SessionId};
 
 /// The protocol version this crate speaks.
@@ -160,6 +161,11 @@ pub struct Hello {
     /// can tell two hosts apart even when they share a home directory or an alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
+    /// The client installation the sender is (see [`ClientId`]); absent for daemons and for
+    /// clients that predate it. A server trusts the `client` stamped on this peer's frames only
+    /// when it is present (see `ConnConfig::trust_frame_client`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<ClientId>,
 }
 
 impl Hello {
@@ -175,7 +181,17 @@ impl Hello {
             role: role.into(),
             features: Vec::new(),
             machine: None,
+            client_id: None,
         }
+    }
+
+    pub fn with_client(mut self, client: ClientId) -> Self {
+        self.client_id = Some(client);
+        self
+    }
+
+    pub fn client_id(&self) -> &Option<ClientId> {
+        &self.client_id
     }
 
     pub fn with_machine(mut self, machine: impl Into<String>) -> Self {
@@ -322,6 +338,9 @@ pub enum Frame {
         /// peers that predate it, which therefore interoperate.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trace: Option<TraceId>,
+        /// The client the request is made for, stamped by a router (see `CallContext::client`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<ClientId>,
         /// How long the caller waits for the response, in milliseconds, counted from when
         /// the frame is sent (relative, so peers need no clock agreement). Absent: the
         /// caller set no deadline, and a router forwards the request without one.
@@ -350,6 +369,9 @@ pub enum Frame {
         /// acknowledged with `Credit`. `0` = no flow control (queue limits only).
         #[serde(default, skip_serializing_if = "is_zero")]
         window: u32,
+        /// As [`Frame::Request::client`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<ClientId>,
         /// Bound on the wait for `subscribed`, as [`Frame::Request::deadline_ms`] is for a call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline_ms: Option<u64>,
@@ -552,6 +574,7 @@ mod tests {
                 params: json!({"a": 1}),
                 hops: 2,
                 trace: None,
+                client: None,
                 deadline_ms: None,
             },
             Frame::Request {
@@ -561,6 +584,7 @@ mod tests {
                 params: Value::Null,
                 hops: 0,
                 trace: Some(TraceId::new("u-0123456789abcdef").unwrap()),
+                client: None,
                 deadline_ms: None,
             },
             Frame::Response {
@@ -581,6 +605,7 @@ mod tests {
                 from: Some(Cursor::from_u64(9)),
                 hops: 0,
                 window: 16,
+                client: None,
                 deadline_ms: None,
             },
             Frame::Subscribed {
@@ -631,6 +656,7 @@ mod tests {
                 params: json!({}),
                 hops: 0,
                 trace: None,
+                client: None,
                 deadline_ms: None,
             },
             DEFAULT_MAX_FRAME,
@@ -648,6 +674,7 @@ mod tests {
                 params: json!({}),
                 hops: 1,
                 trace: Some(TraceId::new("u-0123456789abcdef").unwrap()),
+                client: None,
                 deadline_ms: None,
             },
             DEFAULT_MAX_FRAME,
@@ -679,6 +706,7 @@ mod tests {
                 f,
                 Frame::Request {
                     trace: None,
+                    client: None,
                     hops: 1,
                     ..
                 }

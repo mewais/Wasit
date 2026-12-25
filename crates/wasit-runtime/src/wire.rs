@@ -20,9 +20,9 @@
 //! | [`methods::SESSIONS_CREATE`] | [`CreateSession`] | [`CreateSessionReply`] |
 //! | [`methods::SESSIONS_FORK`] | [`ForkSession`] | [`CreateSessionReply`] (the new session; its snapshot names the parent in `forked_from`) |
 //! | [`methods::SESSIONS_CONTINUE`] | [`ContinueRequest`] | [`ContinueReply`] |
-//! | [`methods::SESSIONS_STOP`] | [`SessionRef`] | [`Ack`] |
-//! | [`methods::SESSIONS_DELETE`] | [`SessionRef`] | [`Ack`] |
-//! | [`methods::SESSIONS_RENAME`] | [`RenameSession`] | [`Ack`] |
+//! | [`methods::SESSIONS_STOP`] | [`SessionRef`] | [`Done`] |
+//! | [`methods::SESSIONS_DELETE`] | [`SessionRef`] | [`Done`] |
+//! | [`methods::SESSIONS_RENAME`] | [`RenameSession`] | [`Done`] |
 //! | [`methods::SESSION_SNAPSHOT`] | [`SessionRef`] | [`SessionSnapshot`] |
 //! | [`methods::SESSION_HISTORY`] | [`HistoryRequest`] (`earlier: true` pages the conversation's earlier history instead of the session's own events, see [`EarlierHistory`]) | [`HistoryPage`] |
 //! | [`methods::SESSION_TRAIL_PAGE`] | [`TrailRequest`] | [`TrailPage`] |
@@ -724,6 +724,10 @@ pub struct ContinueReply {
     /// old one is closed, see [`SessionSnapshot::moved_to`]); absent when it continued in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved_to: Option<MovedTo>,
+    /// The session's process was already running: nothing was started (a retried continue
+    /// is harmless).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already: bool,
 }
 
 /// The node a foreign session belongs to ([`SessionSnapshot::node`]).
@@ -772,6 +776,14 @@ pub enum CommandStatus {
     NotRunning {
         reason: String,
     },
+    /// An answer to a gate that was already answered (and is not pending again): it was
+    /// recorded, and nothing was written to the CLI.
+    AlreadyAnswered {
+        request_id: String,
+    },
+    /// The command had nothing left to do (an interrupt with no turn open, or one already
+    /// interrupted): nothing was written to the CLI.
+    Already,
     /// An answer to an external gate that was withdrawn (its request is gone); `reason` is why
     /// it was withdrawn. Absent in a journal written before withdrawals carried one.
     Withdrawn {
@@ -787,6 +799,8 @@ impl CommandStatus {
         match self {
             CommandStatus::Sent => Ok(CommandOutcome::Sent),
             CommandStatus::Queued => Ok(CommandOutcome::Queued),
+            CommandStatus::AlreadyAnswered { .. } => Ok(CommandOutcome::AlreadyAnswered),
+            CommandStatus::Already => Ok(CommandOutcome::Already),
             CommandStatus::Unsupported { operation } => {
                 Err(CommandError::Unsupported { operation })
             }
@@ -1057,6 +1071,20 @@ pub fn cursor_seq(cursor: u64) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Ack {}
+
+/// Success of an idempotent operation (stop, rename, delete): `already` when there was nothing
+/// left to do, so a retry after a lost reply is told apart from the first try.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Done {
+    #[serde(default)]
+    pub already: bool,
+}
+
+impl Done {
+    pub const NEW: Done = Done { already: false };
+    pub const ALREADY: Done = Done { already: true };
+}
 
 /// How a new session starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1538,6 +1566,69 @@ pub struct TrailPage {
 pub struct CommandRequest {
     pub id: SessionId,
     pub command: Command,
+    /// Chosen by the client for this command, so a resend (after a lost reply) is answered
+    /// with the first one's outcome instead of being applied twice (see [`CommandReply`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<CommandId>,
+}
+
+/// A client's id of one command: 1 to 64 characters, no control characters. Unique per client
+/// (the runtime remembers the outcome of each `(client, command_id)` it applied; see
+/// [`CommandOrigin`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(transparent)]
+pub struct CommandId(String);
+
+/// A text that is not a [`CommandId`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a command id is 1 to 64 characters with no control characters")]
+pub struct InvalidCommandId;
+
+impl CommandId {
+    pub const MAX: usize = 64;
+
+    pub fn new(s: &str) -> Result<CommandId, InvalidCommandId> {
+        if (1..=Self::MAX).contains(&s.len()) && !s.chars().any(char::is_control) {
+            Ok(CommandId(s.to_owned()))
+        } else {
+            Err(InvalidCommandId)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for CommandId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for CommandId {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<CommandId, D::Error> {
+        let s = String::deserialize(d)?;
+        CommandId::new(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Who sent a command, for de-duplication and the record: the client installation (from the
+/// request's `CallContext::client`), the client's id of the command, and the request's trace.
+/// A command is de-duplicated only when it has both a client and a command id.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommandOrigin {
+    pub client: Option<String>,
+    pub command_id: Option<CommandId>,
+    pub trace: Option<TraceId>,
+}
+
+impl CommandOrigin {
+    /// The de-duplication key, when the command has one.
+    pub fn key(&self) -> Option<(String, CommandId)> {
+        Some((self.client.clone()?, self.command_id.clone()?))
+    }
 }
 
 /// What a shell command the user ran with `!` printed and exited with.
@@ -1586,6 +1677,10 @@ pub enum CommandOutcome {
     Sent,
     /// Buffered by the protocol; it goes out when the handshake / running turn allows.
     Queued,
+    /// The gate it answers was already answered; recorded, nothing written to the CLI.
+    AlreadyAnswered,
+    /// Nothing left to do (e.g. an interrupt with no turn open); nothing written to the CLI.
+    Already,
 }
 
 /// Result of `session.command`.
@@ -1593,6 +1688,10 @@ pub enum CommandOutcome {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CommandReply {
     pub outcome: CommandOutcome,
+    /// The command repeated a `(client, command_id)` the session had already applied: this is
+    /// that first outcome, and nothing was applied again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
 }
 
 /// Why a command was not accepted.

@@ -586,6 +586,10 @@ impl Service for RoutingService {
                     deadline: forward_deadline(ctx.deadline),
                     // The next hop records the same intent.
                     trace: ctx.trace.clone(),
+                    // The router is the one place that speaks for a client: the next hop
+                    // trusts this stamp when the hub's link hello names a client id
+                    // (the product sets it; see `ConnConfig::trust_frame_client`).
+                    client: ctx.client.clone(),
                 };
                 link.call(method, params, opts).await.map_err(|e| {
                     forwarded_error(e, |code| {
@@ -618,6 +622,7 @@ impl Service for RoutingService {
                 opts.deadline = forward_deadline(ctx.deadline);
                 opts.host = ctx.host.clone();
                 opts.hops = ctx.hops + 1;
+                opts.client = ctx.client.clone();
                 let sub = link.subscribe_with(topic, opts).await.map_err(|e| {
                     forwarded_error(e, |code| {
                         if let Some(host) = &ctx.host {

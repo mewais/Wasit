@@ -109,6 +109,7 @@ impl Service for DemoService {
                     hops: ctx.hops,
                     deadline: Some(Duration::from_secs(20)),
                     trace: ctx.trace.clone(),
+                    client: None,
                 };
                 ctx.peer
                     .call(method, inner, opts)

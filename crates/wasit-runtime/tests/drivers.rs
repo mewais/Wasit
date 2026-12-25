@@ -128,7 +128,7 @@ async fn permission_gate(driver: &str, allow: bool) {
     assert_eq!(finished, Some(allow), "{events:#?}");
     let snap = wait_phase(&mgr, &id, "idle").await;
     assert!(snap.pending_gates.is_empty());
-    // Answering it again is rejected by the protocol, typed.
+    // Answering it again is recorded as already answered; nothing reaches the CLI.
     let again = mgr
         .command(
             &id,
@@ -139,7 +139,7 @@ async fn permission_gate(driver: &str, allow: bool) {
         )
         .await;
     assert!(
-        matches!(again, Err(CommandError::Rejected { .. })),
+        matches!(again, Ok(CommandOutcome::AlreadyAnswered)),
         "{again:?}"
     );
 }

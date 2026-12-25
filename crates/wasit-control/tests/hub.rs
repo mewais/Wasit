@@ -1025,6 +1025,7 @@ async fn raw_call(front: &ControlServer, method: &str, deadline_ms: Option<u64>)
         params: Value::Null,
         hops: 0,
         trace: None,
+        client: None,
         deadline_ms,
     };
     w.write_all(&wire::encode(&req, 1 << 20).unwrap())

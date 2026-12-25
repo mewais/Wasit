@@ -753,6 +753,11 @@ fn applied(
             target.get_or_insert_with(|| Ident::new(request_id));
             ("withdrawn", None)
         }
+        CommandStatus::AlreadyAnswered { request_id } => {
+            target.get_or_insert_with(|| Ident::new(request_id));
+            ("already_answered", None)
+        }
+        CommandStatus::Already => ("already", None),
     };
     TrailEntry::InputApplied {
         input: input.0,

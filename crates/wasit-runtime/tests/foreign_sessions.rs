@@ -318,10 +318,10 @@ async fn commands_on_foreign_session_refused() {
         Err(CommandError::Rejected { .. })
     ));
     for r in [
-        a.stop(&running).await,
+        a.stop(&running).await.map(|_| ()),
         a.continue_session(&running).await.map(|_| ()),
-        a.rename(&stopped, Some("x".into())).await,
-        a.delete(&stopped).await,
+        a.rename(&stopped, Some("x".into())).await.map(|_| ()),
+        a.delete(&stopped).await.map(|_| ()),
     ] {
         match r {
             Err(RuntimeError::InvalidState(reason)) => {

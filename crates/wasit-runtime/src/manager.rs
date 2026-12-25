@@ -37,10 +37,11 @@ use crate::store::{self, SessionFile};
 use crate::stream::EventStream;
 use crate::subscribe::Feed;
 use crate::wire::{
-    page_budget, CommandError, CommandOutcome, ContinueReply, CreateSession, CreateSessionReply,
-    ForkedFrom, HistoryPage, HistoryRequest, HistoryScope, HostEvent, MovedTo, NotContinuable,
-    Phase, Placement, ResumeRequest, RuntimeError, SearchDirection, SearchHit, SearchPage,
-    SearchPart, SearchRequest, SessionEvent, SessionId, SessionSnapshot, TrailPage, TrailRequest,
+    page_budget, CommandError, CommandOrigin, CommandOutcome, CommandReply, ContinueReply,
+    CreateSession, CreateSessionReply, Done, ForkedFrom, HistoryPage, HistoryRequest, HistoryScope,
+    HostEvent, MovedTo, NotContinuable, Phase, Placement, ResumeRequest, RuntimeError,
+    SearchDirection, SearchHit, SearchPage, SearchPart, SearchRequest, SessionEvent, SessionId,
+    SessionSnapshot, TrailPage, TrailRequest,
 };
 use crate::wire::{ExportChunk, ExportEvent, ExportReadRequest, ExportRequest, ExportStarted};
 
@@ -130,6 +131,8 @@ struct Entry {
 
 struct Inner {
     cfg: Arc<RuntimeConfig>,
+    /// Sessions deleted here (see [`crate::tombstones`]).
+    tombstones: crate::tombstones::Tombstones,
     sessions: Mutex<BTreeMap<SessionId, Entry>>,
     feed: Arc<HostFeed>,
     feed_task: JoinHandle<()>,
@@ -483,11 +486,15 @@ impl SessionManager {
                 tracing::warn!(error = %e, "could not write node.json");
             }
         }
+        let tombstones = crate::tombstones::Tombstones::load(&sessions_dir)
+            .await
+            .map_err(|e| io_err("read the deleted sessions' ids", e))?;
         let feed = HostFeed::new();
         let feed_task = tokio::spawn(feed.clone().run());
         Ok(SessionManager {
             inner: Arc::new(Inner {
                 cfg: Arc::new(cfg),
+                tombstones,
                 sessions: Mutex::new(BTreeMap::new()),
                 feed,
                 feed_task,
@@ -876,10 +883,21 @@ impl SessionManager {
             };
             let dir = ent.path();
             let name = ent.file_name().to_string_lossy().into_owned();
+            // Not a session (e.g. the `.deleted` tombstones file).
             let Some(id) = SessionId::parse(&name) else {
                 continue;
             };
             if lock(&self.inner.sessions).contains_key(&id) {
+                continue;
+            }
+            if self.inner.tombstones.contains(&id) {
+                // A delete was cut short after its tombstone was written: finish it rather than
+                // bring back a session the user deleted.
+                if let Err(e) = tokio::fs::remove_dir_all(&dir).await {
+                    report
+                        .errors
+                        .push((dir, format!("remove a deleted session: {e}")));
+                }
                 continue;
             }
             // Newest first: offline builds queue for their permits in adoption order, so the
@@ -1512,10 +1530,28 @@ impl SessionManager {
     pub async fn command_traced(
         &self,
         id: &SessionId,
-        mut command: wasit_core::Command,
+        command: wasit_core::Command,
         trace: Option<TraceId>,
     ) -> Result<CommandOutcome, CommandError> {
-        let intent = Intent::new(command.name(), trace.clone());
+        let origin = CommandOrigin {
+            trace,
+            ..CommandOrigin::default()
+        };
+        let reply = self.command_from(id, command, origin).await?;
+        Ok(reply.outcome)
+    }
+
+    /// [`SessionManager::command_traced`] for a command from a known client: when `origin`
+    /// names both the client and its id of the command, a resend of a command the session
+    /// applied (within its last 256 such commands, across restarts)
+    /// is answered with the first outcome, `replayed`, and is not applied again.
+    pub async fn command_from(
+        &self,
+        id: &SessionId,
+        mut command: wasit_core::Command,
+        origin: CommandOrigin,
+    ) -> Result<CommandReply, CommandError> {
+        let intent = Intent::new(command.name(), origin.trace.clone());
         let refused = |e: CommandError| {
             diag::command_refused(id, &intent, &e);
             e
@@ -1549,7 +1585,7 @@ impl SessionManager {
         match self
             .ask(id, |reply| Msg::Command {
                 command,
-                trace,
+                origin,
                 reply,
             })
             .await
@@ -1644,7 +1680,8 @@ impl SessionManager {
 
     /// Request a graceful stop (Shutdown → close stdin → TERM → KILL, with the configured
     /// grace between steps). Returns once the request is journaled; the exit arrives as events.
-    pub async fn stop(&self, id: &SessionId) -> Result<(), RuntimeError> {
+    /// `already` when no process runs or its stop was requested before.
+    pub async fn stop(&self, id: &SessionId) -> Result<Done, RuntimeError> {
         self.ask(id, |reply| Msg::Stop { reply }).await?
     }
 
@@ -1669,10 +1706,14 @@ impl SessionManager {
             let moved_to = self.continue_elsewhere(&f, takeover).await?;
             return Ok(ContinueReply {
                 moved_to: Some(moved_to),
+                already: false,
             });
         }
-        self.ask(id, |reply| Msg::Continue { reply }).await??;
-        Ok(ContinueReply::default())
+        let done = self.ask(id, |reply| Msg::Continue { reply }).await??;
+        Ok(ContinueReply {
+            moved_to: None,
+            already: done.already,
+        })
     }
 
     /// Continue another node's stopped session here: claim its next generation as moved to a
@@ -1825,17 +1866,24 @@ impl SessionManager {
     /// told (claude 2.1.293 takes `/rename <name>` as a slash command over stream-json, which
     /// rewrites its transcript's title but is a turn of its own; codex has `thread/name/set`),
     /// and both need a live process; neither is wired, and nothing here pretends otherwise.
-    pub async fn rename(&self, id: &SessionId, name: Option<String>) -> Result<(), RuntimeError> {
+    /// `already` when the (normalised) name is the session's name now.
+    pub async fn rename(&self, id: &SessionId, name: Option<String>) -> Result<Done, RuntimeError> {
         let name = normalise_name(name);
         self.ask(id, |reply| Msg::Rename { name, reply }).await?
     }
 
     /// Stop the session (waiting, bounded, for the process to exit) and remove its directory.
-    pub async fn delete(&self, id: &SessionId) -> Result<(), RuntimeError> {
+    /// `already` when this daemon deleted it before (a retry whose first reply was lost).
+    pub async fn delete(&self, id: &SessionId) -> Result<Done, RuntimeError> {
         if let Some(reason) = self.foreign_refusal(id).await {
             return Err(RuntimeError::InvalidState(reason));
         }
-        let mut watch = self.watch(id)?;
+        let mut watch = match self.watch(id) {
+            Err(RuntimeError::SessionNotFound(_)) if self.inner.tombstones.contains(id) => {
+                return Ok(Done::ALREADY)
+            }
+            other => other?,
+        };
         if watch.borrow().phase.is_live() {
             self.stop(id).await?;
             let waited = tokio::time::timeout(
@@ -1853,6 +1901,10 @@ impl SessionManager {
         let _restart = self.inner.restarts.lock().await;
         let entry = lock(&self.inner.sessions).remove(id);
         let Some(mut entry) = entry else {
+            // A concurrent delete won the race.
+            if self.inner.tombstones.contains(id) {
+                return Ok(Done::ALREADY);
+            }
             return Err(RuntimeError::SessionNotFound(id.to_string()));
         };
         // Nothing may write into the directory while it is removed: stop the actor and the
@@ -1875,6 +1927,12 @@ impl SessionManager {
         let writers: Vec<JoinHandle<()>> = entry.log_writer.take().into_iter().collect();
         stop_derived(tasks, writers).await;
         self.inner.feed.remove(id);
+        // Written before anything is removed (see `crate::tombstones`).
+        self.inner
+            .tombstones
+            .record(id)
+            .await
+            .map_err(|e| io_err("record the deleted session's id", e))?;
         let run = self.inner.cfg.session_run_dir_for_spawn(&entry.dir);
         if run != entry.dir {
             match tokio::fs::remove_dir_all(&run).await {
@@ -1885,7 +1943,8 @@ impl SessionManager {
         }
         tokio::fs::remove_dir_all(&entry.dir)
             .await
-            .map_err(|e| io_err(&format!("remove {}", entry.dir.display()), e))
+            .map_err(|e| io_err(&format!("remove {}", entry.dir.display()), e))?;
+        Ok(Done::NEW)
     }
 
     /// Test support: once the session has exited, stop its actor and wait until its event log

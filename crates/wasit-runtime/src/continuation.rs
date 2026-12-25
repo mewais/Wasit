@@ -21,14 +21,16 @@
 
 use wasit_core::Command;
 
-use crate::actor::{CommandReply, UnitReply};
+use crate::actor::{CommandAnswer, DoneReply};
 use crate::diag::Intent;
 
 /// A command held until the continue it started has attached (its `intent` carries the trace of
 /// the request).
 pub(crate) struct Held {
     pub command: Command,
-    pub reply: CommandReply,
+    /// Its de-duplication key (`CommandOrigin::key`), journaled with it.
+    pub key: Option<crate::actor::CommandKey>,
+    pub reply: CommandAnswer,
     pub intent: Intent,
 }
 
@@ -36,11 +38,11 @@ pub(crate) struct Held {
 #[derive(Default)]
 pub(crate) struct Waiting {
     /// Requests that asked for the continue itself.
-    pub continues: Vec<UnitReply>,
+    pub continues: Vec<DoneReply>,
     /// Commands that continue the session as their first step, oldest first.
     pub held: Vec<Held>,
     /// Requests to stop the process that is being started.
-    pub stops: Vec<UnitReply>,
+    pub stops: Vec<DoneReply>,
 }
 
 pub(crate) enum Continuation {
@@ -50,7 +52,7 @@ pub(crate) enum Continuation {
     Starting(Waiting),
     /// The new shim is attached; the journal will show its `spawned` record next. Holds the
     /// requests that asked for the continue, answered when it does.
-    Attached(Vec<UnitReply>),
+    Attached(Vec<DoneReply>),
 }
 
 impl Continuation {
@@ -67,7 +69,7 @@ impl Continuation {
     }
 
     /// A request for a continue that is attached but not yet in the journal joins it.
-    pub(crate) fn join_attached(&mut self, reply: UnitReply) -> Result<(), UnitReply> {
+    pub(crate) fn join_attached(&mut self, reply: DoneReply) -> Result<(), DoneReply> {
         match self {
             Continuation::Attached(w) => {
                 w.push(reply);
@@ -129,7 +131,7 @@ impl Continuation {
 
     /// The journal showed the new generation's `spawned` record: the core has caught up. The
     /// requests that asked for the continue are to be answered `Ok`.
-    pub(crate) fn spawned(&mut self) -> Vec<UnitReply> {
+    pub(crate) fn spawned(&mut self) -> Vec<DoneReply> {
         match std::mem::replace(self, Continuation::Idle) {
             Continuation::Attached(w) => w,
             other => {
@@ -142,7 +144,7 @@ impl Continuation {
     /// The connection to the new shim ended before its `spawned` record was applied. `Some`
     /// when that was the `Attached` window (what was journaled into it will not be applied),
     /// with the requests that asked for the continue, which are to be answered with the failure.
-    pub(crate) fn connection_lost(&mut self) -> Option<Vec<UnitReply>> {
+    pub(crate) fn connection_lost(&mut self) -> Option<Vec<DoneReply>> {
         match std::mem::replace(self, Continuation::Idle) {
             Continuation::Attached(w) => Some(w),
             other => {
@@ -159,8 +161,8 @@ mod tests {
     use tokio::sync::oneshot;
 
     fn unit() -> (
-        UnitReply,
-        oneshot::Receiver<Result<(), crate::wire::RuntimeError>>,
+        DoneReply,
+        oneshot::Receiver<Result<crate::wire::Done, crate::wire::RuntimeError>>,
     ) {
         oneshot::channel()
     }
@@ -169,12 +171,13 @@ mod tests {
         text: &str,
     ) -> (
         Held,
-        oneshot::Receiver<Result<crate::wire::CommandOutcome, crate::wire::CommandError>>,
+        oneshot::Receiver<Result<crate::wire::CommandReply, crate::wire::CommandError>>,
     ) {
         let (reply, rx) = oneshot::channel();
         (
             Held {
                 command: Command::prompt(text),
+                key: None,
                 reply,
                 intent: Intent::new("prompt", None),
             },

@@ -14,12 +14,12 @@ use wasit_control::{
 use wasit_core::{Command, DriverId};
 
 use crate::wire::{
-    methods, topics, Ack, CommandError, CommandOutcome, CommandReply, CommandRequest,
+    methods, topics, Ack, CommandError, CommandId, CommandOutcome, CommandReply, CommandRequest,
     CreateSession, CreateSessionReply, DiagChunk, DiagReadRequest, DiagSources, DiagTailEvent,
-    DiagTailParams, ForkSession, HistoryPage, HistoryRequest, HistoryScope, HostEvent, HostInfo,
-    InventoryReply, InventoryRequest, RefreshRequest, RenameSession, RuntimeError, SearchPage,
-    SearchRequest, SessionEvent, SessionId, SessionList, SessionRef, SessionSnapshot, TrailItem,
-    TrailPage, TrailRequest,
+    DiagTailParams, Done, ForkSession, HistoryPage, HistoryRequest, HistoryScope, HostEvent,
+    HostInfo, InventoryReply, InventoryRequest, RefreshRequest, RenameSession, RuntimeError,
+    SearchPage, SearchRequest, SessionEvent, SessionId, SessionList, SessionRef, SessionSnapshot,
+    TrailItem, TrailPage, TrailRequest,
 };
 use crate::wire::{
     ExportChunk, ExportEvent, ExportReadRequest, ExportRef, ExportRequest, ExportStarted,
@@ -300,31 +300,28 @@ impl RuntimeClient {
         Ok(())
     }
 
-    pub async fn stop(&self, id: &SessionId) -> Result<(), ClientError> {
-        let _: Ack = self
-            .call(methods::SESSIONS_STOP, SessionRef { id: id.clone() })
-            .await?;
-        Ok(())
+    /// `already` when there was nothing to stop (a daemon that predates [`Done`] answers `false`).
+    pub async fn stop(&self, id: &SessionId) -> Result<Done, ClientError> {
+        self.call(methods::SESSIONS_STOP, SessionRef { id: id.clone() })
+            .await
     }
 
-    pub async fn delete(&self, id: &SessionId) -> Result<(), ClientError> {
-        let _: Ack = self
-            .call(methods::SESSIONS_DELETE, SessionRef { id: id.clone() })
-            .await?;
-        Ok(())
+    /// `already` when the session was deleted before.
+    pub async fn delete(&self, id: &SessionId) -> Result<Done, ClientError> {
+        self.call(methods::SESSIONS_DELETE, SessionRef { id: id.clone() })
+            .await
     }
 
-    pub async fn rename(&self, id: &SessionId, name: Option<String>) -> Result<(), ClientError> {
-        let _: Ack = self
-            .call(
-                methods::SESSIONS_RENAME,
-                RenameSession {
-                    id: id.clone(),
-                    display_name: name,
-                },
-            )
-            .await?;
-        Ok(())
+    /// `already` when the session had that name.
+    pub async fn rename(&self, id: &SessionId, name: Option<String>) -> Result<Done, ClientError> {
+        self.call(
+            methods::SESSIONS_RENAME,
+            RenameSession {
+                id: id.clone(),
+                display_name: name,
+            },
+        )
+        .await
     }
 
     pub async fn snapshot(&self, id: &SessionId) -> Result<SessionSnapshot, ClientError> {
@@ -444,16 +441,27 @@ impl RuntimeClient {
         id: &SessionId,
         command: Command,
     ) -> Result<CommandOutcome, ClientError> {
-        let r: CommandReply = self
-            .call(
-                methods::SESSION_COMMAND,
-                CommandRequest {
-                    id: id.clone(),
-                    command,
-                },
-            )
-            .await?;
-        Ok(r.outcome)
+        Ok(self.command_with(id, command, None).await?.outcome)
+    }
+
+    /// `session.command` with the client's id of the command: a resend with the same id (after
+    /// a lost reply) is answered with the first outcome, `replayed`, and not applied again. The
+    /// de-duplication is per client, so it applies only when this connection's hello names one.
+    pub async fn command_with(
+        &self,
+        id: &SessionId,
+        command: Command,
+        command_id: Option<CommandId>,
+    ) -> Result<CommandReply, ClientError> {
+        self.call(
+            methods::SESSION_COMMAND,
+            CommandRequest {
+                id: id.clone(),
+                command,
+                command_id,
+            },
+        )
+        .await
     }
 
     /// `session.attachment.put`: one chunk of an upload.
