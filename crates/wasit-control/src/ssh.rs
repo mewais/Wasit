@@ -31,6 +31,10 @@ pub enum SshMode<'a> {
     /// Authenticate and become the detached master on `control` (`-M -N -n`, `ControlPersist`);
     /// its messages go to [`master_log`] because the detached master keeps writing there.
     SignIn { control: &'a Path },
+    /// [`SshMode::SignIn`] run by a user on their terminal (`wasl connect`): `-f` instead of `-n`
+    /// so ssh keeps the terminal for its prompts and only backgrounds itself once authenticated;
+    /// `-n` would detach stdin before the prompts could be answered.
+    SignInTty { control: &'a Path },
     /// Ride the master on `control`; `BatchMode=yes` so it can never prompt.
     Ride { control: &'a Path },
 }
@@ -121,7 +125,7 @@ fn push_host_options(argv: &mut Vec<String>, target: &SshTarget, interactive: bo
 /// (the remote command, if any, is appended by the caller).
 pub fn ssh_argv(target: &SshTarget, mode: SshMode<'_>, profile: &SshProfile) -> Vec<String> {
     let mut argv = vec!["ssh".to_string()];
-    if !matches!(mode, SshMode::SignIn { .. }) {
+    if !matches!(mode, SshMode::SignIn { .. } | SshMode::SignInTty { .. }) {
         argv.push("-T".into());
     }
     for o in BASE.iter().chain(ISOLATION.iter()) {
@@ -137,8 +141,13 @@ pub fn ssh_argv(target: &SshTarget, mode: SshMode<'_>, profile: &SshProfile) -> 
             push_o(&mut argv, control_option(control));
             push_o(&mut argv, "BatchMode=yes");
         }
-        SshMode::SignIn { control } => {
-            argv.extend(["-M".into(), "-N".into(), "-n".into()]);
+        SshMode::SignIn { control } | SshMode::SignInTty { control } => {
+            let detach = if matches!(mode, SshMode::SignInTty { .. }) {
+                "-f"
+            } else {
+                "-n"
+            };
+            argv.extend(["-M".into(), "-N".into(), detach.into()]);
             push_o(&mut argv, "ControlMaster=yes");
             push_o(&mut argv, control_option(control));
             push_o(&mut argv, "ControlPersist=yes");

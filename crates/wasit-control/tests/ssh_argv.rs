@@ -153,6 +153,57 @@ fn sign_in_interactive_escapes_control_path_and_sends_no_remote_command() {
 }
 
 #[test]
+fn sign_in_tty_interactive_backgrounds_after_auth() {
+    let control = Path::new("/tmp/tty%/ctl");
+    let target = SshTarget {
+        address: "box".into(),
+        ..Default::default()
+    };
+
+    let expected: Vec<String> = vec![
+        "ssh".into(),
+        "-o".into(),
+        "ServerAliveInterval=15".into(),
+        "-o".into(),
+        "ServerAliveCountMax=3".into(),
+        "-o".into(),
+        "ConnectTimeout=15".into(),
+        "-o".into(),
+        "RemoteCommand=none".into(),
+        "-o".into(),
+        "RequestTTY=no".into(),
+        "-o".into(),
+        "ClearAllForwardings=yes".into(),
+        "-o".into(),
+        "ForwardX11=no".into(),
+        "-o".into(),
+        "ForwardAgent=no".into(),
+        "-M".into(),
+        "-N".into(),
+        "-f".into(),
+        "-o".into(),
+        "ControlMaster=yes".into(),
+        "-o".into(),
+        "ControlPath=/tmp/tty%%/ctl".into(),
+        "-o".into(),
+        "ControlPersist=yes".into(),
+        "-E".into(),
+        "/tmp/tty%/ctl.log".into(),
+        "--".into(),
+        "box".into(),
+    ];
+
+    assert_eq!(
+        ssh_argv(
+            &target,
+            SshMode::SignInTty { control },
+            &SshProfile::Interactive
+        ),
+        expected
+    );
+}
+
+#[test]
 fn ride_interactive_with_jump_and_control_path_escape() {
     let control = Path::new("/run/100%/ssh/x");
     let target = SshTarget {
