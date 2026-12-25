@@ -48,6 +48,11 @@ pub struct NodeRecord {
 
 /// Record `node` in this daemon's own data directory (temporary file renamed into place, so a
 /// sibling reading over NFS sees a whole record). Never called on a sibling's directory.
+///
+/// `node.json` is shared with other owners (the Wasl daemon keeps its `host_id` there), so the
+/// keys already in it are kept: only [`NodeRecord`]'s keys are replaced. A file that is missing,
+/// unreadable, not JSON, or not a JSON object has no keys to keep, so it is overwritten whole,
+/// as it always was.
 pub(crate) fn write_node_record(data_dir: &Path, node: &NodeIdentity) -> io::Result<()> {
     use std::io::Write;
     let last_seen_ms = std::time::SystemTime::now()
@@ -59,7 +64,19 @@ pub(crate) fn write_node_record(data_dir: &Path, node: &NodeIdentity) -> io::Res
         boot_id: node.boot_id.clone(),
         last_seen_ms,
     };
-    let body = serde_json::to_vec(&rec).map_err(io::Error::other)?;
+    let mut merged = match std::fs::read(data_dir.join(NODE_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    {
+        Some(serde_json::Value::Object(existing)) => existing,
+        _ => serde_json::Map::new(),
+    };
+    let serde_json::Value::Object(own) = serde_json::to_value(&rec).map_err(io::Error::other)?
+    else {
+        unreachable!("a struct serializes to a JSON object");
+    };
+    merged.extend(own);
+    let body = serde_json::to_vec(&serde_json::Value::Object(merged)).map_err(io::Error::other)?;
     let tmp = data_dir.join(format!(
         ".{NODE_FILE}.{}.{:08x}.tmp",
         std::process::id(),
@@ -378,6 +395,33 @@ mod tests {
         )
         .unwrap();
         assert_eq!(exit_record(&j).unwrap(), None);
+    }
+
+    #[test]
+    fn node_record_keeps_foreign_keys_and_overwrites_invalid_files() {
+        let node = NodeIdentity {
+            key: "k".into(),
+            hostname: "h".into(),
+            boot_id: None,
+        };
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join(NODE_FILE);
+        // Not JSON, and JSON that is not an object: nothing to keep, so the file is replaced.
+        for bad in ["{not json", "[1,2]", "\"str\""] {
+            std::fs::write(&p, bad).unwrap();
+            write_node_record(d.path(), &node).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+            assert_eq!(v["key"], "k", "{bad}");
+            assert_eq!(v.as_object().unwrap().len(), 4, "{bad}: {v}");
+        }
+        // A valid object keeps its foreign keys; a later write still replaces Wasit's own.
+        std::fs::write(&p, r#"{"host_id":"x","key":"old"}"#).unwrap();
+        write_node_record(d.path(), &node).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        assert_eq!(v["host_id"], "x");
+        assert_eq!(v["key"], "k");
+        assert!(v["boot_id"].is_null());
+        assert_eq!(read_node_record(d.path()).unwrap().hostname, "h");
     }
 
     #[test]

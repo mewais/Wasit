@@ -786,6 +786,39 @@ async fn node_json_written_at_boot_and_named_by_siblings() {
 }
 
 #[tokio::test]
+async fn node_json_keeps_keys_another_owner_stored() {
+    let h = home();
+    // Wasl's daemon keeps its `host_id` in the same file, with Wasit's own fields alongside it.
+    std::fs::write(
+        h.b.join("node.json"),
+        r#"{"host_id":"x","key":"stale","hostname":"stale-host","boot_id":null,"last_seen_ms":1}"#,
+    )
+    .unwrap();
+    let b = manager_on(&h.b, "b").await;
+    let rec: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(h.b.join("node.json")).unwrap()).unwrap();
+    assert_eq!(rec["host_id"], "x", "{rec}");
+    // Wasit's own keys are still updated, not kept from the stale file.
+    assert_eq!(rec["key"], "b");
+    assert_eq!(rec["hostname"], "host-b");
+    assert_eq!(rec["boot_id"], "boot-1");
+    assert!(rec["last_seen_ms"].as_u64().unwrap() > 1, "{rec}");
+    // Siblings still read the record: the extra key does not break it.
+    let id = ownerless_session(&b, &h).await;
+    let a = manager_on(&h.a, "a").await;
+    let s = listed(&a, &id).await;
+    assert_eq!(
+        s.node,
+        Some(SessionNode {
+            key: "b".into(),
+            hostname: Some("host-b".into())
+        })
+    );
+    drop(a);
+    b.delete(&id).await.unwrap();
+}
+
+#[tokio::test]
 async fn unknown_elsewhere_refuses_commands() {
     let h = home();
     let b = manager_on(&h.b, "b").await;
