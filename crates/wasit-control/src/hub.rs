@@ -454,12 +454,7 @@ impl Hub {
                 format!("request for {h} exceeded {} hops", self.inner.cfg.max_hops),
             ));
         }
-        let Some(sup) = self.link(h) else {
-            return Err(RpcError::new(
-                codes::HOST_UNKNOWN,
-                format!("no link to host {h}"),
-            ));
-        };
+        let sup = self.resolve(h)?;
         match sup.current() {
             Some(c) => Ok(Some(c)),
             None => Err(RpcError::new(
@@ -467,6 +462,49 @@ impl Hub {
                 format!("host {h} is not connected"),
             )
             .with_data(serde_json::to_value(sup.current_state()).unwrap_or(Value::Null))),
+        }
+    }
+
+    /// The link a target `host` names: (1) the link whose id is `host`, else (2) the one live
+    /// link whose remote `Hello.host_id` is `host`.
+    ///
+    /// Why both: products key links by their own alias for a host (an ssh alias, a config
+    /// name), while peers such as Wasl agents address each other by the daemon's own host id,
+    /// which only the remote Hello reveals. The mapping is read from the live connections at
+    /// call time, so it follows every (re)connect; [`Hub::states`] fires on those, which is
+    /// what wakes [`crate::Uplink::changes`] waiters. Two live links reporting the same host id
+    /// are ambiguous and refused rather than picked arbitrarily.
+    pub(crate) fn resolve(&self, host: &HostId) -> Result<Supervised, RpcError> {
+        let links = self.inner.links.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = links.get(host) {
+            return Ok(e.sup.clone());
+        }
+        let mut hits: Vec<(&HostId, &Supervised)> = links
+            .iter()
+            .filter(|(_, e)| {
+                e.sup
+                    .current()
+                    .is_some_and(|c| c.connection().remote_hello().host_id == *host)
+            })
+            .map(|(id, e)| (id, &e.sup))
+            .collect();
+        hits.sort_by(|a, b| a.0.cmp(b.0));
+        match hits.as_slice() {
+            [] => Err(RpcError::new(
+                codes::HOST_UNKNOWN,
+                format!("no link to host {host}"),
+            )),
+            [(_, sup)] => Ok((*sup).clone()),
+            many => {
+                let ids: Vec<&str> = many.iter().map(|(id, _)| id.as_str()).collect();
+                Err(RpcError::new(
+                    codes::HOST_UNKNOWN,
+                    format!(
+                        "host {host} is ambiguous: links {} all report it",
+                        ids.join(", ")
+                    ),
+                ))
+            }
         }
     }
 }
@@ -581,6 +619,8 @@ impl Service for RoutingService {
                 // The caller's deadline, not a fixed bound: a caller that set none waits as long
                 // as the remote does (only a lost link or the caller ends the wait).
                 let opts = RequestOpts {
+                    // Unchanged: a target resolved by remote host id already *is* that id, and
+                    // an exact link id must keep travelling as-is (multi-hop routing relies on it).
                     host: ctx.host.clone(),
                     hops: ctx.hops + 1,
                     deadline: forward_deadline(ctx.deadline),

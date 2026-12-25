@@ -72,8 +72,10 @@ impl Uplink {
                 .into_iter()
                 .filter(|c| !c.is_closed() && c.remote_hello().role == *role)
                 .max_by_key(|c| c.id()),
+            // Same resolution as the hub's router (link id, else remote host id).
             Kind::Hub(hub) => hub
-                .link(host)
+                .resolve(host)
+                .ok()
                 .and_then(|l| l.current())
                 .map(|c| c.connection().clone()),
         }
